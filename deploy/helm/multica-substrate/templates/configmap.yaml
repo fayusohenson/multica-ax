@@ -1,0 +1,32 @@
+{{- if not .Values.config -}}
+{{- fail "config is required and must be a map" -}}
+{{- end -}}
+{{- if not .Values.config.substrate -}}
+{{- fail "config.substrate is required and must be a map" -}}
+{{- end -}}
+{{- with .Values.config.multica -}}
+{{- if hasKey . "token" -}}
+{{- fail "config.multica.token is not allowed: the daemon token belongs in the env Secret (MULTICA_TOKEN)" -}}
+{{- end -}}
+{{- end -}}
+{{- with .Values.config.journal -}}
+{{- if hasKey . "postgres_url" -}}
+{{- fail "config.journal.postgres_url is not allowed: the DSN belongs in the env Secret (JOURNAL_POSTGRES_URL)" -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}-config
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {{- $cfg := deepCopy .Values.config -}}
+    {{- $_ := set $cfg "journal" (dict "backend" .Values.journal.backend "path" .Values.journal.path) -}}
+    {{- $_ := set $cfg.substrate "credential_namespace" (include "multica-substrate.credentialNamespace" .) -}}
+    {{- /* Feeds the RBAC Role below and config.substrate.credential_provider_namespace; both must agree or policy writes get 403. */ -}}
+    {{- if .Values.substrate.credentialProviderNamespace -}}
+    {{- $_ := set $cfg.substrate "credential_provider_namespace" .Values.substrate.credentialProviderNamespace -}}
+    {{- end -}}
+    {{- toJson $cfg | nindent 4 }}

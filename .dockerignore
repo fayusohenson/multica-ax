@@ -1,0 +1,17 @@
+# The bridge build context needs only go.mod, go.sum, cmd/, internal/, and
+# LICENSE. Everything else is ignored. Actor images build from their own
+# subdirectory contexts, so this file does not affect them.
+.git
+.github
+bin
+dist
+deploy
+images
+test
+# Local artifacts that must never reach the daemon.
+.env
+.env.*
+*.pem
+*.key
+*.db
+*.out

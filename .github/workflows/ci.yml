@@ -1,0 +1,147 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: vet, test, lint
+    runs-on: ubuntu-latest
+    services:
+      # The journal PostgreSQL backend tests need a server. They skip when
+      # JOURNAL_POSTGRES_TEST_URL is unset, so local runs stay green.
+      postgres:
+        image: postgres:17@sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      JOURNAL_POSTGRES_TEST_URL: postgres://postgres:test@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      - name: vet, test, lint, tls guard
+        run: |
+          mise run vet
+          mise run test
+          mise run lint
+          mise run tls-guard
+
+  images:
+    # Built locally only; the release workflow does the pushes.
+    name: build actor and bridge images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: build images
+        run: "mise run image ::: image-bridge"
+
+  deploy:
+    name: helm, manifest, shell, and workflow checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      - name: workflow lint
+        run: mise run actionlint
+      - name: helm lint
+        run: helm lint deploy/helm/multica-substrate
+      - name: helm render (router tls on and off)
+        run: |
+          helm template multica-substrate deploy/helm/multica-substrate \
+            --namespace multica-system >/tmp/render-tls.yaml
+          helm template multica-substrate deploy/helm/multica-substrate \
+            --namespace multica-system --set routerTLS.enabled=false >/tmp/render-plain.yaml
+      - name: schema validation
+        run: |
+          # Both Helm renders plus every raw manifest, so the example install
+          # path is validated too (it is a separate, hand-maintained set).
+          for manifest in /tmp/render-tls.yaml /tmp/render-plain.yaml deploy/manifests/*.yaml; do
+            docker run --rm -i ghcr.io/yannh/kubeconform@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
+              -strict -summary -ignore-missing-schemas - <"$manifest"
+          done
+      - name: shell syntax and lint
+        run: |
+          for script in .mise/tasks/kind-up .mise/tasks/kind-down; do
+            bash -n "$script"
+          done
+          shellcheck .mise/tasks/kind-up .mise/tasks/kind-down
+
+  integration:
+    # ~15 min kind suite, so it stays out of the PR gate. It runs on merges
+    # to main and on dispatch, which keeps the pinned Substrate checkout
+    # checked against the current code without slowing PRs.
+    name: integration (kind)
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      # Pinned commit of agent-substrate/substrate v1.0.0 — a release tag, so
+      # the install pulls the published images (INTEGRATION_SUBSTRATE_IMAGE_TAG)
+      # instead of building. Must match the go.ate.dev/substrate version the
+      # bridge compiles against. Bump deliberately.
+      SUBSTRATE_REF: b34fbee742906494b5eb4f1f36987176bf8770a4 # v1.0.0
+      INTEGRATION_SUBSTRATE_IMAGE_TAG: v1.0.0
+      # One worker replica: the kind cluster is single-node, so replicas only
+      # duplicate load on the runner. Locally the default (2) still applies.
+      INTEGRATION_WORKER_REPLICAS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      - name: clone substrate at the pinned commit
+        run: |
+          git clone --filter=blob:none --no-checkout \
+            https://github.com/agent-substrate/substrate.git "${RUNNER_TEMP}/substrate"
+          git -C "${RUNNER_TEMP}/substrate" fetch --depth 1 origin "${SUBSTRATE_REF}"
+          git -C "${RUNNER_TEMP}/substrate" checkout "${SUBSTRATE_REF}"
+          echo "SUBSTRATE_SRC=${RUNNER_TEMP}/substrate" >> "$GITHUB_ENV"
+      - name: create cluster and install substrate
+        run: mise run kind-up
+      - name: run integration suite
+        run: |
+          KUBECONFIG="$PWD/.state/.kubeconfig" go test -race -tags=integration \
+            ./test/integration -count=1 -v -json | tee "$RUNNER_TEMP/integration.json"
+      - name: fail on skipped tests
+        run: |
+          # A skip means the suite passed without testing (unreachable cluster,
+          # missing image digest, ...). Fail loudly and name the tests instead.
+          skips="$(jq -r 'select(.Action == "skip" and .Test) | .Test' \
+            "$RUNNER_TEMP/integration.json" | sort -u)"
+          if [ -n "$skips" ]; then
+            echo "::error::integration tests skipped instead of running:"
+            echo "$skips"
+            exit 1
+          fi
+      - name: tear down
+        if: always()
+        run: mise run kind-down

@@ -1,0 +1,61 @@
+version: "2"
+
+# Modest, high-signal set on top of the v2 defaults (errcheck + a staticcheck
+# subset). Linters here were chosen because this codebase passes them with
+# only small fixes — they act as regression guards, not style police.
+linters:
+  enable:
+    # Misused errors: type assertions on error, error comparisons that miss
+    # wrapping, defer in range loops capturing the loop variable's error.
+    - errorlint
+    # Exported symbols must have doc comments and comments must start with the
+    # symbol name; enforces the consumer-defined interface house style.
+    - revive
+    # Comments end in a period; keeps doc comments readable.
+    - godot
+    # Sprintf patterns replaceable by faster/simpler equivalents.
+    - perfsprint
+    # Blocks imports of Multica and Substrate internal packages; the adapter
+    # must use the released go.ate.dev/substrate stubs only.
+    - depguard
+    # Modern stdlib replacements (slices/maps/strings helpers, WaitGroup.Go,
+    # errors.AsType): keeps the codebase on current idioms.
+    - modernize
+  settings:
+    depguard:
+      rules:
+        no-upstream-internals:
+          deny:
+            - pkg: github.com/multica-ai
+              desc: import Multica only through this repo's own client; fix upstream first
+            - pkg: github.com/agent-substrate/substrate
+              desc: import only the released go.ate.dev/substrate stubs
+            - pkg: go.ate.dev/substrate/internal
+              desc: import only the released go.ate.dev/substrate/api/ateapi/v1 stubs
+    revive:
+      # Default rule set (unused-parameter, blank-imports, exported docs,
+      # ...). The whole repo is verified clean against it; it guards the
+      # interface-implementation and driver-import house style. Best-effort
+      # teardown paths deliberately discard errors (assigned to _ with a
+      # comment where the discard is not obvious).
+    godot:
+      scope: declarations
+  exclusions:
+    rules:
+      # The compiler rejects the elided composite-literal type the embedlit
+      # analyzer suggests (gopls feature, not yet a language change).
+      - text: "embedded field type can be removed"
+        linters:
+          - modernize
+      # Hand-rolled loops that linters would rewrite (WebP header parsing,
+      # journal length-prefixing) are deliberate; nolint them with a reason
+      # instead of contorting the code.
+      - path: _test\.go
+        linters:
+          - revive
+        text: "exported"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

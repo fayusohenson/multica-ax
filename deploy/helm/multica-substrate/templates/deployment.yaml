@@ -1,0 +1,145 @@
+{{- if gt (int .Values.replicaCount) 1 -}}
+{{- fail "replicaCount > 1 is not supported: the bridge is single-instance (the journal advisory lock is not a sharding mechanism)" -}}
+{{- end -}}
+{{- $journalMount := "" -}}
+{{- if eq .Values.journal.backend "sqlite" -}}
+{{- $journalMount = dir .Values.journal.path -}}
+{{- if not (and (hasPrefix "/" .Values.journal.path) (ne $journalMount "/")) -}}
+{{- fail "journal.path must be an absolute path in a dedicated directory below the container root (e.g. /var/lib/multica-substrate/journal.db)" -}}
+{{- end -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "multica-substrate.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "multica-substrate.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Non-reloadable config changes (and rendered Secret changes) trigger a
+        # rollout instead of leaving pods on stale files. The secret checksum
+        # covers only the key names, never the values: a sha256 of the values
+        # would publish an offline-crackable hash of the token/password.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.env.create }}
+        checksum/secret-keys: {{ .Values.env.values | keys | sortAlpha | join "," | sha256sum }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "multica-substrate.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: bridge
+          image: {{ include "multica-substrate.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/etc/multica-substrate/config.json"]
+          envFrom:
+            - secretRef:
+                name: {{ include "multica-substrate.envSecretName" . }}
+          {{- if .Values.routerTLS.enabled }}
+          env:
+            - name: SUBSTRATE_ROUTER_CA_FILE
+              value: /var/run/atenet-router/ca.crt
+            - name: SUBSTRATE_ROUTER_CLIENT_CERT_FILE
+              value: /var/run/atenet-router/credential-bundle.pem
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8085
+              protocol: TCP
+          # A first reconcile can exceed the liveness window; the startup probe
+          # keeps liveness from restarting a pod that is still starting.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+            initialDelaySeconds: 30
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/multica-substrate
+              readOnly: true
+            {{- if eq .Values.journal.backend "sqlite" }}
+            - name: journal
+              mountPath: {{ $journalMount | quote }}
+            {{- end }}
+            {{- if .Values.routerTLS.enabled }}
+            - name: atenet-router-tls
+              mountPath: /var/run/atenet-router
+              readOnly: true
+            {{- end }}
+      {{- if eq .Values.journal.backend "sqlite" }}
+      # The bridge runs as UID 65532 and journal.NewSQLite chmods the journal
+      # directory to 0700, which requires directory ownership; a PVC mount is
+      # root-owned, so fsGroup alone is not sufficient (README "Runtime user").
+      initContainers:
+        - name: journal-ownership
+          image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command: ["chown", "-R", "65532:65532", {{ $journalMount | quote }}]
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: journal
+              mountPath: {{ $journalMount | quote }}
+      {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "multica-substrate.fullname" . }}-config
+        {{- if eq .Values.journal.backend "sqlite" }}
+        - name: journal
+          persistentVolumeClaim:
+            claimName: {{ include "multica-substrate.fullname" . }}-journal
+        {{- end }}
+        {{- if .Values.routerTLS.enabled }}
+        - name: atenet-router-tls
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: ca.crt
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        {{- end }}

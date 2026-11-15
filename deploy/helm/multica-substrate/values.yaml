@@ -1,0 +1,143 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/fayusohenson/multica-substrate
+  tag: latest
+  # When set, the image renders as repository@digest and tag is ignored.
+  # Pin production installs, e.g. digest: sha256:<64 hex>.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# The bridge is single-instance on both journal backends: SQLite is a single
+# writer, and Postgres uses one advisory lock (not sharding). replicaCount > 1
+# fails at render time.
+replicaCount: 1
+
+# substrate.run_deadline (1h) + the 30s shutdown drain grace + up to 30s of
+# best-effort actor suspension on shutdown. Raise this if you raise
+# config.substrate.run_deadline, or Kubernetes may SIGKILL an in-flight drain.
+terminationGracePeriodSeconds: 3660
+
+serviceAccount:
+  create: true
+  # Defaults to the chart fullname. The SA token is automounted: the bridge uses
+  # it for in-cluster Kubernetes Secrets and for ateapi when no explicit
+  # SUBSTRATE_API_TOKEN_FILE is set.
+  name: ""
+  annotations: {}
+
+podSecurityContext:
+  # The published bridge image is distroless nonroot (UID/GID 65532). fsGroup
+  # makes the SQLite journal volume group-writable by that UID; the journal
+  # additionally needs the rendered chown initContainer because
+  # journal.NewSQLite chmods the journal directory to 0700, which requires
+  # directory ownership (fsGroup sets the group, not the owner). See
+  # deploy/README.md ("Runtime user").
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+service:
+  type: ClusterIP
+  port: 8085
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+journal:
+  # sqlite (default) or postgres. postgres renders no PVC and no journal volume;
+  # the connection string arrives via JOURNAL_POSTGRES_URL in the env Secret.
+  backend: sqlite
+  path: /var/lib/multica-substrate/journal.db
+  persistence:
+    size: 5Gi
+    # Empty means the cluster default StorageClass.
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+
+# Credentials are NEVER rendered from config.json or default values. Provide an
+# existing Secret (default: <fullname>-env) containing MULTICA_TOKEN,
+# OPENCODE_SERVER_PASSWORD and, for Postgres, JOURNAL_POSTGRES_URL.
+env:
+  existingSecret: ""
+  create: false
+  # Only used when create=true. Example (keep commented; placeholders only):
+  # values:
+  #   MULTICA_TOKEN: REPLACE_ME
+  #   OPENCODE_SERVER_PASSWORD: REPLACE_ME
+  values: {}
+
+substrate:
+  # Namespace holding the K8s Secrets the bridge references. Defaults to the
+  # release namespace; the chart skips the duplicate Role when they are equal.
+  credentialNamespace: ""
+  # Namespace where Substrate's k8s.io credential provider is installed. The
+  # bridge patches its namespace-policy ConfigMap there; defaults to
+  # ate-system (Substrate's install default). Must match the namespace the
+  # operator installed Substrate's credential provider in.
+  credentialProviderNamespace: ate-system
+
+# mTLS to atenet-router. When enabled, projects the servicedns CA (ca.crt) and a
+# podidentity client credential bundle (ECDSAP256, key-first PEM) into
+# /var/run/atenet-router and sets SUBSTRATE_ROUTER_CA_FILE /
+# SUBSTRATE_ROUTER_CLIENT_CERT_FILE. The bridge ServiceAccount must be listed in
+# the Substrate install's --ingress-allowed-spiffe-ids.
+routerTLS:
+  enabled: true
+
+# Rendered verbatim (via toJson) as config.json. No tokens or real identifiers:
+# multica.workspace_id is intentionally empty so config.Load fails closed until
+# the operator supplies it. journal.* and substrate.credential_namespace are
+# filled from the values above at render time.
+config:
+  multica:
+    server_url: ""
+    workspace_id: ""
+    bridge_name: Multica Substrate
+    max_concurrency: 3
+    # No cap; size workers for it: workers need roughly
+    # MAX_CONCURRENCY x (actor_memory_mb + overhead) memory, x actor_cpu_millis CPU.
+  substrate:
+    api_endpoint: ""
+    router_endpoint: ""
+    atespace: ""
+    actor_ttl: 168h
+    run_deadline: 1h
+    snapshot_fidelity: MEMORY
+    # `setup` requires a digest-pinned actor image; the running bridge does not.
+    # Empty by default so no placeholder digest can be mistaken for a real one.
+    actor_image: ""
+    actor_memory_mb: 2048
+    actor_cpu_millis: 2000
+  provider_profiles:
+    opencode-default:
+      actor_template: multica-opencode
+      model: anthropic/claude-sonnet-4-5
+      model_provider: anthropic
+      # Optional overrides for the egress credential header/prefix. The
+      # provider default is x-api-key for anthropic, x-goog-api-key for
+      # google/gemini, and Authorization + "Bearer " otherwise.
+      # model_auth_header: x-api-key
+      # model_auth_prefix: ""
+      git_hosts:
+        - github.com
+        - api.github.com
+  agent_bindings: {}
+  default_profile: opencode-default

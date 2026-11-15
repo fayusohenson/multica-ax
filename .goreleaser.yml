@@ -1,0 +1,19 @@
+version: 2
+
+project_name: multica-substrate
+
+builds:
+  - main: ./cmd/multica-substrate
+    binary: multica-substrate
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+      - -X github.com/fayusohenson/multica-substrate/internal/version.Version={{ .Version }}
+      - -X github.com/fayusohenson/multica-substrate/internal/version.Commit={{ .FullCommit }}

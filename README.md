@@ -1,0 +1,258 @@
+# multica-substrate
+
+A standalone bridge that gives [Multica](https://github.com/multica-ai/multica) a
+cloud runtime backed by [Agent Substrate](https://github.com/agent-substrate/substrate).
+The bridge registers a `runtime_mode=cloud` runtime over Multica's daemon protocol. A
+workspace registers the runtime like any other runtime and binds agents to it. Assigned
+issues, chat turns, and squad-leader turns then run in Substrate sandbox actors on the
+operator's Kubernetes cluster. Multica drives progress and result reporting.
+
+The bridge claims tasks, runs an agent server inside each actor, and reports transcripts,
+comments, and results back with crash recovery and at-most-once semantics. It replaces a
+proprietary managed execution API with gVisor/microVM sandbox actors, suspend/resume
+snapshotting, and egress-gateway credential injection. The agent server is provider-based;
+OpenCode V2 is the current provider.
+
+> **Non-affiliation.** This is a community project. It is not affiliated with, endorsed
+> by, or sponsored by Multica or Agent Substrate. "Multica" and "Agent Substrate" are the
+> names of their respective projects and are used only to describe compatibility.
+
+## Five-minute path
+
+Prerequisites: a Kubernetes cluster (step 1 installs Substrate), a Multica workspace with
+a daemon token and workspace ID, and an actor image published by digest.
+
+1. **Install Substrate** (cluster-admin; see the
+   [Substrate quickstart](https://github.com/agent-substrate/substrate)). Run this from the
+   Substrate checkout. The egress gateway must run with the `k8s.io` credential provider.
+   The bridge's ServiceAccount must be in the router ingress allowlist:
+
+   ```sh
+   go run ./cmd/ate-setup deploy ate-system \
+     --credential-provider='{"name":"k8s.io"}' \
+     --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client,spiffe://cluster.local/ns/multica-system/sa/multica-substrate
+   ```
+
+2. **Create the namespace and the env Secret** (never in a ConfigMap or values
+   file):
+
+   ```sh
+   kubectl create namespace multica-system --dry-run=client -o yaml | kubectl apply -f -
+   cp deploy/env-secret.example.yaml deploy/env-secret.yaml
+   $EDITOR deploy/env-secret.yaml   # replace REPLACE_ME
+   kubectl apply -f deploy/env-secret.yaml
+   rm deploy/env-secret.yaml
+   ```
+
+3. **Deploy the bridge** with Helm from the published OCI chart (see
+   [`deploy/README.md`](deploy/README.md) for the raw manifests and the full value
+   reference):
+
+   ```sh
+   helm install multica-substrate \
+     oci://ghcr.io/fayusohenson/multica-substrate-chart/multica-substrate \
+     --version <version without the v prefix, e.g. 1.0.0> \
+     --namespace multica-system \
+     --set config.multica.workspace_id=<workspace-id> \
+     --set config.multica.server_url=https://multica.example.com \
+     --set config.substrate.api_endpoint=<ateapi-endpoint> \
+     --set config.substrate.router_endpoint=<router-endpoint> \
+     --set config.substrate.atespace=<atespace> \
+     --set config.substrate.actor_image=ghcr.io/fayusohenson/multica-substrate-actor-opencode@sha256:<64-hex> \
+     --set substrate.credentialNamespace=<credential-namespace> \
+     --set image.digest=sha256:<64-hex>
+   ```
+
+4. **Provision** templates, placeholder Secrets, the namespace policy, and the runtime
+   registration, in two explicit phases. The example Job ships with `setup --check`
+   (check only: no writes, no registration), so the first phase is safe to run as-is.
+   The example Job is not part of the manifest directory apply set.
+
+   **4a. Check** (optional but recommended):
+
+   ```sh
+   kubectl apply -f deploy/setup-job.example.yaml
+   kubectl -n multica-system wait --timeout=300s --for=condition=complete job/multica-substrate-setup
+   kubectl -n multica-system logs job/multica-substrate-setup
+   kubectl -n multica-system delete job multica-substrate-setup
+   ```
+
+   **4b. Provision for real.** Edit `deploy/setup-job.example.yaml` to drop `--check` from
+   `args`. Set its image to the digest the bridge runs. A Job's pod template is
+   immutable, so delete the Job first if 4a ran. Then apply it and read the report:
+
+   ```sh
+   $EDITOR deploy/setup-job.example.yaml   # remove --check; pin the image digest
+   kubectl apply -f deploy/setup-job.example.yaml
+   kubectl -n multica-system wait --timeout=300s --for=condition=complete job/multica-substrate-setup
+   kubectl -n multica-system logs job/multica-substrate-setup
+   kubectl -n multica-system delete job multica-substrate-setup
+   ```
+
+   The report ends with the runtime ID and the exact agent-update lines:
+
+   ```
+   setup report:
+     template multica-opencode (opencode-default): created
+     secret multica-system/multica-opencode-default-model/api-key: created (placeholder)
+     namespace policy: granted-by-setup
+     ateapi: ok
+     workspace: ok
+     runtime_id: <runtime-id>
+     multica agent update <agent-id> --runtime-id <runtime-id>
+   ```
+
+   Copy `<runtime-id>` from this output; step 5 needs it. `setup` does not create egress
+   policies; the bridge creates and updates them per actor when a run starts. After the
+   first `setup`, restart the credential provider so it loads the new namespace policy
+   (see below).
+
+5. **Bind an agent and assign an issue**:
+
+   ```sh
+   multica agent update <agent-id> --runtime-id <runtime-id>
+   ```
+
+   Assign an issue to that agent. The bridge claims it, resumes (or creates) the actor,
+   and runs the turn. It posts transcripts and moves the issue to `in_review`.
+
+## Cluster-admin prerequisites
+
+The bridge cannot grant these to itself:
+
+- The Substrate egress gateway installed with
+  `--credential-provider='{"name":"k8s.io"}'`.
+- Actors trusting the gateway CA (the egress trust bundle is projected into the actor
+  template by `setup`).
+- The bridge ServiceAccount in the router's `--ingress-allowed-spiffe-ids` (the
+  `atenet-client` identity is the upstream quickstart default).
+
+`setup` patches the atespace→namespace policy so the bridge's atespace may read Secrets
+in the credential namespace. The credential provider loads that policy once at startup, so
+restart it after the first `setup`:
+
+```sh
+kubectl -n ate-system rollout restart deployment/k8s-credential-provider
+```
+
+## Configuration
+
+Configuration comes from environment variables or a private JSON file (`--config`).
+File fields override env. Unknown keys are rejected. Create the file with mode
+`0600` — the bridge reads it as-is and does not chmod it. The file must never contain
+`multica.token` or `journal.postgres_url`; the bridge rejects them there. Put them in the
+environment (backed by a Kubernetes Secret). Keys are `MULTICA_*`
+for the server/token/workspace/bridge name, `MAX_CONCURRENCY` (legacy, unprefixed),
+`SUBSTRATE_*`, and `JOURNAL_*`. Each key is matched exactly.
+
+| Variable | Role |
+|---|---|
+| `MULTICA_SERVER_URL` | Multica server base URL |
+| `MULTICA_TOKEN` | Workspace daemon token |
+| `MULTICA_WORKSPACE_ID` | Workspace the runtime registers into |
+| `MULTICA_BRIDGE_NAME` | Runtime display name (default `Multica Substrate`) |
+| `MAX_CONCURRENCY` | Concurrent runs (default 3; no cap — size the worker pool for it, see deploy/README) |
+| `SUBSTRATE_API_ENDPOINT` | ateapi gRPC endpoint + auth (in-cluster Service DNS + K8s identity) |
+| `SUBSTRATE_ROUTER_ENDPOINT` | atenet-router for actor ingress |
+| `SUBSTRATE_ATESPACE` | atespace the bridge owns |
+| `SUBSTRATE_CREDENTIAL_NAMESPACE` | namespace holding referenced K8s Secrets |
+| `SUBSTRATE_CREDENTIAL_PROVIDER_NAMESPACE` | namespace where Substrate's k8s.io credential provider is installed (default `ate-system`) |
+| `SUBSTRATE_ACTOR_TTL` | idle actor TTL (default `168h`) |
+| `SUBSTRATE_SNAPSHOT_FIDELITY` | `MEMORY` (default), `VOLUMES`, or `ROOTFS` |
+| `SUBSTRATE_RUN_DEADLINE` | per-run deadline (default `1h`) |
+| `SUBSTRATE_ACTOR_IMAGE` | digest-pinned actor image (required by `setup`) |
+| `SUBSTRATE_ACTOR_MEMORY_MB` / `SUBSTRATE_ACTOR_CPU_MILLIS` | actor resources (default 2048 / 2000) |
+| `JOURNAL_BACKEND` | `sqlite` (default) or `postgres` |
+| `JOURNAL_PATH` | sqlite path (default `/var/lib/multica-substrate/journal.db`) |
+| `JOURNAL_POSTGRES_URL` | Postgres DSN when `JOURNAL_BACKEND=postgres` |
+
+Router TLS (only for an `https` router endpoint; never downgraded):
+
+| Variable | Role |
+|---|---|
+| `SUBSTRATE_ROUTER_CA_FILE` | PEM bundle added to the router TLS roots |
+| `SUBSTRATE_ROUTER_CLIENT_CERT_FILE` | key-first credential bundle (or certificate chain with a separate key) |
+| `SUBSTRATE_ROUTER_CLIENT_KEY_FILE` | separate private key when the cert file is certificate-only |
+| `SUBSTRATE_ROUTER_SERVER_NAME` | SNI/verification name override (e.g. when port-forwarding) |
+
+Provider profiles and agent bindings live in the same JSON config:
+
+```json
+{
+  "provider_profiles": {
+    "opencode-default": {
+      "actor_template": "multica-opencode",
+      "model": "anthropic/claude-sonnet-4-5",
+      "model_provider": "anthropic",
+      "agents": ["build"]
+    }
+  },
+  "agent_bindings": { "<multica-agent-uuid>": { "profile": "opencode-default" } },
+  "default_profile": "opencode-default"
+}
+```
+
+- Multica agents bind to the runtime with `multica agent update <agent-id>
+  --runtime-id <runtime-id>`; unlisted agents use `default_profile`.
+- A profile may set `git_hosts` (default `github.com` and `api.github.com`); the
+  bridge registers git credential egress for those hosts.
+- The profile records a fingerprint in the journal; a profile change triggers a fresh
+  actor rather than resuming a mismatched one.
+- The bridge links agents to profiles; it never creates or edits remote resources.
+- `setup` is idempotent. It creates the ActorTemplates from the profile config, patches
+  the atespace→namespace policy, creates the placeholder Secrets, and then registers,
+  printing `runtime_id`. Egress policies are per-actor and are applied by the bridge
+  when a run starts, not by `setup`.
+- A profile selects the agent provider. OpenCode V2 is the current implementation; the
+  profile and template names are conventions, not requirements.
+
+## Security model
+
+The actor holds no Multica, git, or model credentials. Git PATs, model API keys, and the
+task-scoped Multica token live in K8s Secrets and are injected by the egress gateway on
+requests the actor's `EgressPolicy` allows. A prompt-injected actor can only make requests
+the policy already permits, and those injected values never enter the sandbox, its
+snapshots, or its logs. The one shared secret that is expected in the sandbox is the
+template-level `OPENCODE_SERVER_PASSWORD` for the actor's own agent server. The
+bridge refuses to start without it, and `setup` fails with an explicit error
+when it is unset, because the actor agent server would otherwise run
+unauthenticated — so scope it to the deployment and rotate it with the template.
+
+## Limitations
+
+- **HTTPS-only egress.** The runtime emits no `http` rules. SSH git is unsupported by
+  construction.
+- **Single instance per configuration.** The journal is the only state. SQLite is
+  single-writer, and the chart refuses `replicaCount > 1` for either journal backend.
+  Postgres is supported for the journal, but the bridge still assumes one active
+  instance; a failover can release the advisory lock until restart.
+- **No managed in-app configuration.** Runtime cards, encrypted credentials in Postgres,
+  supervisor elections, and migrations are out of scope; they belong in Multica's server.
+- **No model shipping or proxying.** Model credentials belong to the operator; the bridge
+  only registers them for egress injection.
+
+## Development
+
+```sh
+mise run build      # bin/multica-substrate
+mise run vet
+mise run test       # go test -race ./...
+mise run lint
+mise run tls-guard  # weakened-TLS check
+mise run actionlint # .github/workflows
+mise run image-bridge
+```
+
+The kind integration suite is build-tagged and needs a cluster:
+
+```sh
+mise run kind-up    # create the cluster, install Substrate, push the fixture image
+KUBECONFIG="$PWD/.state/.kubeconfig" mise run integration
+mise run kind-down
+```
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## License
+
+Apache-2.0. See [`LICENSE`](LICENSE).

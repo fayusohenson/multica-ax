@@ -1,0 +1,84 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: multica-substrate
+  namespace: multica-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+---
+# Release namespace: task-token Secrets (rotate at run start, blank/clear at
+# run end, delete when the actor is deleted). No listing: the bridge only
+# touches Secrets whose names it derives. Nothing reads release-namespace
+# ConfigMaps.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: multica-substrate
+  namespace: multica-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: multica-substrate
+  namespace: multica-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: multica-substrate
+subjects:
+  - kind: ServiceAccount
+    name: multica-substrate
+    namespace: multica-system
+---
+# The credential provider loads its namespace policy once at startup. setup
+# patches this one ConfigMap so the bridge's atespace may read the credential
+# namespace, then asks the operator to restart k8s-credential-provider.
+#
+# RBAC cannot restrict `create` to a resourceName (the object does not exist
+# yet), so `get`/`update` are scoped by name and `create` is granted separately
+# without a resourceName. This is the narrowest expressible policy.
+#
+# The namespace below is Substrate's default install namespace (ate-system).
+# If the credential provider is installed elsewhere, edit BOTH objects below
+# to that namespace (the Helm chart takes this as
+# substrate.credentialProviderNamespace), and set the bridge's
+# SUBSTRATE_CREDENTIAL_PROVIDER_NAMESPACE to match.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: multica-substrate-credential-provider-policy
+  namespace: ate-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["k8s-credential-provider-namespace-policy"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: multica-substrate-credential-provider-policy
+  namespace: ate-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: multica-substrate-credential-provider-policy
+subjects:
+  - kind: ServiceAccount
+    name: multica-substrate
+    namespace: multica-system

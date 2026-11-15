@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+
+#MISE description="Create the integration kind cluster and install Substrate"
+# Copyright 2026 The Multica Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Creates a kind cluster with the feature gates and local registry Substrate
+# needs, installs the Substrate control plane, and builds/pushes the fixture
+# agent image used by test/integration.
+#
+# The cluster and registry shape are ported from Substrate's
+# hack/create-kind-cluster.sh (Apache-2.0); see CONTRIBUTING.md.
+
+set -o errexit -o nounset -o pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-multica-it}"
+# ate-setup reads KIND_CLUSTER_NAME to load images into the right kind cluster;
+# export the resolved value so the default name reaches it too.
+export KIND_CLUSTER_NAME
+KUBECTL_CONTEXT="kind-${KIND_CLUSTER_NAME}"
+REGISTRY_NAME="${KIND_REGISTRY_NAME:-kind-registry}"
+REGISTRY_PORT="${KIND_REGISTRY_PORT:-5001}"
+INTEGRATION_ATESPACE="${INTEGRATION_ATESPACE:-multica-it}"
+INTEGRATION_CREDENTIAL_NAMESPACE="${INTEGRATION_CREDENTIAL_NAMESPACE:-multica-system}"
+INTEGRATION_WORKER_NAMESPACE="${INTEGRATION_WORKER_NAMESPACE:-multica-it-workers}"
+WORKER_POOL_NAME="${INTEGRATION_WORKER_POOL:-multica-it}"
+WORKER_POOL_REPLICAS="${INTEGRATION_WORKER_REPLICAS:-2}"
+SUBSTRATE_SRC="${SUBSTRATE_SRC:-${ROOT}/../substrate}"
+# Set to a release tag to install the published images (ghcr.io/agent-substrate/
+# substrate) instead of building from the checkout. CI sets it; local runs leave
+# it empty and build, per ate-setup's own developer-first default.
+INTEGRATION_SUBSTRATE_IMAGE_TAG="${INTEGRATION_SUBSTRATE_IMAGE_TAG:-}"
+SUBSTRATE_IMAGE_REPO="${SUBSTRATE_IMAGE_REPO:-ghcr.io/agent-substrate/substrate}"
+KUBECONFIG_PATH="${INTEGRATION_KUBECONFIG:-${ROOT}/.state/.kubeconfig}"
+FIXTURE_IMAGE_REPO="${FIXTURE_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-substrate-fixture-agent}"
+FIXTURE_IMAGE_TAG="${FIXTURE_IMAGE_TAG:-it}"
+FIXTURE_IMAGE_DIGEST_FILE="${ROOT}/.state/.fixture-agent-image"
+OPENCODE_BASE_IMAGE="${OPENCODE_BASE_IMAGE:-ghcr.io/fayusohenson/multica-substrate-actor-base:dev}"
+OPENCODE_ACTOR_IMAGE="${OPENCODE_ACTOR_IMAGE:-ghcr.io/fayusohenson/multica-substrate-actor-opencode:dev}"
+OPENCODE_REAL_REPO="${OPENCODE_REAL_REPO:-localhost:${REGISTRY_PORT}/multica-substrate-opencode-real}"
+OPENCODE_REAL_TAG="${OPENCODE_REAL_TAG:-it}"
+OPENCODE_REAL_DIGEST_FILE="${ROOT}/.state/.opencode-real-image"
+KIND_CONFIG="${ROOT}/.state/.kind-config.yaml"
+mkdir -p "${ROOT}/.state"
+# PodCertificateRequest is only served by Kubernetes v1.36+, and the bridge
+# chart requires 1.37+ for the clusterTrustBundle projection; pin one node
+# image explicitly instead of silently creating an unusable cluster.
+KIND_NODE_IMAGE="${KIND_NODE_IMAGE:-kindest/node:v1.37.0}"
+
+INGRESS_SPIFFE_IDS="spiffe://cluster.local/ns/${INTEGRATION_CREDENTIAL_NAMESPACE}/sa/multica-substrate,spiffe://cluster.local/ns/ate-system/sa/atenet-client"
+
+require() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "error: $1 is required but was not found on PATH" >&2
+    exit 1
+  fi
+}
+
+require docker
+require kind
+require kubectl
+require go
+
+if ! docker info >/dev/null 2>&1; then
+  echo "error: Docker is not reachable; start Docker and re-run" >&2
+  exit 1
+fi
+
+if [[ "${KIND_NODE_IMAGE}" =~ ^kindest/node:v1\.([0-9]+)\. ]] && ((BASH_REMATCH[1] < 37)); then
+  cat >&2 <<EOF
+error: KIND_NODE_IMAGE=${KIND_NODE_IMAGE} is too old for this integration cluster.
+
+The bridge chart requires Kubernetes v1.37+ (clusterTrustBundle projection),
+and Substrate's podcertificate controller needs the PodCertificateRequest
+feature gate. An older node image leaves the kubelet in a crash loop
+("unrecognized feature gate: PodCertificateRequest") and kubeadm eventually
+times out waiting for the control plane.
+
+Use kindest/node:v1.37.0 or newer (the default), e.g.:
+
+  KIND_NODE_IMAGE=kindest/node:v1.37.0 mise run kind-up
+EOF
+  exit 1
+fi
+
+if [[ ! -d "${SUBSTRATE_SRC}" ]]; then
+  cat >&2 <<EOF
+error: Substrate checkout not found at ${SUBSTRATE_SRC}
+
+Set SUBSTRATE_SRC to a Substrate checkout containing cmd/ate-setup, for
+example:
+
+  SUBSTRATE_SRC=/path/to/substrate mise run kind-up
+EOF
+  exit 1
+fi
+if [[ ! -d "${SUBSTRATE_SRC}/cmd/ate-setup" ]]; then
+  echo "error: ${SUBSTRATE_SRC} does not look like a Substrate checkout (no cmd/ate-setup)" >&2
+  exit 1
+fi
+
+export KUBECONFIG="${KUBECONFIG_PATH}"
+
+echo "Setting up local registry ${REGISTRY_NAME} on port ${REGISTRY_PORT}..."
+if [[ "$(docker inspect -f '{{.State.Running}}' "${REGISTRY_NAME}" 2>/dev/null || true)" == "true" ]]; then
+  # Capture first: `docker port | grep -q` can SIGPIPE docker under pipefail and
+  # make a healthy registry look unmapped. Match the port at end of a line so
+  # 50010 does not satisfy 5001.
+  registry_ports="$(docker port "${REGISTRY_NAME}" 2>/dev/null || true)"
+  if ! grep -qE "[:.]${REGISTRY_PORT}$" <<<"${registry_ports}"; then
+    echo "Registry exists but is not mapped to port ${REGISTRY_PORT}; recreating..."
+    docker rm -f "${REGISTRY_NAME}" >/dev/null
+  fi
+fi
+if [[ "$(docker inspect -f '{{.State.Running}}' "${REGISTRY_NAME}" 2>/dev/null || true)" != "true" ]]; then
+  docker run \
+    -d --restart=always \
+    -p "127.0.0.1:${REGISTRY_PORT}:5000" \
+    --network bridge --name "${REGISTRY_NAME}" \
+    registry:3 >/dev/null
+fi
+
+echo "Writing kind config for ${KIND_CLUSTER_NAME}..."
+cat >"${KIND_CONFIG}" <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+# The podcertificate-controller depends on ClusterTrustBundle and
+# PodCertificateRequest, which are not enabled by default.
+featureGates:
+  ClusterTrustBundle: true
+  ClusterTrustBundleProjection: true
+  PodCertificateRequest: true
+runtimeConfig:
+  "certificates.k8s.io/v1beta1": "true"
+networking:
+  ipFamily: ipv4
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  serializeImagePulls: false
+  maxParallelImagePulls: 4
+EOF
+
+echo "Deleting any existing kind cluster ${KIND_CLUSTER_NAME}..."
+kind delete cluster --name "${KIND_CLUSTER_NAME}" >/dev/null 2>&1 || true
+
+echo "Creating kind cluster ${KIND_CLUSTER_NAME} (node image ${KIND_NODE_IMAGE})..."
+if ! kind create cluster --name "${KIND_CLUSTER_NAME}" --image "${KIND_NODE_IMAGE}" \
+  --config "${KIND_CONFIG}" --kubeconfig "${KUBECONFIG_PATH}" --wait 180s; then
+  cat >&2 <<EOF
+
+error: kind could not create the ${KIND_CLUSTER_NAME} control plane.
+
+Common causes and checks:
+  - Node image too old: the chart needs Kubernetes v1.37+ and the
+    PodCertificateRequest feature gate. If the kubelet panics with
+    "unrecognized feature gate: PodCertificateRequest", set
+    KIND_NODE_IMAGE=kindest/node:v1.37.0 (or newer) and retry.
+  - Docker VM resources/cgroups: confirm Docker has at least 4 CPUs and 8 GiB
+    RAM and runs a cgroup v2 systemd VM (Docker Desktop, or colima with
+    "colima start --cpu 4 --memory 8").
+  - Kubernetes version skew: \`kind version\` should be v0.29.0 or newer.
+
+The node container is removed on failure. To inspect the kubelet journal,
+retry the create by hand:
+
+  kind create cluster --name ${KIND_CLUSTER_NAME} --image ${KIND_NODE_IMAGE} \\
+    --config "${KIND_CONFIG}" --kubeconfig "${KUBECONFIG_PATH}" --retain
+  docker exec ${KIND_CLUSTER_NAME}-control-plane journalctl -u kubelet --no-pager
+  kind delete cluster --name ${KIND_CLUSTER_NAME}
+EOF
+  exit 1
+fi
+
+# Proxy ARP/NDP is needed by Substrate's loopback pod-to-pod networking.
+echo "Enabling Proxy ARP/NDP on kind nodes..."
+for node in $(kind get nodes --name "${KIND_CLUSTER_NAME}"); do
+  docker exec "${node}" sysctl net.ipv4.conf.all.proxy_arp=1 >/dev/null
+  docker exec "${node}" sysctl -e net.ipv6.conf.all.proxy_ndp=1 >/dev/null
+done
+
+echo "Adding the local registry to kind nodes..."
+REGISTRY_DIR="/etc/containerd/certs.d/localhost:${REGISTRY_PORT}"
+for node in $(kind get nodes --name "${KIND_CLUSTER_NAME}"); do
+  docker exec "${node}" mkdir -p "${REGISTRY_DIR}"
+  printf '[host."http://%s:5000"]\n' "${REGISTRY_NAME}" |
+    docker exec -i "${node}" cp /dev/stdin "${REGISTRY_DIR}/hosts.toml"
+done
+
+echo "Connecting the local registry to the kind network..."
+if [[ "$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' "${REGISTRY_NAME}")" == "null" ]]; then
+  docker network connect kind "${REGISTRY_NAME}"
+fi
+
+echo "Documenting the local registry in the cluster..."
+kubectl --context="${KUBECTL_CONTEXT}" apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: local-registry-hosting
+  namespace: kube-public
+data:
+  localRegistryHosting.v1: |
+    host: "localhost:${REGISTRY_PORT}"
+    help: "https://kind.sigs.k8s.io/docs/user/local-registry/"
+EOF
+
+echo "Creating integration namespaces and credential-provider policy..."
+kubectl --context="${KUBECTL_CONTEXT}" create namespace "ate-system" --dry-run=client -o yaml |
+  kubectl --context="${KUBECTL_CONTEXT}" apply -f - >/dev/null
+kubectl --context="${KUBECTL_CONTEXT}" create namespace "${INTEGRATION_CREDENTIAL_NAMESPACE}" --dry-run=client -o yaml |
+  kubectl --context="${KUBECTL_CONTEXT}" apply -f - >/dev/null
+kubectl --context="${KUBECTL_CONTEXT}" create namespace "${INTEGRATION_WORKER_NAMESPACE}" --dry-run=client -o yaml |
+  kubectl --context="${KUBECTL_CONTEXT}" apply -f - >/dev/null
+kubectl --context="${KUBECTL_CONTEXT}" -n ate-system apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: k8s-credential-provider-namespace-policy
+data:
+  namespace-policy.yaml: |
+    policies:
+    - atespace: ${INTEGRATION_ATESPACE}
+      allowedNamespaces:
+      - ${INTEGRATION_CREDENTIAL_NAMESPACE}
+EOF
+
+ate_setup_args=()
+if [[ -n "${INTEGRATION_SUBSTRATE_IMAGE_TAG}" ]]; then
+  ate_setup_args+=(--image-repo="${SUBSTRATE_IMAGE_REPO}" --image-tag="${INTEGRATION_SUBSTRATE_IMAGE_TAG}")
+fi
+
+echo "Installing Substrate into ${KUBECTL_CONTEXT} (builds control-plane images unless INTEGRATION_SUBSTRATE_IMAGE_TAG is set)..."
+# gvisor only: the suite never runs microVM actors, and the microvm
+# SandboxConfig costs a guest-asset download + upload on every install.
+(
+  cd "${SUBSTRATE_SRC}"
+  NO_DEV_ENV=true \
+    ATE_INSTALL_KIND=true \
+    go run ./cmd/ate-setup deploy ate-system \
+    --context="${KUBECTL_CONTEXT}" \
+    --kubeconfig="${KUBECONFIG_PATH}" \
+    --sandbox-classes=gvisor \
+    --credential-provider='{"name":"k8s.io"}' \
+    --ingress-allowed-spiffe-ids="${INGRESS_SPIFFE_IDS}" \
+    "${ate_setup_args[@]}"
+)
+
+WORKER_IMAGE=""
+if [[ -n "${INTEGRATION_SUBSTRATE_IMAGE_TAG}" ]]; then
+  WORKER_IMAGE="${SUBSTRATE_IMAGE_REPO}/ateworker-gvisor:${INTEGRATION_SUBSTRATE_IMAGE_TAG}"
+else
+echo "Building and pushing the worker images..."
+worker_refs="$(
+  cd "${SUBSTRATE_SRC}"
+  NO_DEV_ENV=true ATE_INSTALL_KIND=true go run ./cmd/ate-setup publish worker-images
+)"
+WORKER_IMAGE="$(printf '%s\n' "${worker_refs}" | sed -n 's/^ateworker-gvisor: //p' | tail -n 1)"
+if [[ -z "${WORKER_IMAGE}" ]]; then
+  echo "error: could not determine the pushed ateworker-gvisor image" >&2
+  exit 1
+fi
+fi
+
+echo "Creating gVisor WorkerPool ${WORKER_POOL_NAME} in ${INTEGRATION_WORKER_NAMESPACE}..."
+kubectl --context="${KUBECTL_CONTEXT}" -n "${INTEGRATION_WORKER_NAMESPACE}" apply -f - >/dev/null <<EOF
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: ${WORKER_POOL_NAME}
+  namespace: ${INTEGRATION_WORKER_NAMESPACE}
+  labels:
+    workload: ${WORKER_POOL_NAME}
+spec:
+  replicas: ${WORKER_POOL_REPLICAS}
+  workerImage: ${WORKER_IMAGE}
+  sandboxClasses:
+  - name: gvisor
+  template:
+    resources:
+      limits:
+        cpu: "1"
+        memory: 2Gi
+      requests:
+        cpu: 250m
+        memory: 2Gi
+EOF
+
+# The ate-controller creates the worker Deployment from the WorkerPool CR
+# asynchronously; on a fast runner rollout status can hit it before it exists.
+worker_deploy=""
+for _ in $(seq 1 60); do
+  if kubectl --context="${KUBECTL_CONTEXT}" -n "${INTEGRATION_WORKER_NAMESPACE}" \
+    get deployment "${WORKER_POOL_NAME}" >/dev/null 2>&1; then
+    worker_deploy=1
+    break
+  fi
+  sleep 2
+done
+if [[ -z "${worker_deploy}" ]]; then
+  echo "error: the worker Deployment ${WORKER_POOL_NAME} never appeared; ate-controller logs:" >&2
+  kubectl --context="${KUBECTL_CONTEXT}" -n ate-system logs deployment/ate-controller --tail=20 2>&1 | sed 's/^/  /' >&2
+  exit 1
+fi
+kubectl --context="${KUBECTL_CONTEXT}" -n "${INTEGRATION_WORKER_NAMESPACE}" \
+  rollout status "deployment/${WORKER_POOL_NAME}" --timeout=300s || {
+  echo "error: worker pool rollout failed; worker pods and recent events:" >&2
+  kubectl --context="${KUBECTL_CONTEXT}" -n "${INTEGRATION_WORKER_NAMESPACE}" get pods -o wide >&2
+  kubectl --context="${KUBECTL_CONTEXT}" -n "${INTEGRATION_WORKER_NAMESPACE}" describe pods >&2
+  kubectl --context="${KUBECTL_CONTEXT}" -n "${INTEGRATION_WORKER_NAMESPACE}" events --sort-by=.lastTimestamp >&2
+  exit 1
+}
+
+echo "Building and pushing the fixture agent image..."
+docker build -f "${ROOT}/images/fixture-agent/Dockerfile" -t "${FIXTURE_IMAGE_REPO}:${FIXTURE_IMAGE_TAG}" "${ROOT}/images/fixture-agent"
+docker push "${FIXTURE_IMAGE_REPO}:${FIXTURE_IMAGE_TAG}" >/dev/null
+
+fixture_digest="$(
+  docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${FIXTURE_IMAGE_REPO}:${FIXTURE_IMAGE_TAG}" |
+    grep "@sha256:" | head -n 1 || true
+)"
+if [[ -z "${fixture_digest}" ]]; then
+  echo "error: could not determine the pushed fixture image digest" >&2
+  exit 1
+fi
+printf '%s\n' "${fixture_digest}" >"${FIXTURE_IMAGE_DIGEST_FILE}"
+
+echo "Building the real-OpenCode integration image..."
+# The test image FROMs the production actor image, so build the actor chain
+# (base -> opencode) first, then the test image, then push and pin its digest.
+docker build -f "${ROOT}/images/base/Dockerfile" -t "${OPENCODE_BASE_IMAGE}" "${ROOT}/images/base" >/dev/null
+docker build -f "${ROOT}/images/opencode/Dockerfile" -t "${OPENCODE_ACTOR_IMAGE}" "${ROOT}/images/opencode" >/dev/null
+docker build -f "${ROOT}/images/opencode-real/Dockerfile" -t "${OPENCODE_REAL_REPO}:${OPENCODE_REAL_TAG}" "${ROOT}/images/opencode-real" >/dev/null
+docker push "${OPENCODE_REAL_REPO}:${OPENCODE_REAL_TAG}" >/dev/null
+
+opencode_real_digest="$(
+  docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${OPENCODE_REAL_REPO}:${OPENCODE_REAL_TAG}" |
+    grep "@sha256:" | head -n 1 || true
+)"
+if [[ -z "${opencode_real_digest}" ]]; then
+  echo "error: could not determine the pushed real-OpenCode image digest" >&2
+  exit 1
+fi
+printf '%s\n' "${opencode_real_digest}" >"${OPENCODE_REAL_DIGEST_FILE}"
+
+cat <<EOF
+
+kind cluster ready: ${KUBECTL_CONTEXT}
+kubeconfig:        ${KUBECONFIG_PATH}
+fixture image:     ${fixture_digest}
+real-opencode image: ${opencode_real_digest}
+
+Run the suite with:
+
+  KUBECONFIG=${KUBECONFIG_PATH} \\
+  INTEGRATION_ATESPACE=${INTEGRATION_ATESPACE} \\
+  INTEGRATION_CREDENTIAL_NAMESPACE=${INTEGRATION_CREDENTIAL_NAMESPACE} \\
+  INTEGRATION_FIXTURE_IMAGE=${fixture_digest} \\
+  mise run integration
+EOF

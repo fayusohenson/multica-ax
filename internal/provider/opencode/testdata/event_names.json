@@ -1,0 +1,11 @@
+{
+  "EventTextEnded": "session.text.ended",
+  "EventToolCalled": "session.tool.called",
+  "EventToolSuccess": "session.tool.success",
+  "EventToolFailed": "session.tool.failed",
+  "EventExecutionSucceeded": "session.execution.succeeded",
+  "EventExecutionFailed": "session.execution.failed",
+  "EventExecutionInterrupted": "session.execution.interrupted",
+  "EventPermissionAsked": "permission.asked",
+  "EventLogSynced": "log.synced"
+}

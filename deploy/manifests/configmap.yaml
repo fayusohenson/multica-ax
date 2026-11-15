@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: multica-substrate-config
+  namespace: multica-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+data:
+  # This example leaves multica.workspace_id empty on purpose. config.Load
+  # refuses to start until the operator supplies it, so a default install can
+  # never register a runtime in the wrong workspace. Credentials (MULTICA_TOKEN,
+  # OPENCODE_SERVER_PASSWORD, JOURNAL_POSTGRES_URL, ...) never belong here; they
+  # arrive through the multica-substrate-env Secret (see
+  # deploy/env-secret.example.yaml).
+  config.json: |
+    {
+      "multica": {
+        "server_url": "",
+        "bridge_name": "Multica Substrate",
+        "workspace_id": "",
+        "max_concurrency": 3
+      },
+      "substrate": {
+        "api_endpoint": "",
+        "router_endpoint": "",
+        "atespace": "",
+        "credential_namespace": "multica-system",
+        "actor_ttl": "168h",
+        "run_deadline": "1h",
+        "snapshot_fidelity": "MEMORY",
+        "actor_image": "",
+        "actor_memory_mb": 2048,
+        "actor_cpu_millis": 2000
+      },
+      "journal": {
+        "backend": "sqlite",
+        "path": "/var/lib/multica-substrate/journal.db"
+      },
+      "provider_profiles": {
+        "opencode-default": {
+          "actor_template": "multica-opencode",
+          "model": "anthropic/claude-sonnet-4-5",
+          "model_provider": "anthropic",
+          "git_hosts": ["github.com", "api.github.com"]
+        }
+      },
+      "agent_bindings": {},
+      "default_profile": "opencode-default"
+    }

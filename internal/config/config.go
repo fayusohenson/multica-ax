@@ -1,0 +1,504 @@
+// Package config loads and validates the bridge configuration from
+// environment variables and a strict JSON config file.
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Profile describes a Multica agent profile.
+type Profile struct {
+	ActorTemplate string   `json:"actor_template"` // required
+	Model         string   `json:"model"`          // required
+	Agents        []string `json:"agents"`         // opencode agent names, optional
+	GitHosts      []string `json:"git_hosts"`      // default ["github.com","api.github.com"]
+	ModelProvider string   `json:"model_provider"` // e.g. "anthropic"; drives egress rules
+
+	// ModelAuthHeader and ModelAuthPrefix override the egress credential
+	// header/prefix for the model provider. Empty means "use the provider
+	// default" (substrate.ModelAuthHeader). Most providers use
+	// "Authorization" + "Bearer "; Anthropic uses "x-api-key" and Google uses
+	// "x-goog-api-key", both with no prefix.
+	ModelAuthHeader string `json:"model_auth_header,omitempty"`
+	ModelAuthPrefix string `json:"model_auth_prefix,omitempty"`
+}
+
+// Binding maps a Multica agent ID to a profile name.
+type Binding struct {
+	Profile string `json:"profile"`
+}
+
+// Config is the top-level runtime configuration.
+type Config struct {
+	Multica struct {
+		ServerURL      string `json:"server_url"`
+		Token          string `json:"token"`
+		WorkspaceID    string `json:"workspace_id"`
+		BridgeName     string `json:"bridge_name"`     // default "Multica Substrate"
+		MaxConcurrency int    `json:"max_concurrency"` // default 3
+	} `json:"multica"`
+	Substrate struct {
+		APIEndpoint         string `json:"api_endpoint"`
+		RouterEndpoint      string `json:"router_endpoint"`
+		Atespace            string `json:"atespace"`
+		CredentialNamespace string `json:"credential_namespace"`
+		// CredentialProviderNamespace is the namespace Substrate's k8s.io
+		// credential provider is installed in; default "ate-system".
+		CredentialProviderNamespace string        `json:"credential_provider_namespace"`
+		ActorTTL                    time.Duration `json:"actor_ttl"`         // default 168h
+		RunDeadline                 time.Duration `json:"run_deadline"`      // default 1h
+		SnapshotFidelity            string        `json:"snapshot_fidelity"` // default "MEMORY"
+		// ActorImage, ActorMemoryMB and ActorCPUMillis supply ActorTemplate
+		// inputs. The image must be digest-pinned and is required by `setup`
+		// only; the running bridge never creates templates, so config.Load does
+		// not require it.
+		ActorImage     string `json:"actor_image"`
+		ActorMemoryMB  int32  `json:"actor_memory_mb"`  // default 2048
+		ActorCPUMillis int32  `json:"actor_cpu_millis"` // default 2000
+	} `json:"substrate"`
+	Journal struct {
+		Backend     string `json:"backend"` // "sqlite" (default) | "postgres"
+		Path        string `json:"path"`    // default "/var/lib/multica-substrate/journal.db"
+		PostgresURL string `json:"postgres_url"`
+	} `json:"journal"`
+	// OpenCodeServerPassword is the shared OpenCode Basic-auth password
+	// (OPENCODE_SERVER_PASSWORD). Like the daemon token it comes from the
+	// environment only; it is carried here so a reload can report password
+	// rotation as restart-required instead of silently keeping the old value.
+	OpenCodeServerPassword string             `json:"-"`
+	Profiles               map[string]Profile `json:"provider_profiles"` // required, >=1
+	Bindings               map[string]Binding `json:"agent_bindings"`
+	DefaultProfile         string             `json:"default_profile"` // required
+}
+
+// fileConfig mirrors Config but uses string (and pointer) fields so that
+// unset JSON keys are distinguishable from zero values. Durations arrive as
+// strings and are parsed separately.
+type fileConfig struct {
+	Multica *struct {
+		ServerURL      string          `json:"server_url"`
+		Token          json.RawMessage `json:"token"`
+		WorkspaceID    string          `json:"workspace_id"`
+		BridgeName     string          `json:"bridge_name"`
+		MaxConcurrency *int            `json:"max_concurrency"`
+	} `json:"multica"`
+	Substrate *struct {
+		APIEndpoint         string `json:"api_endpoint"`
+		RouterEndpoint      string `json:"router_endpoint"`
+		Atespace            string `json:"atespace"`
+		CredentialNamespace string `json:"credential_namespace"`
+		// CredentialProviderNamespace is where Substrate's k8s.io credential
+		// provider is installed; defaults to "ate-system".
+		CredentialProviderNamespace string `json:"credential_provider_namespace"`
+		ActorTTL                    string `json:"actor_ttl"`
+		RunDeadline                 string `json:"run_deadline"`
+		SnapshotFidelity            string `json:"snapshot_fidelity"`
+		ActorImage                  string `json:"actor_image"`
+		ActorMemoryMB               *int32 `json:"actor_memory_mb"`
+		ActorCPUMillis              *int32 `json:"actor_cpu_millis"`
+	} `json:"substrate"`
+	Journal *struct {
+		Backend     string          `json:"backend"`
+		Path        string          `json:"path"`
+		PostgresURL json.RawMessage `json:"postgres_url"`
+	} `json:"journal"`
+	Profiles       map[string]Profile `json:"provider_profiles"`
+	Bindings       map[string]Binding `json:"agent_bindings"`
+	DefaultProfile string             `json:"default_profile"`
+}
+
+func defaultConfig() Config {
+	cfg := Config{}
+	cfg.Multica.BridgeName = "Multica Substrate"
+	cfg.Multica.MaxConcurrency = 3
+	cfg.Substrate.ActorTTL = 168 * time.Hour
+	cfg.Substrate.RunDeadline = time.Hour
+	cfg.Substrate.SnapshotFidelity = "MEMORY"
+	cfg.Substrate.CredentialProviderNamespace = "ate-system"
+	cfg.Substrate.ActorMemoryMB = 2048
+	cfg.Substrate.ActorCPUMillis = 2000
+	cfg.Journal.Backend = "sqlite"
+	cfg.Journal.Path = "/var/lib/multica-substrate/journal.db"
+	cfg.Profiles = map[string]Profile{}
+	cfg.Bindings = map[string]Binding{}
+	return cfg
+}
+
+var defaultGitHosts = []string{"github.com", "api.github.com"}
+
+// Load reads env (MULTICA_*/SUBSTRATE_*/JOURNAL_* with exact names below),
+// then optionally --config JSON (file fields override env; unknown keys rejected).
+func Load(env []string, jsonConfig []byte) (Config, error) {
+	cfg := defaultConfig()
+
+	envMap := map[string]string{}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+
+	// Apply env values (defaults < env < file).
+	if v, ok := envMap["MULTICA_SERVER_URL"]; ok {
+		cfg.Multica.ServerURL = v
+	}
+	if v, ok := envMap["MULTICA_TOKEN"]; ok {
+		cfg.Multica.Token = v
+	}
+	if v, ok := envMap["MULTICA_WORKSPACE_ID"]; ok {
+		cfg.Multica.WorkspaceID = v
+	}
+	if v, ok := envMap["MULTICA_BRIDGE_NAME"]; ok {
+		cfg.Multica.BridgeName = v
+	}
+	if v, ok := envMap["MAX_CONCURRENCY"]; ok && v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MAX_CONCURRENCY %q: %w", v, err)
+		}
+		cfg.Multica.MaxConcurrency = n
+	}
+	if v, ok := envMap["SUBSTRATE_API_ENDPOINT"]; ok {
+		cfg.Substrate.APIEndpoint = v
+	}
+	if v, ok := envMap["SUBSTRATE_ROUTER_ENDPOINT"]; ok {
+		cfg.Substrate.RouterEndpoint = v
+	}
+	if v, ok := envMap["SUBSTRATE_ATESPACE"]; ok {
+		cfg.Substrate.Atespace = v
+	}
+	if v, ok := envMap["SUBSTRATE_CREDENTIAL_NAMESPACE"]; ok {
+		cfg.Substrate.CredentialNamespace = v
+	}
+	if v, ok := envMap["SUBSTRATE_CREDENTIAL_PROVIDER_NAMESPACE"]; ok {
+		cfg.Substrate.CredentialProviderNamespace = v
+	}
+	if v, ok := envMap["SUBSTRATE_ACTOR_TTL"]; ok && v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid SUBSTRATE_ACTOR_TTL %q: %w", v, err)
+		}
+		cfg.Substrate.ActorTTL = d
+	}
+	if v, ok := envMap["SUBSTRATE_RUN_DEADLINE"]; ok && v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid SUBSTRATE_RUN_DEADLINE %q: %w", v, err)
+		}
+		cfg.Substrate.RunDeadline = d
+	}
+	if v, ok := envMap["SUBSTRATE_SNAPSHOT_FIDELITY"]; ok {
+		cfg.Substrate.SnapshotFidelity = v
+	}
+	if v, ok := envMap["SUBSTRATE_ACTOR_IMAGE"]; ok {
+		cfg.Substrate.ActorImage = v
+	}
+	if v, ok := envMap["SUBSTRATE_ACTOR_MEMORY_MB"]; ok && v != "" {
+		n, err := strconv.ParseInt(v, 10, 32)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid SUBSTRATE_ACTOR_MEMORY_MB %q: %w", v, err)
+		}
+		cfg.Substrate.ActorMemoryMB = int32(n)
+	}
+	if v, ok := envMap["SUBSTRATE_ACTOR_CPU_MILLIS"]; ok && v != "" {
+		n, err := strconv.ParseInt(v, 10, 32)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid SUBSTRATE_ACTOR_CPU_MILLIS %q: %w", v, err)
+		}
+		cfg.Substrate.ActorCPUMillis = int32(n)
+	}
+	if v, ok := envMap["JOURNAL_BACKEND"]; ok {
+		cfg.Journal.Backend = v
+	}
+	if v, ok := envMap["JOURNAL_PATH"]; ok {
+		cfg.Journal.Path = v
+	}
+	if v, ok := envMap["JOURNAL_POSTGRES_URL"]; ok {
+		cfg.Journal.PostgresURL = v
+	}
+	if v, ok := envMap["OPENCODE_SERVER_PASSWORD"]; ok {
+		cfg.OpenCodeServerPassword = v
+	}
+
+	if len(jsonConfig) > 0 {
+		if err := applyFile(&cfg, jsonConfig); err != nil {
+			return Config{}, err
+		}
+	}
+
+	for name, p := range cfg.Profiles {
+		if p.GitHosts == nil {
+			p.GitHosts = slices.Clone(defaultGitHosts)
+			cfg.Profiles[name] = p
+		}
+	}
+
+	if err := cfg.validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// topLevelKeys is the allowlist of keys permitted at the top level of the JSON
+// config. Unknown top-level keys are rejected with the exact error text the
+// brief requires, independent of encoding/json's message wording.
+var topLevelKeys = map[string]bool{
+	"multica":           true,
+	"substrate":         true,
+	"journal":           true,
+	"provider_profiles": true,
+	"agent_bindings":    true,
+	"default_profile":   true,
+}
+
+func applyFile(cfg *Config, data []byte) error {
+	rawDec := json.NewDecoder(bytes.NewReader(data))
+	var top map[string]json.RawMessage
+	if err := rawDec.Decode(&top); err != nil {
+		return err
+	}
+	for k := range top {
+		if !topLevelKeys[k] {
+			return fmt.Errorf("unknown config key %q", k)
+		}
+	}
+
+	// Strict struct decode (unknown nested fields rejected and mapped).
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var fc fileConfig
+	if err := dec.Decode(&fc); err != nil {
+		return mapJSONError(err)
+	}
+	// Reject trailing data (e.g. `{...} {...}` or `{...} trailing`).
+	var extra struct{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("trailing data after JSON config")
+	}
+
+	// Secrets never belong in the JSON config file: it is commonly a
+	// ConfigMap (world-readable to the namespace) and is logged/validated by
+	// tooling. The daemon token and the journal DSN come from the environment
+	// (backed by a Kubernetes Secret) so they cannot be committed or rendered.
+	if fc.Multica != nil && fc.Multica.Token != nil {
+		return errors.New("multica.token is not allowed in the config file; set MULTICA_TOKEN in the environment")
+	}
+	if fc.Journal != nil && fc.Journal.PostgresURL != nil {
+		return errors.New("journal.postgres_url is not allowed in the config file; set JOURNAL_POSTGRES_URL in the environment")
+	}
+
+	if fc.Multica != nil {
+		if fc.Multica.ServerURL != "" {
+			cfg.Multica.ServerURL = fc.Multica.ServerURL
+		}
+		if fc.Multica.WorkspaceID != "" {
+			cfg.Multica.WorkspaceID = fc.Multica.WorkspaceID
+		}
+		if fc.Multica.BridgeName != "" {
+			cfg.Multica.BridgeName = fc.Multica.BridgeName
+		}
+		if fc.Multica.MaxConcurrency != nil {
+			cfg.Multica.MaxConcurrency = *fc.Multica.MaxConcurrency
+		}
+	}
+	if fc.Substrate != nil {
+		if fc.Substrate.APIEndpoint != "" {
+			cfg.Substrate.APIEndpoint = fc.Substrate.APIEndpoint
+		}
+		if fc.Substrate.RouterEndpoint != "" {
+			cfg.Substrate.RouterEndpoint = fc.Substrate.RouterEndpoint
+		}
+		if fc.Substrate.Atespace != "" {
+			cfg.Substrate.Atespace = fc.Substrate.Atespace
+		}
+		if fc.Substrate.CredentialProviderNamespace != "" {
+			cfg.Substrate.CredentialProviderNamespace = fc.Substrate.CredentialProviderNamespace
+		}
+		if fc.Substrate.CredentialNamespace != "" {
+			cfg.Substrate.CredentialNamespace = fc.Substrate.CredentialNamespace
+		}
+		if fc.Substrate.ActorTTL != "" {
+			d, err := time.ParseDuration(fc.Substrate.ActorTTL)
+			if err != nil {
+				return fmt.Errorf("invalid duration for actor_ttl: %w", err)
+			}
+			cfg.Substrate.ActorTTL = d
+		}
+		if fc.Substrate.RunDeadline != "" {
+			d, err := time.ParseDuration(fc.Substrate.RunDeadline)
+			if err != nil {
+				return fmt.Errorf("invalid duration for run_deadline: %w", err)
+			}
+			cfg.Substrate.RunDeadline = d
+		}
+		if fc.Substrate.SnapshotFidelity != "" {
+			cfg.Substrate.SnapshotFidelity = fc.Substrate.SnapshotFidelity
+		}
+		if fc.Substrate.ActorImage != "" {
+			cfg.Substrate.ActorImage = fc.Substrate.ActorImage
+		}
+		if fc.Substrate.ActorMemoryMB != nil {
+			cfg.Substrate.ActorMemoryMB = *fc.Substrate.ActorMemoryMB
+		}
+		if fc.Substrate.ActorCPUMillis != nil {
+			cfg.Substrate.ActorCPUMillis = *fc.Substrate.ActorCPUMillis
+		}
+	}
+	if fc.Journal != nil {
+		if fc.Journal.Backend != "" {
+			cfg.Journal.Backend = fc.Journal.Backend
+		}
+		if fc.Journal.Path != "" {
+			cfg.Journal.Path = fc.Journal.Path
+		}
+	}
+	if fc.Profiles != nil {
+		cfg.Profiles = fc.Profiles
+	}
+	if fc.Bindings != nil {
+		cfg.Bindings = fc.Bindings
+	}
+	if fc.DefaultProfile != "" {
+		cfg.DefaultProfile = fc.DefaultProfile
+	}
+	return nil
+}
+
+func (c Config) validate() error {
+	if c.Multica.ServerURL == "" {
+		return errors.New("missing required field MULTICA_SERVER_URL")
+	}
+	// The daemon token is sent as a bearer credential to this URL; plaintext
+	// transport is only acceptable for loopback destinations (same rule as the
+	// substrate adapter). An empty host ("https://") is equally unusable.
+	u, err := url.Parse(c.Multica.ServerURL)
+	if err != nil || u.Host == "" || u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname())) {
+		return fmt.Errorf("MULTICA_SERVER_URL %q must be https (http is only allowed on loopback)", c.Multica.ServerURL)
+	}
+	if c.Multica.Token == "" {
+		return errors.New("missing required field MULTICA_TOKEN")
+	}
+	// No upper bound: the worker pool, not the bridge, bounds real concurrency.
+	if c.Multica.MaxConcurrency <= 0 {
+		return fmt.Errorf("multica.max_concurrency (MAX_CONCURRENCY) must be positive, got %d", c.Multica.MaxConcurrency)
+	}
+	if c.Multica.WorkspaceID == "" {
+		return errors.New("missing required field MULTICA_WORKSPACE_ID")
+	}
+	if c.Substrate.APIEndpoint == "" {
+		return errors.New("missing required field SUBSTRATE_API_ENDPOINT")
+	}
+	if c.Substrate.RouterEndpoint == "" {
+		return errors.New("missing required field SUBSTRATE_ROUTER_ENDPOINT")
+	}
+	if c.Substrate.Atespace == "" {
+		return errors.New("missing required field SUBSTRATE_ATESPACE")
+	}
+	if c.Substrate.CredentialNamespace == "" {
+		return errors.New("missing required field SUBSTRATE_CREDENTIAL_NAMESPACE")
+	}
+	// Non-positive durations would give in-flight runs no window and make the
+	// shutdown drain abandon immediately; clamp at the config boundary instead.
+	if c.Substrate.ActorTTL <= 0 {
+		return fmt.Errorf("substrate.actor_ttl (SUBSTRATE_ACTOR_TTL) must be positive, got %s", c.Substrate.ActorTTL)
+	}
+	if c.Substrate.RunDeadline <= 0 {
+		return fmt.Errorf("substrate.run_deadline (SUBSTRATE_RUN_DEADLINE) must be positive, got %s", c.Substrate.RunDeadline)
+	}
+	// These template inputs are shared by every profile; mirror setup's checks
+	// so an invalid value fails at load instead of at the next `setup` run.
+	switch strings.ToUpper(strings.TrimSpace(c.Substrate.SnapshotFidelity)) {
+	case "", "MEMORY", "VOLUMES", "ROOTFS":
+	default:
+		return fmt.Errorf("substrate.snapshot_fidelity %q must be MEMORY, VOLUMES, or ROOTFS", c.Substrate.SnapshotFidelity)
+	}
+	if c.Substrate.ActorMemoryMB <= 0 {
+		return fmt.Errorf("substrate.actor_memory_mb must be > 0, got %d", c.Substrate.ActorMemoryMB)
+	}
+	if c.Substrate.ActorCPUMillis <= 0 || c.Substrate.ActorCPUMillis > 999999 {
+		return fmt.Errorf("substrate.actor_cpu_millis must be in (0, 999999], got %d", c.Substrate.ActorCPUMillis)
+	}
+	if len(c.Profiles) == 0 {
+		return errors.New("missing required field provider_profiles")
+	}
+	if c.DefaultProfile == "" {
+		return errors.New("missing required field default_profile")
+	}
+	if _, ok := c.Profiles[c.DefaultProfile]; !ok {
+		return fmt.Errorf("default_profile %q not found in provider_profiles", c.DefaultProfile)
+	}
+	// Profile fields that setup requires: an invalid profile would otherwise
+	// only fail when a task claims it (or at the next `setup` run).
+	for name, p := range c.Profiles {
+		if p.ActorTemplate == "" {
+			return fmt.Errorf("profile %q has no actor_template", name)
+		}
+		if p.Model == "" {
+			return fmt.Errorf("profile %q has no model", name)
+		}
+	}
+	// A non-empty sqlite path is required: an empty JOURNAL_PATH would
+	// otherwise override the default with an unusable empty DSN.
+	if c.Journal.Backend == "" || c.Journal.Backend == "sqlite" {
+		if strings.TrimSpace(c.Journal.Path) == "" {
+			return errors.New("missing required field journal.path (JOURNAL_PATH) when the journal backend is sqlite")
+		}
+	}
+	// Every binding must reference an existing profile; otherwise a task bound
+	// to a mistyped profile only fails when that agent is claimed.
+	for agentID, b := range c.Bindings {
+		if _, ok := c.Profiles[b.Profile]; !ok {
+			return fmt.Errorf("agent_bindings: agent %q bound to unknown profile %q", agentID, b.Profile)
+		}
+	}
+	return nil
+}
+
+// ProfileFor returns the profile for a Multica agent ID (explicit binding, else default).
+func (c Config) ProfileFor(agentID string) (Profile, error) {
+	if b, ok := c.Bindings[agentID]; ok {
+		if p, ok := c.Profiles[b.Profile]; ok {
+			return p, nil
+		}
+		return Profile{}, fmt.Errorf("agent %q bound to unknown profile %q", agentID, b.Profile)
+	}
+	if p, ok := c.Profiles[c.DefaultProfile]; ok {
+		return p, nil
+	}
+	return Profile{}, fmt.Errorf("no profile configured for agent %q", agentID)
+}
+
+// isLoopbackHost reports whether host is a loopback destination: "localhost"
+// or an IP in the loopback range.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// mapJSONError rewrites the encoding/json unknown-field error into the
+// project's canonical form while passing all other errors through unchanged.
+func mapJSONError(err error) error {
+	msg := err.Error()
+	// encoding/json reports DisallowUnknownFields failures as:
+	//   json: unknown field "bogus"
+	if _, key, found := strings.Cut(msg, `unknown field "`); found {
+		if key, _, _ := strings.Cut(key, `"`); key != "" {
+			return fmt.Errorf("unknown config key %q", key)
+		}
+	}
+	return err
+}

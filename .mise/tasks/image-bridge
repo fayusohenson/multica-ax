@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Build the bridge image.
+#MISE description="Build the bridge image"
+set -o errexit -o nounset -o pipefail
+cd "${MISE_PROJECT_ROOT:-.}"
+
+docker build -f images/bridge/Dockerfile \
+  --build-arg VERSION=$(git describe --tags --always 2>/dev/null || echo dev) \
+  --build-arg COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) \
+  -t ghcr.io/fayusohenson/multica-substrate:dev .

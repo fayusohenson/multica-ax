@@ -1,0 +1,77 @@
+# EXAMPLE ONLY - this file lives outside deploy/manifests/ on purpose, so
+# `kubectl apply -f deploy/manifests/` never runs provisioning.
+#
+# It runs `setup --check` (validate only, no writes/registration) against the
+# same image, ServiceAccount, env Secret and ConfigMap as the bridge.
+#
+# For real provisioning, first delete the finished Job, then edit `args` below
+# to drop `--check` and apply again (a Job's pod template is immutable):
+#   kubectl -n multica-system delete job multica-substrate-setup
+#   kubectl apply -f deploy/setup-job.example.yaml
+#
+# Prerequisites: the namespace, ConfigMap, RBAC and env Secret from
+# deploy/manifests/ (or the Helm release) are already applied. The names below
+# are the raw-manifest names; for a Helm release substitute its rendered
+# <fullname>, <fullname>-env and <fullname>-config.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: multica-substrate-setup
+  namespace: multica-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+    app.kubernetes.io/component: setup
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: multica-substrate
+        app.kubernetes.io/component: setup
+    spec:
+      serviceAccountName: multica-substrate
+      restartPolicy: Never
+      # setup writes no local state; it runs with the same posture as the
+      # bridge. It must keep its ServiceAccount token (RBAC writes).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: setup
+          # EXAMPLE ONLY. Pin a digest (repository@sha256:...) for real
+          # provisioning: :latest with IfNotPresent can silently reuse a stale
+          # cached image. Use the same image as the running bridge.
+          image: ghcr.io/fayusohenson/multica-substrate:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - setup
+            - --config
+            - /etc/multica-substrate/config.json
+            - --check
+          envFrom:
+            - secretRef:
+                name: multica-substrate-env
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/multica-substrate
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: multica-substrate-config

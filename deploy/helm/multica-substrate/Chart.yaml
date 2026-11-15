@@ -1,0 +1,12 @@
+apiVersion: v2
+name: multica-substrate
+description: A Multica runtime on Substrate (bridge Deployment, journal, RBAC)
+type: application
+version: 0.1.0
+appVersion: dev
+# Router mTLS (the default) projects a PodCertificateRequest bundle and a
+# ClusterTrustBundle; both require Kubernetes 1.37+, so the chart requires it.
+# routerTLS.enabled=false skips those resources (plaintext/external TLS) but does
+# not lower this minimum; use the raw manifests on older clusters and drop the
+# atenet-router-tls volume and its SUBSTRATE_ROUTER_* envs.
+kubeVersion: ">=1.37.0-0"

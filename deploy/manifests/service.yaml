@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: multica-substrate
+  namespace: multica-system
+  labels:
+    app.kubernetes.io/name: multica-substrate
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: multica-substrate
+  ports:
+    - name: http
+      port: 8085
+      targetPort: http
+      protocol: TCP

@@ -1,0 +1,101 @@
+{{- $credNs := include "multica-substrate.credentialNamespace" . -}}
+# Release namespace: task-token Secrets (rotate at run start, blank/clear at
+# run end, delete when the actor is deleted). No listing: the bridge only
+# touches Secrets whose names it derives. Nothing reads release-namespace
+# ConfigMaps.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "multica-substrate.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "multica-substrate.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if ne $credNs .Release.Namespace }}
+---
+# Credential namespace differs from the release namespace: grant Secret access
+# there as well. When equal, the release-namespace Role above already covers it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}-credentials
+  namespace: {{ $credNs }}
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}-credentials
+  namespace: {{ $credNs }}
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "multica-substrate.fullname" . }}-credentials
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "multica-substrate.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+# The credential provider reads its namespace policy once at startup. setup
+# patches this one ConfigMap, then asks the operator to restart the provider.
+#
+# RBAC cannot scope `create` to a resourceName, so get/update are name-scoped
+# and create is a separate, unavoidable namespace-wide rule.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}-credential-provider-policy
+  namespace: {{ .Values.substrate.credentialProviderNamespace }}
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["k8s-credential-provider-namespace-policy"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}-credential-provider-policy
+  # Must match substrate.credentialProviderNamespace (the Substrate credential
+  # provider's install namespace).
+  namespace: {{ .Values.substrate.credentialProviderNamespace }}
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "multica-substrate.fullname" . }}-credential-provider-policy
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "multica-substrate.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}

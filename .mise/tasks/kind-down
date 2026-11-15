@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+#MISE description="Delete the integration kind cluster and registry"
+# Copyright 2026 The Multica Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Deletes the kind integration cluster and its local registry.
+
+set -o errexit -o nounset -o pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-multica-it}"
+REGISTRY_NAME="${KIND_REGISTRY_NAME:-kind-registry}"
+
+if command -v kind >/dev/null 2>&1; then
+  echo "Deleting kind cluster ${KIND_CLUSTER_NAME}..."
+  kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
+else
+  echo "warning: kind is not on PATH; skipping cluster deletion" >&2
+fi
+
+if command -v docker >/dev/null 2>&1 &&
+  [[ "$(docker inspect -f '{{.State.Running}}' "${REGISTRY_NAME}" 2>/dev/null || true)" == "true" ]]; then
+  echo "Removing local registry ${REGISTRY_NAME}..."
+  docker rm -f "${REGISTRY_NAME}" >/dev/null
+fi
+
+rm -f "${ROOT}/.state/.kind-config.yaml" "${ROOT}/.state/.fixture-agent-image" \
+  "${ROOT}/.state/.opencode-real-image" "${ROOT}/.state/.kubeconfig"
+
