@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -79,6 +80,33 @@ func (o *Orchestrator) materializeAgentConfig(ctx context.Context, task multicac
 		current["mcp"] = servers
 	} else {
 		current["mcp"] = map[string]any{}
+	}
+
+	// The operator's per-profile OpenCode config fragment merges first, so
+	// the bridge-owned keys below win over it by write order. Top-level
+	// REPLACE, no deep merge: an operator setting `permissions` replaces any
+	// prior value wholesale — the predictable behavior for policy-shaped
+	// fragments. Keys the agent itself wrote survive except those the
+	// fragment overrides. Decode failure is defensive (config validation
+	// guarantees a valid object): warn and skip rather than wedge
+	// materialization. Iterating keys in sorted order keeps the merged
+	// output deterministic.
+	if len(p.AgentConfig) > 0 {
+		var fragment map[string]json.RawMessage
+		if err := json.Unmarshal(p.AgentConfig, &fragment); err != nil || fragment == nil {
+			o.logger.Warn("profile agent_config is not a JSON object; skipping the merge",
+				"actor", taskRunActor(task), "error", err)
+		} else {
+			for _, key := range slices.Sorted(maps.Keys(fragment)) {
+				var value any
+				if err := json.Unmarshal(fragment[key], &value); err != nil {
+					o.logger.Warn("profile agent_config key is not valid JSON; skipping it",
+						"actor", taskRunActor(task), "key", key, "error", err)
+					continue
+				}
+				current[key] = value
+			}
+		}
 	}
 
 	skillDir, skillNotices, err := o.materializeSkills(ctx, task, sess)

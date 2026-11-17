@@ -96,6 +96,42 @@ and using a provider name whose default prefix is empty, or extend
 `substrate.ModelAuthHeader`. Unknown bare provider names produce a
 setup error/warning rather than a guessed host.
 
+## Operator OpenCode config (`agent_config`)
+
+Each `provider_profiles.<name>.agent_config` is a raw OpenCode config fragment
+(JSON object) the bridge merges into the actor workspace's `opencode.json` on
+every run. The bridge-owned keys (`mcp`, `skills`) are written after the
+fragment and always win; the fragment's other keys are top-level
+**replacements** (no deep merge), and keys the agent wrote in earlier runs
+survive unless the fragment overrides them. The canonical use is disabling
+OpenCode's built-in `webfetch`/`websearch` tools in a locked-down install, so
+the model stops wandering into tools the egress gateway cannot serve:
+
+```json
+"agent_config": {
+  "websearch": false,
+  "permissions": [
+    { "action": "webfetch", "resource": "*", "effect": "deny" },
+    { "action": "websearch", "resource": "*", "effect": "deny" }
+  ]
+}
+```
+
+Boundaries worth knowing:
+
+- **Hygiene, not enforcement.** The merge lands in the workdir config file,
+  which the agent can edit mid-run (the next run rewrites it). The egress
+  gateway remains the enforcement layer.
+- **Verify keys against the pinned OpenCode version** (`images/opencode`
+  Dockerfile, `OPENCODE_VERSION`), not current upstream docs. No schema
+  validation happens here: OpenCode tolerates unknown keys, and the reserved
+  keys `mcp`/`skills` are rejected at load (`config.Load`).
+- **Changing `agent_config` recreates affected actors on their next run** —
+  the fragment is part of the journal fingerprint — and rolls the bridge pod
+  when shipped through the chart (ConfigMap checksum annotation). The
+  first run after a change also waits for the recreated template's golden
+  snapshot (claim-time provisioning).
+
 ## Router TLS (atenet ingress)
 
 When the Substrate install authenticates router clients by SPIFFE identity, the

@@ -611,6 +611,21 @@ func TestFingerprintChangesOnProfileChange(t *testing.T) {
 		"fingerprint must be lowercase hex")
 }
 
+// A profile differing only in agent_config produces a different fingerprint:
+// changing the operator's OpenCode config fragment recreates affected actors
+// on their next run. The fragment marshals verbatim (json.RawMessage), so no
+// extra wiring is needed — this test pins that.
+func TestFingerprintChangesOnAgentConfigChange(t *testing.T) {
+	p1 := config.Profile{ActorTemplate: "a", Model: "m"}
+	p2 := config.Profile{ActorTemplate: "a", Model: "m", AgentConfig: json.RawMessage(`{"websearch":false}`)}
+
+	require.NotEqual(t, Fingerprint("profile", p1, "repo", "branch"), Fingerprint("profile", p2, "repo", "branch"))
+	require.Equal(t,
+		Fingerprint("profile", p2, "repo", "branch"),
+		Fingerprint("profile", p2, "repo", "branch"),
+		"same fragment -> same digest")
+}
+
 func TestConcurrentUpdateRunSerialize(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

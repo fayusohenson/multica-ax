@@ -144,5 +144,17 @@ config:
       git_hosts:
         - github.com
         - api.github.com
+      # Optional raw OpenCode config fragment (JSON object) merged into the
+      # actor workspace's opencode.json on every run, under the bridge-owned
+      # keys ("mcp", "skills" are written by the bridge and rejected here).
+      # Top-level replace, no deep merge. Hygiene, not enforcement: the
+      # egress gateway stays the security boundary. Verify keys against the
+      # pinned OpenCode version (images/opencode/Dockerfile), not current
+      # docs. Changing it recreates affected actors on their next run.
+      # agent_config:
+      #   websearch: false
+      #   permissions:
+      #     - { action: webfetch, resource: "*", effect: deny }
+      #     - { action: websearch, resource: "*", effect: deny }
   agent_bindings: {}
   default_profile: opencode-default

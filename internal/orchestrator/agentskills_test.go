@@ -190,6 +190,99 @@ func TestMaterializeAgentConfig_WriteErrorFails(t *testing.T) {
 	require.ErrorIs(t, err, provider.ErrSessionClosed)
 }
 
+// The operator's per-profile agent_config fragment merges into the per-run
+// opencode.json, under the bridge-owned keys: a fresh workspace yields
+// fragment keys + mcp + skills and nothing else.
+func TestMaterializeAgentConfig_MergesAgentConfigIntoFreshWorkspace(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecSubstrate())
+	task := materializeTask()
+
+	p := mcpProfile()
+	p.AgentConfig = []byte(`{"websearch":false,"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}]}`)
+
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	require.NoError(t, err)
+	require.Empty(t, notices)
+
+	data, ok := h.prov.sess.writtenFile("opencode.json")
+	require.True(t, ok)
+	var written map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &written))
+	require.Len(t, written, 4) // websearch, permissions, mcp, skills
+	require.JSONEq(t, `false`, string(written["websearch"]))
+	require.JSONEq(t, `[{"action":"webfetch","resource":"*","effect":"deny"}]`, string(written["permissions"]))
+	require.Contains(t, written, "mcp")
+	require.NotEmpty(t, written["skills"])
+}
+
+// Agent-written keys survive; keys the fragment overrides are replaced
+// wholesale (top-level replace, no deep merge).
+func TestMaterializeAgentConfig_AgentConfigOverridesAgentKeys(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecSubstrate())
+	task := materializeTask()
+
+	// A previous run (or the agent itself) left richer keys behind.
+	require.NoError(t, h.prov.sess.WriteFile(context.Background(), "opencode.json",
+		[]byte(`{"theme":"dark","instructions":{"mode":"primary","a":1}}`)))
+
+	p := mcpProfile()
+	p.AgentConfig = []byte(`{"instructions":"replaced","model":{"small":"m"}}`)
+
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	require.NoError(t, err)
+
+	data, ok := h.prov.sess.writtenFile("opencode.json")
+	require.True(t, ok)
+	var written map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &written))
+	require.JSONEq(t, `"dark"`, string(written["theme"]), "agent-written keys are preserved")
+	require.JSONEq(t, `"replaced"`, string(written["instructions"]), "top-level replace, no deep merge")
+	require.JSONEq(t, `{"small":"m"}`, string(written["model"]))
+}
+
+// A fragment without agent_config behaves exactly as before: only the owned
+// keys are written.
+func TestMaterializeAgentConfig_NoAgentConfigIsUnchanged(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecSubstrate())
+	task := materializeTask()
+
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, mcpProfile())
+	require.NoError(t, err)
+
+	data, ok := h.prov.sess.writtenFile("opencode.json")
+	require.True(t, ok)
+	var written map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &written))
+	require.Len(t, written, 2)
+	require.Contains(t, written, "mcp")
+	require.Contains(t, written, "skills")
+}
+
+// A fragment that somehow fails to decode (defensive: config validation
+// guarantees an object) is skipped with a warning, and the run continues.
+func TestMaterializeAgentConfig_BrokenAgentConfigIsSkipped(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecSubstrate())
+	task := materializeTask()
+
+	p := mcpProfile()
+	// An invalid fragment can never come from Load (validation rejects it),
+	// but a broken merge must not wedge materialization.
+	p.AgentConfig = []byte(`{"a":{"b":`)
+
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	require.NoError(t, err)
+
+	data, ok := h.prov.sess.writtenFile("opencode.json")
+	require.True(t, ok)
+	var written map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &written))
+	require.Len(t, written, 2)
+}
+
 func TestAgentMCPServers(t *testing.T) {
 	p := testConfig().Profiles["default"]
 

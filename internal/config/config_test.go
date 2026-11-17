@@ -348,3 +348,58 @@ func TestLoadRejectsSecretsInConfigFile(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadProfileAgentConfig(t *testing.T) {
+	// A valid fragment loads verbatim; the motivating websearch/webfetch
+	// disable is the shape operators will paste.
+	c, err := Load(requiredEnv, []byte(`{
+		"provider_profiles": {
+			"p": {
+				"actor_template": "a",
+				"model": "m",
+				"agent_config": {
+					"websearch": false,
+					"permissions": [
+						{ "action": "webfetch", "resource": "*", "effect": "deny" }
+					]
+				}
+			}
+		},
+		"default_profile": "p"
+	}`))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"websearch":false,"permissions":[{"action":"webfetch","resource":"*","effect":"deny"}]}`,
+		string(c.Profiles["p"].AgentConfig))
+
+	// Absent and null stay absent (the per-run merge skips them).
+	for _, doc := range []string{`{` + profilesJSON + `}`, `{` + profilesJSON + `,"provider_profiles":{"p":{"actor_template":"a","model":"m","agent_config":null}},"default_profile":"p"}`} {
+		c, err = Load(requiredEnv, []byte(doc))
+		require.NoErrorf(t, err, "doc %s should be accepted", doc)
+		require.Nil(t, c.Profiles["p"].AgentConfig)
+	}
+
+	rejects := []struct {
+		fragment string
+		want     string
+	}{
+		{`"agent_config":[]`, "must be a JSON object"},
+		{`"agent_config":"no"`, "must be a JSON object"},
+		{`"agent_config":42`, "must be a JSON object"},
+		{`"agent_config":{"mcp":{}}`, "reserved key \"mcp\""},
+		{`"agent_config":{"skills":[]}`, "reserved key \"skills\""},
+	}
+	for _, tc := range rejects {
+		doc := `{"provider_profiles":{"p":{"actor_template":"a","model":"m",` + tc.fragment + `}},"default_profile":"p"}`
+		_, err = Load(requiredEnv, []byte(doc))
+		require.Errorf(t, err, "agent_config %s should be rejected", tc.fragment)
+		require.Contains(t, err.Error(), tc.want)
+		require.Contains(t, err.Error(), `profile "p"`)
+	}
+
+	// A fragment over the sanity cap fails at load.
+	big := `{"note":"` + strings.Repeat("x", 66<<10) + `"}`
+	doc := `{"provider_profiles":{"p":{"actor_template":"a","model":"m","agent_config":` + big + `}},"default_profile":"p"}`
+	_, err = Load(requiredEnv, []byte(doc))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds 65536 bytes")
+}

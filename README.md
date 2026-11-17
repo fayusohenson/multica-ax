@@ -214,6 +214,13 @@ Provider profiles and agent bindings live in the same JSON config:
 - The bridge reports the profiles' models to Multica's model catalog, so the
   agent form's Model picker lists them; a per-agent model chosen there (the
   claim's `agent.model`) overrides the profile's model for that run.
+- A profile may set `agent_config` — a raw OpenCode config fragment (JSON
+  object) merged into the actor workspace's `opencode.json` on every run,
+  under the bridge-owned `mcp`/`skills` keys. Canonical use: disable
+  OpenCode's built-in `webfetch`/`websearch` in a locked-down install. It is
+  hygiene, not enforcement (the egress gateway stays the boundary), and keys
+  should be verified against the pinned OpenCode version. Details in
+  deploy/README's "Operator OpenCode config (`agent_config`)".
 - A profile may set `git_hosts` (default `github.com` and `api.github.com`);
   the bridge registers git credential egress for those hosts. A git credential
   is optional: when its Secret is absent or still the setup placeholder, the

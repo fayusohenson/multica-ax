@@ -41,6 +41,15 @@ type Profile struct {
 	// the actor sandbox. Off by default: a local server executes arbitrary
 	// commands, so it is an explicit operator opt-in.
 	MCPLocal bool `json:"mcp_local,omitempty"`
+
+	// AgentConfig is a raw OpenCode config fragment (JSON object) the
+	// operator supplies per profile. The orchestrator merges it into the
+	// actor workspace's opencode.json on every run, under the bridge-owned
+	// keys: the reserved keys "mcp" and "skills" in this fragment are
+	// rejected at load (the bridge writes those per run). It is best-effort
+	// hygiene, not a security boundary — the actor can edit its own workdir
+	// config; the egress gateway stays the enforcement layer.
+	AgentConfig json.RawMessage `json:"agent_config,omitempty"`
 }
 
 // HostCredential is one operator-declared egress credential: the header the
@@ -290,6 +299,14 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 			p.GitHosts = slices.Clone(defaultGitHosts)
 			cfg.Profiles[name] = p
 		}
+		// Normalize a literal JSON null (or whitespace) agent_config to
+		// absent: json decodes null into a non-empty RawMessage, and the
+		// per-run merge should treat it the same as an omitted field.
+		if p.AgentConfig != nil && strings.TrimSpace(string(p.AgentConfig)) == "" ||
+			string(p.AgentConfig) == "null" {
+			p.AgentConfig = nil
+			cfg.Profiles[name] = p
+		}
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -536,6 +553,45 @@ func (c Config) validate() error {
 			if strings.TrimSpace(host) == "" {
 				return fmt.Errorf("provider_profiles: profile %q mcp_hosts entry %d is empty", name, i)
 			}
+		}
+		if err := validateAgentConfig(name, p.AgentConfig); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxAgentConfigBytes caps the raw agent_config fragment so a pasted blob
+// cannot bloat the per-run config write into the actor workspace.
+const maxAgentConfigBytes = 64 << 10
+
+// agentConfigReservedKeys are the opencode.json keys the bridge owns and
+// rewrites every run; a fragment carrying them would be silently overwritten,
+// so it is rejected at load instead.
+var agentConfigReservedKeys = []string{"mcp", "skills"}
+
+// validateAgentConfig checks one profile's raw agent_config fragment: absent
+// or null is fine, anything else must be a JSON object (arrays, strings and
+// numbers are load errors), must not carry the bridge-owned keys, and must
+// not bloat the per-run write. OpenCode's own keys are NOT validated here:
+// OpenCode is tolerant of unknown keys and the pinned OpenCode version moves
+// independently of this bridge — verify keys against the pinned version's
+// config schema, not current docs.
+func validateAgentConfig(profile string, raw json.RawMessage) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	if len(trimmed) > maxAgentConfigBytes {
+		return fmt.Errorf("provider_profiles: profile %q agent_config exceeds %d bytes", profile, maxAgentConfigBytes)
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+		return fmt.Errorf("provider_profiles: profile %q agent_config must be a JSON object", profile)
+	}
+	for _, reserved := range agentConfigReservedKeys {
+		if _, ok := object[reserved]; ok {
+			return fmt.Errorf("provider_profiles: profile %q agent_config sets reserved key %q: bridge-owned, written per run", profile, reserved)
 		}
 	}
 	return nil
