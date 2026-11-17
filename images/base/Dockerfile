@@ -1,10 +1,6 @@
-# The actor base MUST be digest-pinned for release builds: the operator's
-# runtime digest pinning cannot detect a trojaned build input — only a pinned
-# base can. `:dev` is for local iteration; record the base digest you build
-# from (docker buildx imagetools inspect) and pass it here.
-# ARG ACTOR_BASE_IMAGE=ghcr.io/fayusohenson/multica-substrate-actor-base@sha256:<64 hex>
-ARG ACTOR_BASE_IMAGE=ghcr.io/fayusohenson/multica-substrate-actor-base:dev
-FROM ${ACTOR_BASE_IMAGE}
+# Digest-pinned (bookworm-slim manifest list; verify with
+# `docker buildx imagetools inspect debian:bookworm-slim` when updating).
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 
 ARG TARGETARCH
 
