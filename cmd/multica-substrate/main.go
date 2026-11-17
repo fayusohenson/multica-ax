@@ -38,16 +38,27 @@ const opencodeUser = "opencode"
 // runs after a signal.
 const shutdownDrainGrace = 30 * time.Second
 
+// shutdownDrainCap hard-bounds the shutdown drain regardless of the run
+// deadline. A run wedged past its own deadline (an operation its context
+// cannot cancel) would otherwise hold the pod in Terminating for up to the
+// full run deadline; past the cap the drain gives up and CancelRuns cuts the
+// stragglers, whose run goroutines report them via the detached, bounded
+// FailTask. In-flight turns cut this way fail loudly on Multica and can be
+// retried.
+const shutdownDrainCap = 10 * time.Minute
+
 // suspendTimeout bounds the best-effort actor suspension on shutdown.
 const suspendTimeout = 30 * time.Second
 
 // drainTimeout derives the shutdown drain window from the effective run
-// deadline, clamped the same way orchestrator.New clamps it.
+// deadline, clamped the same way orchestrator.New clamps it, and caps it so
+// the drain (and the pod's grace period) stay bounded.
 func drainTimeout(deadline time.Duration) time.Duration {
+	bound := deadline
 	if deadline <= 0 {
-		return orchestrator.RunDeadlineFallback + shutdownDrainGrace
+		bound = orchestrator.RunDeadlineFallback
 	}
-	return deadline + shutdownDrainGrace
+	return min(bound+shutdownDrainGrace, shutdownDrainCap)
 }
 
 func main() {
@@ -207,9 +218,10 @@ func run(args []string) int {
 	// actors or closing the store: a TTL sweep racing a closed journal (or the
 	// shutdown suspension) is exactly what this barrier prevents.
 	var bg sync.WaitGroup
-	bg.Add(2)
+	bg.Add(3)
 	go func() { defer bg.Done(); orch.HeartbeatLoop(ctx) }()
 	go func() { defer bg.Done(); orch.TTLReaper(ctx) }()
+	go func() { defer bg.Done(); orch.WedgedRunWatchdog(ctx) }()
 	go func() { errCh <- orch.ClaimLoop(ctx) }()
 
 	exitCode := 0
@@ -231,6 +243,12 @@ func run(args []string) int {
 	if failed := drain(errCh, 2-received, drainTimeout(cfg.Substrate.RunDeadline), logger); failed {
 		exitCode = 1
 	}
+	// Release any run the drain left behind: ClaimLoop joins its run
+	// goroutines before returning, so a run wedged past its deadline would
+	// hold bg.Wait (and the pod's grace period) indefinitely. Cancelling
+	// runsCtx unwedges them; each goroutine reports its run via the detached,
+	// bounded FailTask.
+	orch.CancelRuns()
 
 	bg.Wait()
 
@@ -314,7 +332,7 @@ func drain(errCh <-chan error, pending int, timeout time.Duration, logger *slog.
 				failed = true
 			}
 		case <-timer.C:
-			logger.Warn("shutdown drain timed out; in-flight runs were bounded by the run deadline")
+			logger.Warn("shutdown drain timed out; cancelling in-flight runs")
 			return failed
 		}
 	}

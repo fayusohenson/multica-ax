@@ -18,14 +18,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fayusohenson/multica-substrate/internal/config"
 	"github.com/fayusohenson/multica-substrate/internal/journal"
 )
 
-// Provider is the runtime provider constant this client registers as. It is
-// deliberately harness-agnostic: one bridge identity that may later serve
-// more than one agent backend. It must be a unique string Multica keys
-// runtimes on (workspace_id, daemon_id, provider).
-const Provider = "multica_substrate"
+// Provider is the fallback runtime provider constant this client registers
+// as when the config leaves multica.provider unset. It is deliberately
+// harness-agnostic: one bridge identity that may later serve more than one
+// agent backend. It must be a unique string Multica keys runtimes on
+// (workspace_id, daemon_id, provider).
+const Provider = config.DefaultMulticaProvider
 
 // HeartbeatInterval is how often the client heartbeats while alive. Exposed as
 // a package var so tests can shorten it.
@@ -303,6 +305,20 @@ func parseClaim(raw json.RawMessage) (Task, error) {
 }
 
 // decodeTask maps the AgentTaskResponse claim payload (extraction §3).
+// normalizeJSONConfig normalizes an optional raw-JSON claim field: absent,
+// whitespace-only, or literal `null` (a SQL NULL mcp_config serializes as
+// null) all become nil. This matters because Go's json package decodes a
+// JSON null into an EMPTY RawMessage, which cannot re-marshal — every
+// json.Marshal of the task would fail with "unexpected end of JSON input"
+// and kill the claim for agents without MCP configuration.
+func normalizeJSONConfig(raw json.RawMessage) json.RawMessage {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	return json.RawMessage(trimmed)
+}
+
 func decodeTask(raw json.RawMessage) (Task, error) {
 	var p struct {
 		ID          string `json:"id"`
@@ -391,7 +407,7 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 		t.AgentSkillRefs = decodeSkillRefs(p.Agent.SkillRefs)
 		t.AgentCustomEnv = p.Agent.CustomEnv
 		t.AgentCustomArgs = p.Agent.CustomArgs
-		t.AgentMCPConfig = json.RawMessage(strings.TrimSpace(string(p.Agent.McpConfig)))
+		t.AgentMCPConfig = normalizeJSONConfig(p.Agent.McpConfig)
 		if len(t.AgentCustomEnv) > 0 || len(t.AgentCustomArgs) > 0 {
 			// Explicit, not silent: the runtime cannot inject agent
 			// environment or CLI arguments (env is fixed at actor-server

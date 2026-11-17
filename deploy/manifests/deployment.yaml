@@ -18,7 +18,7 @@ spec:
         app.kubernetes.io/name: multica-substrate
     spec:
       serviceAccountName: multica-substrate
-      terminationGracePeriodSeconds: 3660
+      terminationGracePeriodSeconds: 1200
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

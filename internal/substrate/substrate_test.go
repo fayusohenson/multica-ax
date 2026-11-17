@@ -276,17 +276,20 @@ func TestDefaultEgressRulesWarnings(t *testing.T) {
 	}
 	gitCreds := map[string]CredentialRef{
 		"github.com": {Namespace: "cr", Secret: "g", Key: "t"},
-		// gitlab.com has no credential.
+		// gitlab.com has no credential: pass-through, not a warning.
 	}
 	modelCred := CredentialRef{Namespace: "cr", Secret: "m", Key: "t"}
 	multicaCred := CredentialRef{Namespace: "cr", Secret: "mc", Key: "t"}
 
 	rules, warnings := DefaultEgressRules(p, "", gitCreds, modelCred, multicaCred, nil, nil)
 
-	require.Len(t, rules, 1) // only github.com
-	require.Len(t, warnings, 2)
-	require.Contains(t, warnings[0], `git host "gitlab.com"`)
-	require.Contains(t, warnings[1], `model provider "unknownvendor"`)
+	require.Len(t, rules, 2)
+	require.Equal(t, []string{"github.com"}, rules[0].Hostnames)
+	require.NotEmpty(t, rules[0].CredentialURI, "a usable credential replaces the Basic header")
+	require.Equal(t, []string{"gitlab.com"}, rules[1].Hostnames)
+	require.Empty(t, rules[1].CredentialURI, "a credential-less git host stays reachable anonymously")
+	require.Len(t, warnings, 1)
+	require.Contains(t, warnings[0], `model provider "unknownvendor"`)
 }
 
 func TestDefaultEgressRulesDotProviderIsHostname(t *testing.T) {

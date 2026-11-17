@@ -57,6 +57,7 @@ func runSetup(ctx context.Context, cfg config.Config, dryRun bool) int {
 		Substrate:   adapter,
 		Credentials: substrate.NewK8sCredentials(clientset),
 		Policy:      substrate.NewK8sNamespacePolicy(clientset, cfg.Substrate.CredentialProviderNamespace),
+		Deployments: substrate.NewK8sDeploymentRestarter(clientset),
 		Multica:     multicaclient.New(cfg, nil),
 		Logger:      slog.Default(),
 	}, cfg, dryRun)

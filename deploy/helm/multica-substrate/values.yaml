@@ -14,10 +14,12 @@ image:
 # fails at render time.
 replicaCount: 1
 
-# substrate.run_deadline (1h) + the 30s shutdown drain grace + up to 30s of
-# best-effort actor suspension on shutdown. Raise this if you raise
-# config.substrate.run_deadline, or Kubernetes may SIGKILL an in-flight drain.
-terminationGracePeriodSeconds: 3660
+# ~2x the shutdown drain cap (10 minutes). The drain is hard-capped by the
+# bridge itself: past the cap it cancels in-flight runs, whose goroutines
+# report them via a detached, bounded FailTask, so the process always exits
+# well before Kubernetes SIGKILLs the pod. Raise it only alongside a raised
+# drain cap in cmd/multica-substrate/main.go (shutdownDrainCap).
+terminationGracePeriodSeconds: 1200
 
 serviceAccount:
   create: true
@@ -93,6 +95,9 @@ substrate:
   # ate-system (Substrate's install default). Must match the namespace the
   # operator installed Substrate's credential provider in.
   credentialProviderNamespace: ate-system
+  # The credential provider Deployment's name; setup restarts it best-effort
+  # after a namespace-policy change (the chart's RBAC grants get/patch on it).
+  credentialProviderDeployment: k8s-credential-provider
 
 # mTLS to atenet-router. When enabled, projects the servicedns CA (ca.crt) and a
 # podidentity client credential bundle (ECDSAP256, key-first PEM) into

@@ -237,6 +237,17 @@ type Orchestrator struct {
 	// idleWatch is how long a silent event stream is tolerated before the
 	// agent-loop probe; zero uses the default.
 	idleWatch time.Duration
+	// runsCtx parents every run goroutine's context. It is detached from the
+	// claim context (a claim-loop error must not kill in-flight work) but
+	// CancelRuns can still cut it: a run wedged past its own deadline must
+	// not hold the shutdown drain (and the pod's grace period) hostage.
+	// runsCtx and cancelRuns are created once in New and never replaced.
+	runsCtx    context.Context
+	cancelRuns context.CancelFunc
+	// wedgedInterval and wedgedGrace tune the wedged-run watchdog (zero
+	// uses the defaults); tests shorten them.
+	wedgedInterval time.Duration
+	wedgedGrace    time.Duration
 	// sem bounds concurrent runs (acquired before each run goroutine).
 	sem chan struct{}
 }
@@ -294,6 +305,7 @@ func New(d Deps) *Orchestrator {
 		idleWatch:           defaultIdleWatchThreshold,
 		multicaEgressHost:   substrate.EgressHostFromURL(d.Cfg.Multica.ServerURL),
 	}
+	o.runsCtx, o.cancelRuns = context.WithCancel(context.Background())
 	if o.Cfg.Substrate.RunDeadline <= 0 {
 		o.Cfg.Substrate.RunDeadline = RunDeadlineFallback
 	}
@@ -603,7 +615,8 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 // ClaimLoop runs the Multica claim loop, executing each claimed task in its own
 // goroutine bounded by the configured concurrency semaphore. Handler errors are
 // reported here via FailTask (best effort); the claim loop itself only returns
-// on cancellation or lost runtime access, after in-flight runs drain.
+// on cancellation or lost runtime access, after in-flight runs drain. CancelRuns
+// releases a drain that would otherwise wait out every wedged run's deadline.
 func (o *Orchestrator) ClaimLoop(ctx context.Context) error {
 	var wg sync.WaitGroup
 	err := o.Multica.ClaimLoop(ctx, func(hctx context.Context, task multicaclient.Task) error {
@@ -639,10 +652,11 @@ func (o *Orchestrator) ClaimLoop(ctx context.Context) error {
 				<-o.sem
 			}()
 			o.incRunsInFlight(1)
-			// Detach the run from the claim context so shutdown stops new
-			// claims without cancelling work already in flight. The run
-			// deadline (rather than the signal) bounds it; wg.Wait drains it.
-			runCtx, cancel := context.WithTimeout(context.WithoutCancel(hctx), o.Cfg.Substrate.RunDeadline)
+			// Parent on runsCtx, not the claim context: shutdown stops new
+			// claims without killing in-flight work, and CancelRuns (the
+			// drain-timeout path) can still cut a run wedged past its
+			// deadline. The run deadline bounds it otherwise.
+			runCtx, cancel := context.WithTimeout(o.runsCtx, o.Cfg.Substrate.RunDeadline)
 			defer cancel()
 			if err := o.HandleTask(runCtx, task); err != nil && !isRemoteTermination(err) {
 				// runCtx expires with the run deadline, so the failure report
@@ -658,6 +672,16 @@ func (o *Orchestrator) ClaimLoop(ctx context.Context) error {
 	})
 	wg.Wait()
 	return err
+}
+
+// CancelRuns cancels every in-flight run's context. The shutdown path calls it
+// when the drain window expires (or right after it, to release a straggler): a
+// run wedged in an operation its own deadline cannot interrupt would otherwise
+// hold ClaimLoop's wg.Wait — and with it the whole shutdown drain — until the
+// pod's grace period expired. The failed run reports itself via the detached,
+// bounded FailTask in the run goroutine.
+func (o *Orchestrator) CancelRuns() {
+	o.cancelRuns()
 }
 
 // HeartbeatLoop heartbeats Multica on the configured cadence until ctx is

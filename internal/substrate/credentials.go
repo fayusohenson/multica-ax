@@ -283,31 +283,36 @@ type AgentCred struct {
 }
 
 // DefaultEgressRules builds the egress rule set for a profile: one https rule
-// per git host (prefix "Basic "), one for the model provider endpoint (header
-// and prefix from ModelAuthHeader), one for the Multica server host (prefix
-// "Bearer "), one per agent-scoped credential host, and one per allowlisted
-// MCP host. The Multica server hostname is passed explicitly (it lives on the
-// Config, not the Profile). All credential URIs are
+// per git host (prefix "Basic " when a credential is usable, pass-through
+// otherwise), one for the model provider endpoint (header and prefix from
+// ModelAuthHeader), one for the Multica server host (prefix "Bearer "), one
+// per agent-scoped credential host, and one per allowlisted MCP host. The
+// Multica server hostname is passed explicitly (it lives on the Config, not
+// the Profile). All credential URIs are
 // ate-secret://k8s.io/default/<namespace>/<secret>/<key>. No cleartext http
 // rules are emitted.
 //
 // It returns the rules plus a slice of human-readable warnings describing
-// configured inputs that produced no rule (a git host with no credential, an
-// unrecognized model provider with no dot, or an empty agent credential
-// host).
+// configured inputs that produced no rule (an unrecognized model provider
+// with no dot, or an empty agent credential host). A git host without a
+// usable credential is not a warning: the pass-through rule is the intended
+// anonymous-clone configuration.
 func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map[string]CredentialRef, modelCred, multicaCred CredentialRef, agentCreds map[string]AgentCred, mcpHosts []string) (rules []EgressRule, warnings []string) {
 	for _, host := range p.GitHosts {
 		ref, ok := gitCreds[host]
-		if !ok {
-			warnings = append(warnings, fmt.Sprintf("no credential for git host %q; skipping egress rule", host))
+		if ok && ref != (CredentialRef{}) {
+			rules = append(rules, EgressRule{
+				Hostnames:     []string{host},
+				Header:        "Authorization",
+				Prefix:        "Basic ",
+				CredentialURI: credentialURI(ref),
+			})
 			continue
 		}
-		rules = append(rules, EgressRule{
-			Hostnames:     []string{host},
-			Header:        "Authorization",
-			Prefix:        "Basic ",
-			CredentialURI: credentialURI(ref),
-		})
+		// No usable credential: the host stays reachable without header
+		// injection, so public repositories clone anonymously. (A deny would
+		// also deny those clones: the policy is deny-by-default.)
+		rules = append(rules, EgressRule{Hostnames: []string{host}})
 	}
 
 	if mh := modelProviderHost(p); mh != "" {

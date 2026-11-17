@@ -100,10 +100,12 @@ func TestRunRequiresOpenCodeServerPassword(t *testing.T) {
 }
 
 func TestDrainTimeout(t *testing.T) {
-	// Non-positive deadlines clamp to the orchestrator's effective window.
-	require.Equal(t, 2*time.Hour+shutdownDrainGrace, drainTimeout(2*time.Hour))
-	require.Equal(t, time.Hour+shutdownDrainGrace, drainTimeout(0))
-	require.Equal(t, time.Hour+shutdownDrainGrace, drainTimeout(-time.Hour))
+	// The run deadline bounds the drain, and the drain is itself hard-capped
+	// so a wedged run cannot hold the pod past its grace period.
+	require.Equal(t, 9*time.Minute+shutdownDrainGrace, drainTimeout(9*time.Minute))
+	require.Equal(t, shutdownDrainCap, drainTimeout(2*time.Hour))
+	require.Equal(t, shutdownDrainCap, drainTimeout(0))
+	require.Equal(t, shutdownDrainCap, drainTimeout(-time.Hour))
 }
 
 func TestIsSetupInvocation(t *testing.T) {

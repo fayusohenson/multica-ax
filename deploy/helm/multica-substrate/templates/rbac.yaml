@@ -81,6 +81,14 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create"]
+  # setup restarts the provider after a policy change so the fresh grant is
+  # visible without a manual kubectl step. Name-scoped to the provider
+  # Deployment (substrate.credentialProviderDeployment, default
+  # "k8s-credential-provider").
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: [{{ .Values.substrate.credentialProviderDeployment | default "k8s-credential-provider" | quote }}]
+    verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

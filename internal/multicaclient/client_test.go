@@ -21,6 +21,7 @@ func testConfig(serverURL string) config.Config {
 	cfg.Multica.Token = "pat-token"
 	cfg.Multica.WorkspaceID = "ws-1"
 	cfg.Multica.BridgeName = "Multica Substrate"
+	cfg.Multica.Provider = config.DefaultMulticaProvider
 	return cfg
 }
 
@@ -127,6 +128,27 @@ func TestRegisterAndClaim(t *testing.T) {
 	// Join the loop goroutine: it reads the claimBackoff/pollInterval package
 	// vars, so it must be gone before later tests reassign them.
 	<-loopDone
+}
+
+// The configured provider identity is sent verbatim and validated against
+// the response: setting MULTICA_PROVIDER to a previously registered
+// identity re-registers onto that identity's runtime row, so agents bound
+// to it stay bound.
+func TestRegisterUsesConfiguredProvider(t *testing.T) {
+	fx := newFixture(t)
+	cfg := testConfig(fx.url())
+	cfg.Multica.Provider = "Qoder_Cloud" // the server normalizes providers to lowercase
+	c := New(cfg, http.DefaultClient)
+
+	_, err := c.Register(context.Background(), RegisterRequest{WorkspaceID: "ws-1"})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	rt, _ := fx.registerBody["runtimes"].([]any)
+	first := rt[0].(map[string]any)
+	if first["type"] != "Qoder_Cloud" {
+		t.Fatalf("register type = %v, want the configured provider verbatim", first["type"])
+	}
 }
 
 // TestClaimTaskIDComesFromTaskIDField pins the claim wire format: the payload's

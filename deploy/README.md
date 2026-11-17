@@ -204,7 +204,10 @@ still considers out of scope, therefore surfaces at the first run rather than in
 `setup` patches the `k8s-credential-provider-namespace-policy` ConfigMap in
 `ate-system` so the bridge's atespace may read Secrets in the credential
 namespace. The credential provider loads that policy once at startup.
-After `setup` reports `granted-by-setup`, restart the provider:
+After `setup` reports `granted-by-setup`, it restarts the provider itself
+(the chart's RBAC grants name-scoped `get`/`patch` on the provider
+Deployment, `substrate.credentialProviderDeployment`). When RBAC denies the
+restart, `setup` warns and the manual step stands:
 
 ```sh
 kubectl -n ate-system rollout restart deployment/k8s-credential-provider

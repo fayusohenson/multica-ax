@@ -564,6 +564,12 @@ func TestFileLockRejectsSecondProcess(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "locked")
 	require.Contains(t, err.Error(), "journal: journal directory is locked by another process")
+	// The lock file carries the holder's PID, so the error names who holds
+	// the journal (advisory: the flock, not the file, is authoritative).
+	holder, readErr := os.ReadFile(path + ".lock")
+	require.NoError(t, readErr)
+	require.Regexp(t, `^pid \d+$`, strings.TrimSpace(string(holder)))
+	require.Contains(t, err.Error(), "(holder pid ")
 }
 
 func TestFilePermissions(t *testing.T) {

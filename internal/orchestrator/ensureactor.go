@@ -237,12 +237,13 @@ func (o *Orchestrator) resumeWithRetry(ctx context.Context, actorName string) er
 // runtime resolves. An empty rule set means deny-all (the absence of a policy),
 // so the adapter is never called with an empty slice.
 //
-// Git rules are skipped when the profile's credential is absent or still the
-// setup placeholder: a missing credential is a legitimate configuration
-// (public repositories clone anonymously), and injecting a placeholder header
-// would break even those clones. Model, Multica and agent credentials are
-// required; a placeholder there keeps the rule (the gateway injects the
-// placeholder and the run fails loudly upstream).
+// Git rules follow credential availability: a host with a usable credential
+// gets the Basic header replaced; a host without one (absent, empty, or still
+// the setup placeholder) stays in the policy as a pass-through rule, so
+// public repositories clone anonymously instead of being denied outright.
+// Model, Multica and agent credentials are required; a placeholder there
+// keeps the rule (the gateway injects the placeholder and the run fails
+// loudly upstream).
 func (o *Orchestrator) ensureEgressPolicy(ctx context.Context, actorName, profileName string, p config.Profile, agentID string, agentCredsIn []config.HostCredential, mcpHosts []string) error {
 	gitCreds := make(map[string]substrate.CredentialRef, len(p.GitHosts))
 	for _, host := range p.GitHosts {
@@ -254,8 +255,13 @@ func (o *Orchestrator) ensureEgressPolicy(ctx context.Context, actorName, profil
 		switch {
 		case err == nil && value != "" && value != substrate.PlaceholderSecretValue:
 			gitCreds[host] = ref
-		case errors.Is(err, substrate.ErrNotFound), errors.Is(err, substrate.ErrSecretKeyMissing):
-			o.logger.Warn("no usable git credential for host; egress rule skipped (public clones stay anonymous)",
+		case errors.Is(err, substrate.ErrNotFound), errors.Is(err, substrate.ErrSecretKeyMissing),
+			// A Secret that exists but holds the setup placeholder (or is
+			// empty) is "no usable credential" too — and it arrives with a
+			// nil error, so it must be classified here or the default
+			// branch would wrap nil and fail the claim.
+			err == nil && (value == "" || value == substrate.PlaceholderSecretValue):
+			o.logger.Warn("no usable git credential for host; pass-through egress rule (public clones stay anonymous)",
 				"actor", actorName, "profile", profileName, "host", host)
 		default:
 			return fmt.Errorf("orchestrator: check git credential for actor %q host %q: %w", actorName, host, err)

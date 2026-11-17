@@ -128,8 +128,11 @@ The bridge cannot grant these to itself:
   `atenet-client` identity is the upstream quickstart default).
 
 `setup` patches the atespace→namespace policy so the bridge's atespace may read Secrets
-in the credential namespace. The credential provider loads that policy once at startup, so
-restart it after the first `setup`:
+in the credential namespace. The credential provider loads that policy once at startup;
+`setup` restarts the provider Deployment itself (the chart's RBAC grants get/patch on
+`k8s-credential-provider`). When RBAC denies the restart, or the deployment is named
+differently (`SUBSTRATE_CREDENTIAL_PROVIDER_DEPLOYMENT`), `setup` warns and the manual
+step stands:
 
 ```sh
 kubectl -n ate-system rollout restart deployment/k8s-credential-provider
@@ -151,6 +154,7 @@ for the server/token/workspace/bridge name, `MAX_CONCURRENCY` (legacy, unprefixe
 | `MULTICA_TOKEN` | Multica user token (the PAT a user generates in Multica) |
 | `MULTICA_WORKSPACE_ID` | Workspace the runtime registers into |
 | `MULTICA_BRIDGE_NAME` | Runtime display name (default `Multica Substrate`) |
+| `MULTICA_PROVIDER` | Runtime identity the server keys registration on (default `multica_substrate`) |
 | `MAX_CONCURRENCY` | Concurrent runs (default 3; no cap — size the worker pool for it, see deploy/README) |
 | `SUBSTRATE_API_ENDPOINT` | ateapi gRPC endpoint + auth (in-cluster Service DNS + K8s identity) |
 | `SUBSTRATE_ROUTER_ENDPOINT` | atenet-router for actor ingress |
@@ -213,7 +217,14 @@ Provider profiles and agent bindings live in the same JSON config:
 - A profile may set `git_hosts` (default `github.com` and `api.github.com`);
   the bridge registers git credential egress for those hosts. A git credential
   is optional: when its Secret is absent or still the setup placeholder, the
-  egress rule is skipped and public repositories clone anonymously.
+  host's egress rule carries no credential injection — the host stays
+  reachable, so public repositories clone anonymously. (The policy is
+  deny-by-default, so the rule must exist for the host to be reachable at
+  all.)
+- The custom-model projection lands in the actor template's environment as
+  `OPENCODE_CONFIG_CONTENT` — inline JSON, evaluated at actor-server start.
+  `OPENCODE_CONFIG` is a different key (a config file path); setting it has no
+  effect. This distinction cost us a debugging cycle — you get to skip it.
 - `mcp_hosts` allowlists the hostnames of remote MCP servers an agent may
   configure; `mcp_local: true` additionally allows local (command) servers in
   the sandbox (off by default). Agent-configured servers outside the allowlist
@@ -239,6 +250,23 @@ Provider profiles and agent bindings live in the same JSON config:
   starts, not by `setup`.
 - A profile selects the agent provider. OpenCode V2 is the current implementation; the
   profile and template names are conventions, not requirements.
+
+### Runtime identity and migration
+
+Multica keys runtime registration on (workspace_id, daemon_id, provider), and the
+register endpoint upserts per provider. `MULTICA_PROVIDER` (default
+`multica_substrate`) selects that identity:
+
+- Re-running `setup` with the **same** provider re-registers onto the same runtime row,
+  so the printed `runtime_id` (and every agent bound to it) is stable.
+- **Changing** the provider — as the 0.1.0→0.1.1 rename from `qoder_cloud` to
+  `multica_substrate` did — registers a new runtime row. Agents stay bound to the old
+  row and receive nothing. Two migration paths:
+  - keep the old identity by setting `MULTICA_PROVIDER=qoder_cloud` (the register
+    upsert then reuses the existing row and its bound agents), or
+  - accept the new identity and rebind every agent with
+    `multica agent update <agent-id> --runtime-id <new-runtime-id>`, then delete the
+    superseded runtime row.
 
 ## Security model
 

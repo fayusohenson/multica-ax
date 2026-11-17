@@ -2,6 +2,7 @@ package multicaclient
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -56,6 +57,24 @@ func TestParseClaim_MissingFieldsStayZero(t *testing.T) {
 	require.Empty(t, task.AgentCustomEnv)
 	require.Empty(t, task.AgentCustomArgs)
 	require.Empty(t, task.AgentMCPConfig)
+}
+
+// A SQL-NULL mcp_config serializes as null in the claim. Go's json package
+// decodes null into an EMPTY RawMessage, which cannot re-marshal, so an
+// unnormalized value would fail every later json.Marshal of the task and
+// kill the claim for agents without MCP configuration. Null (and absent)
+// must decode to nil.
+func TestParseClaim_NullMCPConfigStaysMarshalable(t *testing.T) {
+	payload := `{"task":{"id":"run-1","task_id":"t1","workspace_id":"ws","auth_token":"mat_x",
+		"agent":{"id":"agent-1","mcp_config":null}}}`
+	task, err := parseClaim([]byte(payload))
+	require.NoError(t, err)
+	require.Nil(t, task.AgentMCPConfig)
+
+	// The claim round-trips: the orchestrator marshals the task into the
+	// journal payload before any durable write.
+	_, err = json.Marshal(task)
+	require.NoError(t, err)
 }
 
 func TestHeartbeatAckPendingModelList(t *testing.T) {

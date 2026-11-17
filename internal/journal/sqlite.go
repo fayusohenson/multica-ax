@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,8 +60,21 @@ func NewSQLite(path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("journal: open lock file: %w", err)
 	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		// Name the holder so the operator can find and kill it without a
+		// node debug pod. The flock itself is released by the kernel the
+		// moment the holder dies, so a lingering lock means a live (usually
+		// wedged) process. The recorded PID is advisory: it names the last
+		// acquirer, which is the holder unless it died without cleanup.
+		if holder := readLockHolder(lockPath); holder != "" {
+			err = fmt.Errorf("%w (holder %s)", err, holder)
+		}
 		_ = lock.Close()
 		return nil, fmt.Errorf("journal: journal directory is locked by another process: %w", err)
+	}
+	if err := writeLockHolder(lock, os.Getpid()); err != nil {
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		_ = lock.Close()
+		return nil, fmt.Errorf("journal: record lock holder: %w", err)
 	}
 
 	// DSN uses the database/sql file semantics (no cgo). The path is escaped
@@ -133,6 +147,38 @@ func (s *SQLiteStore) Close() error {
 		s.db = nil
 	}
 	return first
+}
+
+// lockHolderLine is the single advisory line written to <path>.lock on
+// acquisition: "pid <pid>". A truncated or foreign line is reported as-is
+// rather than guessed at.
+const lockHolderLine = "pid %d\n"
+
+// writeLockHolder stamps the acquiring process into the lock file. The stamp
+// is advisory (the flock, not the file, is the lock); it exists so a
+// contending process can name the holder in its error.
+func writeLockHolder(lock *os.File, pid int) error {
+	if err := lock.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := lock.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(lock, lockHolderLine, pid)
+	if err != nil {
+		return err
+	}
+	return lock.Sync()
+}
+
+// readLockHolder reads the holder stamp, "" when absent or unreadable.
+func readLockHolder(lockPath string) string {
+	data, err := os.ReadFile(lockPath)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	return line
 }
 
 // Ping verifies the database is reachable. A closed store is not ready.

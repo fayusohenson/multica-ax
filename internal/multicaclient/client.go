@@ -35,7 +35,10 @@ type client struct {
 	token string
 	wsID  string
 	name  string
-	hc    *http.Client
+	// provider is the registered runtime identity (config multica.provider,
+	// defaulted to Provider). Read-only after New.
+	provider string
+	hc       *http.Client
 
 	runtimeID string
 }
@@ -65,11 +68,12 @@ func New(cfg config.Config, hc *http.Client) Client {
 		hc = defaultHTTPClient()
 	}
 	return &client{
-		base:  strings.TrimRight(cfg.Multica.ServerURL, "/"),
-		token: cfg.Multica.Token,
-		wsID:  cfg.Multica.WorkspaceID,
-		name:  cfg.Multica.BridgeName,
-		hc:    hc,
+		base:     strings.TrimRight(cfg.Multica.ServerURL, "/"),
+		token:    cfg.Multica.Token,
+		wsID:     cfg.Multica.WorkspaceID,
+		name:     cfg.Multica.BridgeName,
+		provider: cfg.Multica.Provider,
+		hc:       hc,
 	}
 }
 
@@ -180,7 +184,7 @@ func (c *client) Register(ctx context.Context, req RegisterRequest) (string, err
 		"device_name":  req.DeviceName,
 		"runtimes": []map[string]string{{
 			"name":         c.name,
-			"type":         Provider,
+			"type":         c.provider,
 			"status":       "online",
 			"runtime_mode": "cloud",
 		}},
@@ -194,7 +198,7 @@ func (c *client) Register(ctx context.Context, req RegisterRequest) (string, err
 	if err := c.do(ctx, http.MethodPost, "/api/daemon/register", "", body, &out); err != nil {
 		return "", err
 	}
-	if len(out.Runtimes) != 1 || out.Runtimes[0].ID == "" || out.Runtimes[0].Provider != Provider {
+	if len(out.Runtimes) != 1 || out.Runtimes[0].ID == "" || out.Runtimes[0].Provider != c.provider {
 		return "", errors.New("multica: invalid runtime registration response")
 	}
 	c.runtimeID = out.Runtimes[0].ID

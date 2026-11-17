@@ -69,6 +69,13 @@ type Config struct {
 		WorkspaceID    string `json:"workspace_id"`
 		BridgeName     string `json:"bridge_name"`     // default "Multica Substrate"
 		MaxConcurrency int    `json:"max_concurrency"` // default 3
+		// Provider is the runtime identity the bridge registers as. Multica
+		// keys runtimes on (workspace_id, daemon_id, provider), so a change
+		// selects a different runtime row and agents bound to the old one
+		// must be rebound. Default "multica_substrate"; set
+		// MULTICA_PROVIDER to match a previously registered identity and
+		// keep its runtime row (and the agents bound to it) alive.
+		Provider string `json:"provider"`
 	} `json:"multica"`
 	Substrate struct {
 		APIEndpoint         string `json:"api_endpoint"`
@@ -77,10 +84,14 @@ type Config struct {
 		CredentialNamespace string `json:"credential_namespace"`
 		// CredentialProviderNamespace is the namespace Substrate's k8s.io
 		// credential provider is installed in; default "ate-system".
-		CredentialProviderNamespace string        `json:"credential_provider_namespace"`
-		ActorTTL                    time.Duration `json:"actor_ttl"`         // default 168h
-		RunDeadline                 time.Duration `json:"run_deadline"`      // default 1h
-		SnapshotFidelity            string        `json:"snapshot_fidelity"` // default "MEMORY"
+		CredentialProviderNamespace string `json:"credential_provider_namespace"`
+		// CredentialProviderDeployment is the provider Deployment's name;
+		// setup restarts it best-effort after a namespace-policy change.
+		// Default "k8s-credential-provider".
+		CredentialProviderDeployment string        `json:"credential_provider_deployment"`
+		ActorTTL                     time.Duration `json:"actor_ttl"`         // default 168h
+		RunDeadline                  time.Duration `json:"run_deadline"`      // default 1h
+		SnapshotFidelity             string        `json:"snapshot_fidelity"` // default "MEMORY"
 		// ActorImage, ActorMemoryMB and ActorCPUMillis supply ActorTemplate
 		// inputs. The image must be digest-pinned and is required by `setup`
 		// only; the running bridge never creates templates, so config.Load does
@@ -123,12 +134,15 @@ type fileConfig struct {
 		// CredentialProviderNamespace is where Substrate's k8s.io credential
 		// provider is installed; defaults to "ate-system".
 		CredentialProviderNamespace string `json:"credential_provider_namespace"`
-		ActorTTL                    string `json:"actor_ttl"`
-		RunDeadline                 string `json:"run_deadline"`
-		SnapshotFidelity            string `json:"snapshot_fidelity"`
-		ActorImage                  string `json:"actor_image"`
-		ActorMemoryMB               *int32 `json:"actor_memory_mb"`
-		ActorCPUMillis              *int32 `json:"actor_cpu_millis"`
+		// CredentialProviderDeployment is the provider Deployment's name;
+		// defaults to "k8s-credential-provider".
+		CredentialProviderDeployment string `json:"credential_provider_deployment"`
+		ActorTTL                     string `json:"actor_ttl"`
+		RunDeadline                  string `json:"run_deadline"`
+		SnapshotFidelity             string `json:"snapshot_fidelity"`
+		ActorImage                   string `json:"actor_image"`
+		ActorMemoryMB                *int32 `json:"actor_memory_mb"`
+		ActorCPUMillis               *int32 `json:"actor_cpu_millis"`
 	} `json:"substrate"`
 	Journal *struct {
 		Backend     string          `json:"backend"`
@@ -143,11 +157,13 @@ type fileConfig struct {
 func defaultConfig() Config {
 	cfg := Config{}
 	cfg.Multica.BridgeName = "Multica Substrate"
+	cfg.Multica.Provider = DefaultMulticaProvider
 	cfg.Multica.MaxConcurrency = 3
 	cfg.Substrate.ActorTTL = 168 * time.Hour
 	cfg.Substrate.RunDeadline = time.Hour
 	cfg.Substrate.SnapshotFidelity = "MEMORY"
 	cfg.Substrate.CredentialProviderNamespace = "ate-system"
+	cfg.Substrate.CredentialProviderDeployment = "k8s-credential-provider"
 	cfg.Substrate.ActorMemoryMB = 2048
 	cfg.Substrate.ActorCPUMillis = 2000
 	cfg.Journal.Backend = "sqlite"
@@ -158,6 +174,10 @@ func defaultConfig() Config {
 }
 
 var defaultGitHosts = []string{"github.com", "api.github.com"}
+
+// DefaultMulticaProvider is the runtime identity the bridge registers as
+// when MULTICA_PROVIDER is unset.
+const DefaultMulticaProvider = "multica_substrate"
 
 // Load reads env (MULTICA_*/SUBSTRATE_*/JOURNAL_* with exact names below),
 // then optionally --config JSON (file fields override env; unknown keys rejected).
@@ -184,6 +204,9 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 	if v, ok := envMap["MULTICA_BRIDGE_NAME"]; ok {
 		cfg.Multica.BridgeName = v
 	}
+	if v, ok := envMap["MULTICA_PROVIDER"]; ok {
+		cfg.Multica.Provider = v
+	}
 	if v, ok := envMap["MAX_CONCURRENCY"]; ok && v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
@@ -205,6 +228,9 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 	}
 	if v, ok := envMap["SUBSTRATE_CREDENTIAL_PROVIDER_NAMESPACE"]; ok {
 		cfg.Substrate.CredentialProviderNamespace = v
+	}
+	if v, ok := envMap["SUBSTRATE_CREDENTIAL_PROVIDER_DEPLOYMENT"]; ok {
+		cfg.Substrate.CredentialProviderDeployment = v
 	}
 	if v, ok := envMap["SUBSTRATE_ACTOR_TTL"]; ok && v != "" {
 		d, err := time.ParseDuration(v)
@@ -348,6 +374,9 @@ func applyFile(cfg *Config, data []byte) error {
 		if fc.Substrate.CredentialProviderNamespace != "" {
 			cfg.Substrate.CredentialProviderNamespace = fc.Substrate.CredentialProviderNamespace
 		}
+		if fc.Substrate.CredentialProviderDeployment != "" {
+			cfg.Substrate.CredentialProviderDeployment = fc.Substrate.CredentialProviderDeployment
+		}
 		if fc.Substrate.CredentialNamespace != "" {
 			cfg.Substrate.CredentialNamespace = fc.Substrate.CredentialNamespace
 		}
@@ -411,6 +440,16 @@ func (c Config) validate() error {
 	}
 	if c.Multica.Token == "" {
 		return errors.New("missing required field MULTICA_TOKEN")
+	}
+	// The provider is the runtime identity the server keys registration on;
+	// the server normalizes it to lowercase, so validate the same shape here
+	// and fail a space-ridden value at load instead of at register time.
+	c.Multica.Provider = strings.ToLower(strings.TrimSpace(c.Multica.Provider))
+	if c.Multica.Provider == "" {
+		return errors.New("MULTICA_PROVIDER is empty")
+	}
+	if strings.ContainsAny(c.Multica.Provider, " \t\r\n") {
+		return fmt.Errorf("MULTICA_PROVIDER %q must not contain whitespace", c.Multica.Provider)
 	}
 	// No upper bound: the worker pool, not the bridge, bounds real concurrency.
 	if c.Multica.MaxConcurrency <= 0 {

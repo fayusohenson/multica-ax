@@ -2211,6 +2211,37 @@ func TestHandleTask_FailureAfterActorExistsSuspendsIt(t *testing.T) {
 }
 
 // No policy delete RPC exists — a policy only dies with its actor — so an empty computed rule set with a live policy must fail loudly.
+// A setup-created placeholder Secret (a real row holding
+// PlaceholderSecretValue) is "no usable credential": the run must not fail —
+// and in 0.1.1 it did, wrapping a nil error — and the host must stay in the
+// policy as a pass-through rule so public clones are anonymous, not denied.
+func TestEnsureEgressPolicy_PlaceholderGitSecretIsPassThrough(t *testing.T) {
+	h := newHarness(t, egressConfig())
+	sub := newRecSubstrate()
+	orch := h.orchestrator(sub)
+	task := issueTask()
+	seedRun(t, h, task, "", "")
+
+	r, err := h.store.Run(context.Background(), task.RunID)
+	require.NoError(t, err)
+	// Exactly what setup provisions: the Secret exists, the value is the
+	// placeholder.
+	require.NoError(t, h.creds.EnsureSecret(context.Background(),
+		"creds", substrate.GitCredentialRef("creds", "default", "github.com").Secret, "token", substrate.PlaceholderSecretValue))
+	_, _, err = orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"], nil)
+	require.NoError(t, err, "a placeholder git credential must not fail the claim")
+
+	writes := sub.policySnapshot()
+	require.Len(t, writes, 1)
+	require.Len(t, writes[0].rules, 3)
+	for _, rule := range writes[0].rules {
+		if rule.Hostnames[0] == "github.com" {
+			require.Empty(t, rule.CredentialURI, "the host stays reachable without credential injection")
+			require.Empty(t, rule.Header)
+		}
+	}
+}
+
 func TestEnsureEgressPolicy_EmptyRulesWithExistingPolicyFailsLoudly(t *testing.T) {
 	h := newHarness(t, testConfig())
 	fakeSub := substratetest.New()

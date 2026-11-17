@@ -136,9 +136,18 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.registerBody = body
-		runtimes := []map[string]any{{"id": f.runtimeID, "provider": Provider}}
+		// Echo the requested provider back, like the server (normalized).
+		requested := "multica_substrate"
+		if runtimes, ok := body["runtimes"].([]any); ok && len(runtimes) > 0 {
+			if rt, ok := runtimes[0].(map[string]any); ok {
+				if t, ok := rt["type"].(string); ok && t != "" {
+					requested = t
+				}
+			}
+		}
+		runtimes := []map[string]any{{"id": f.runtimeID, "provider": requested}}
 		if f.registerExtraRuntime {
-			runtimes = append(runtimes, map[string]any{"id": "rt-456", "provider": Provider})
+			runtimes = append(runtimes, map[string]any{"id": "rt-456", "provider": requested})
 		}
 		f.writeJSON(w, 200, map[string]any{"runtimes": runtimes})
 	case path == "/api/working-agents":

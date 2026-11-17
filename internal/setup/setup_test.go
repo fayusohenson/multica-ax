@@ -46,6 +46,8 @@ func setupConfig() config.Config {
 	cfg.Multica.BridgeName = "Bridge"
 	cfg.Substrate.Atespace = "ate"
 	cfg.Substrate.CredentialNamespace = "creds"
+	cfg.Substrate.CredentialProviderNamespace = "ate-system"
+	cfg.Substrate.CredentialProviderDeployment = "k8s-credential-provider"
 	cfg.Substrate.ActorImage = goodImage
 	cfg.Substrate.ActorMemoryMB = 4096
 	cfg.Substrate.ActorCPUMillis = 2000
@@ -315,6 +317,69 @@ func fullDeps(password string) (Deps, *fakeSubstrate, *fakeCredentials, *fakePol
 		Getenv:      func(string) string { return password },
 	}
 	return deps, sub, creds, policy, mc
+}
+
+// fakeRestarter records deployment restarts; restartErr fails every call.
+type fakeRestarter struct {
+	mu  sync.Mutex
+	got []string
+	err error
+}
+
+func (f *fakeRestarter) RestartDeployment(_ context.Context, namespace, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.got = append(f.got, namespace+"/"+name)
+	return f.err
+}
+
+// A namespace-policy grant reloads the provider: setup restarts the
+// credential-provider Deployment itself when the RBAC allows it.
+func TestProvisionRestartsCredentialProviderAfterGrant(t *testing.T) {
+	cfg := setupConfig()
+	deps, sub, creds, policy, _ := fullDeps("actor-password")
+	restarter := &fakeRestarter{}
+	deps.Deployments = restarter
+	populate(cfg, sub, creds, policy, "actor-password")
+	policy.mu.Lock()
+	policy.allowed = map[string][]string{} // force the grant path
+	policy.mu.Unlock()
+
+	report, err := Provision(context.Background(), deps, cfg, false)
+	require.NoError(t, err)
+	require.Equal(t, "granted-by-setup", report.NamespacePolicy.Action)
+	require.Equal(t, []string{cfg.Substrate.CredentialProviderNamespace + "/" + cfg.Substrate.CredentialProviderDeployment}, restarter.got)
+	require.NotContains(t, strings.Join(report.Warnings, "\n"), "restart")
+}
+
+// A failed or denied restart leaves the manual instruction in the warnings.
+func TestProvisionFailedProviderRestartWarns(t *testing.T) {
+	cfg := setupConfig()
+	deps, sub, creds, policy, _ := fullDeps("actor-password")
+	deps.Deployments = &fakeRestarter{err: errors.New("forbidden")}
+	populate(cfg, sub, creds, policy, "actor-password")
+	policy.mu.Lock()
+	policy.allowed = map[string][]string{} // force the grant path
+	policy.mu.Unlock()
+
+	report, err := Provision(context.Background(), deps, cfg, false)
+	require.NoError(t, err)
+	require.Equal(t, "granted-by-setup", report.NamespacePolicy.Action)
+	require.Contains(t, strings.Join(report.Warnings, "\n"), "restart deployment "+cfg.Substrate.CredentialProviderNamespace)
+
+	// No restarter wired: the manual instruction stands (fresh policy, not
+	// pre-granted, so the grant path runs).
+	deps, sub, creds, _, _ = fullDeps("actor-password")
+	for _, base := range []string{"tmpl-a", "tmpl-b"} {
+		spec := expectedSpec(cfg, base, "actor-password")
+		sub.templates[spec.Name] = spec
+	}
+	for _, ref := range neededRefs(cfg) {
+		creds.put(ref.Namespace, ref.Secret, ref.Key, "real-value")
+	}
+	report, err = Provision(context.Background(), deps, cfg, false)
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(report.Warnings, "\n"), "restart deployment "+cfg.Substrate.CredentialProviderNamespace)
 }
 
 // Makes deps look like a completed provision (for dry-run checks).

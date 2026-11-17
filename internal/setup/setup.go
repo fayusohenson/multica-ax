@@ -41,6 +41,9 @@ type Deps struct {
 	Substrate   Substrate
 	Credentials substrate.Credentials
 	Policy      substrate.NamespacePolicy
+	// Deployments restarts one Deployment (best-effort; nil skips the
+	// restart and the operator rolls the provider manually).
+	Deployments substrate.DeploymentRestarter
 	Multica     Multica
 	Getenv      func(string) string
 	Logger      *slog.Logger
@@ -323,7 +326,7 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 			addErr("grant namespace policy for atespace %q: %v", cfg.Substrate.Atespace, err)
 		} else {
 			report.NamespacePolicy = NamespacePolicyStatus{Granted: true, Action: "granted-by-setup"}
-			addWarning("the credential provider loads the namespace policy once at startup; restart the k8s-credential-provider Deployment after this change")
+			reloadCredentialProvider(ctx, cfg, deps, addWarning, logger)
 			logger.Info("namespace policy granted", "atespace", cfg.Substrate.Atespace, "namespace", cfg.Substrate.CredentialNamespace)
 		}
 
@@ -349,6 +352,28 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 	}
 
 	return report, errors.Join(hard...)
+}
+
+// reloadCredentialProvider restarts the k8s.io credential provider Deployment
+// after a namespace-policy grant: the provider loads the policy once at
+// startup, so without a restart the fresh grant is invisible to egress rule
+// resolution. The restart is best-effort — RBAC may deny it (the chart's
+// default grants get/patch on the provider Deployment only), and the
+// deployment name is configurable — in which case the operator restarts it
+// manually and the warning says so.
+func reloadCredentialProvider(ctx context.Context, cfg config.Config, deps Deps, addWarning func(string, ...any), logger *slog.Logger) {
+	name := cfg.Substrate.CredentialProviderDeployment
+	if deps.Deployments == nil || name == "" {
+		addWarning("the credential provider loads the namespace policy once at startup; restart deployment %s/%s after this change",
+			cfg.Substrate.CredentialProviderNamespace, name)
+		return
+	}
+	if err := deps.Deployments.RestartDeployment(ctx, cfg.Substrate.CredentialProviderNamespace, name); err != nil {
+		addWarning("credential-provider restart failed (%v); restart deployment %s/%s manually",
+			err, cfg.Substrate.CredentialProviderNamespace, name)
+		return
+	}
+	logger.Info("credential provider restarted", "namespace", cfg.Substrate.CredentialProviderNamespace, "deployment", name)
 }
 
 type secretID struct {
