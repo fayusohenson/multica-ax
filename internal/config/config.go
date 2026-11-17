@@ -77,7 +77,31 @@ type Profile struct {
 	// hygiene, not a security boundary — the actor can edit its own workdir
 	// config; the egress gateway stays the enforcement layer.
 	AgentConfig json.RawMessage `json:"agent_config,omitempty"`
+
+	// NetworkProfile selects the preset of pass-through egress hosts a
+	// profile gets beyond its credential rules. "developer" (the default)
+	// makes package registries, OS repositories, GitHub content hosts and
+	// mise's version host reachable so builds, dependency installs and
+	// toolchain downloads work out of the box; "locked" restores the
+	// credential-rules-only behavior. All preset rules are allow-only: no
+	// credential material is ever injected for them.
+	NetworkProfile string `json:"network_profile,omitempty"`
+	// AllowedHosts adds pass-through hosts on top of the preset. They never
+	// shadow a credentialed rule: a host that already carries one keeps it.
+	AllowedHosts []string `json:"allowed_hosts,omitempty"`
+	// BlockedHosts carves hosts out of the preset (and out of
+	// allowed_hosts). It never suppresses a credentialed rule — a host the
+	// operator gave a credential to stays covered by it. Overlap between
+	// allowed_hosts and blocked_hosts is rejected at load.
+	BlockedHosts []string `json:"blocked_hosts,omitempty"`
 }
+
+// Network profiles. "developer" is the default (substrate.DeveloperPresetHosts);
+// "locked" keeps only the credential/allowlist rules.
+const (
+	NetworkProfileDeveloper = "developer"
+	NetworkProfileLocked    = "locked"
+)
 
 // MCPServer is one operator-owned remote MCP server. https only, same
 // validation as agent-configured remote entries.
@@ -229,6 +253,21 @@ func defaultConfig() Config {
 
 var defaultGitHosts = []string{"github.com", "api.github.com"}
 
+// normalizeHosts lowercases and trims every entry. Entries that trim to
+// empty are KEPT (as "") so validate can reject them loudly — silently
+// dropping a host would hide a config typo until the run misses it. Hosts
+// match case-insensitively on the wire (the git_hosts convention).
+func normalizeHosts(hosts []string) []string {
+	if len(hosts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		out = append(out, strings.ToLower(strings.TrimSpace(h)))
+	}
+	return out
+}
+
 // DefaultMulticaProvider is the runtime identity the bridge registers as
 // when MULTICA_PROVIDER is unset.
 const DefaultMulticaProvider = "multica_substrate"
@@ -344,6 +383,19 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 			p.GitHosts = slices.Clone(defaultGitHosts)
 			cfg.Profiles[name] = p
 		}
+		// The developer preset is the default: an unset network_profile
+		// selects it explicitly so the resolved value is unambiguous.
+		switch strings.ToLower(strings.TrimSpace(p.NetworkProfile)) {
+		case "", NetworkProfileDeveloper:
+			p.NetworkProfile = NetworkProfileDeveloper
+		case NetworkProfileLocked:
+			p.NetworkProfile = NetworkProfileLocked
+		}
+		// Preset knobs are hostnames and hosts match case-insensitively on
+		// the wire; normalize like git_hosts and the MCPAuth keys.
+		p.AllowedHosts = normalizeHosts(p.AllowedHosts)
+		p.BlockedHosts = normalizeHosts(p.BlockedHosts)
+		cfg.Profiles[name] = p
 		// Normalize a literal JSON null (or whitespace) agent_config to
 		// absent: json decodes null into a non-empty RawMessage, and the
 		// per-run merge should treat it the same as an omitted field.
@@ -361,6 +413,18 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 				normalized[strings.ToLower(strings.TrimSpace(host))] = cred
 			}
 			p.MCPAuth = normalized
+			cfg.Profiles[name] = p
+		}
+		// git_hosts emit egress rules keyed by the raw value, but git sends a
+		// lowercase Host header — a mixed-case entry would produce a rule the
+		// traffic never matches (and a miss under deny-by-default). Normalize
+		// like the MCPAuth keys. An entry that trims to empty stays empty and
+		// is skipped downstream (rule emission and the collision check), so
+		// the existing empty-entry behavior is unchanged.
+		if len(p.GitHosts) > 0 {
+			for i, host := range p.GitHosts {
+				p.GitHosts[i] = strings.ToLower(strings.TrimSpace(host))
+			}
 			cfg.Profiles[name] = p
 		}
 	}
@@ -500,7 +564,11 @@ func applyFile(cfg *Config, data []byte) error {
 	return nil
 }
 
-func (c Config) validate() error {
+// validate mutates the config in place (provider and other normalizations
+// below), so it takes a pointer receiver: with a value receiver the
+// normalization writes landed on a copy and were discarded, letting a raw
+// MULTICA_PROVIDER reach registration and fail the strict response echo.
+func (c *Config) validate() error {
 	if c.Multica.ServerURL == "" {
 		return errors.New("missing required field MULTICA_SERVER_URL")
 	}
@@ -515,14 +583,18 @@ func (c Config) validate() error {
 		return errors.New("missing required field MULTICA_TOKEN")
 	}
 	// The provider is the runtime identity the server keys registration on;
-	// the server normalizes it to lowercase, so validate the same shape here
-	// and fail a space-ridden value at load instead of at register time.
+	// the server normalizes it to lowercase, so validate the RAW value here
+	// and fail a space-ridden value at load instead of at register time,
+	// then store the normalized value: the client's strict registration
+	// echo check compares what it sends against the server's lowercased
+	// copy, so an un-normalized provider would register onto a new runtime
+	// row and then fail every response validation.
+	if strings.ContainsAny(c.Multica.Provider, " \t\r\n") {
+		return fmt.Errorf("MULTICA_PROVIDER %q must not contain whitespace", c.Multica.Provider)
+	}
 	c.Multica.Provider = strings.ToLower(strings.TrimSpace(c.Multica.Provider))
 	if c.Multica.Provider == "" {
 		return errors.New("MULTICA_PROVIDER is empty")
-	}
-	if strings.ContainsAny(c.Multica.Provider, " \t\r\n") {
-		return fmt.Errorf("MULTICA_PROVIDER %q must not contain whitespace", c.Multica.Provider)
 	}
 	// No upper bound: the worker pool, not the bridge, bounds real concurrency.
 	if c.Multica.MaxConcurrency <= 0 {
@@ -536,6 +608,14 @@ func (c Config) validate() error {
 	}
 	if c.Substrate.RouterEndpoint == "" {
 		return errors.New("missing required field SUBSTRATE_ROUTER_ENDPOINT")
+	}
+	// Every claim builds an HTTP client against this endpoint, which requires
+	// an absolute URL with an http(s) scheme and a host; a scheme-less value
+	// would pass load and fail every claim late — after journal writes,
+	// template ensure, actor create and egress-policy apply.
+	if ru, err := url.Parse(c.Substrate.RouterEndpoint); err != nil || ru.Host == "" ||
+		ru.Scheme != "http" && ru.Scheme != "https" {
+		return fmt.Errorf("SUBSTRATE_ROUTER_ENDPOINT %q must be an absolute http or https URL with a host", c.Substrate.RouterEndpoint)
 	}
 	if c.Substrate.Atespace == "" {
 		return errors.New("missing required field SUBSTRATE_ATESPACE")
@@ -583,12 +663,25 @@ func (c Config) validate() error {
 			return fmt.Errorf("profile %q has no model", name)
 		}
 	}
-	// A non-empty sqlite path is required: an empty JOURNAL_PATH would
-	// otherwise override the default with an unusable empty DSN.
-	if c.Journal.Backend == "" || c.Journal.Backend == "sqlite" {
+	// An unsupported backend only fails at openJournal (startup), and a
+	// postgres backend without a DSN dies in an opaque pgx ping error;
+	// reject both at load instead. The backend arrives from JOURNAL_BACKEND
+	// or journal.backend in the file (both above), and the DSN is
+	// environment-only (the file path rejects it as a secret), so this
+	// single check covers every entry path.
+	switch c.Journal.Backend {
+	case "", "sqlite":
+		// A non-empty sqlite path is required: an empty JOURNAL_PATH would
+		// otherwise override the default with an unusable empty DSN.
 		if strings.TrimSpace(c.Journal.Path) == "" {
 			return errors.New("missing required field journal.path (JOURNAL_PATH) when the journal backend is sqlite")
 		}
+	case "postgres":
+		if strings.TrimSpace(c.Journal.PostgresURL) == "" {
+			return errors.New("missing required field journal.postgres_url (JOURNAL_POSTGRES_URL) when the journal backend is postgres")
+		}
+	default:
+		return fmt.Errorf("journal.backend %q must be \"\" (sqlite), sqlite, or postgres", c.Journal.Backend)
 	}
 	// Every binding must reference an existing profile; otherwise a task bound
 	// to a mistyped profile only fails when that agent is claimed.
@@ -608,6 +701,26 @@ func (c Config) validate() error {
 		for i, host := range p.MCPHosts {
 			if strings.TrimSpace(host) == "" {
 				return fmt.Errorf("provider_profiles: profile %q mcp_hosts entry %d is empty", name, i)
+			}
+		}
+		switch p.NetworkProfile {
+		case "", NetworkProfileDeveloper, NetworkProfileLocked:
+		default:
+			return fmt.Errorf("provider_profiles: profile %q network_profile %q must be developer or locked", name, p.NetworkProfile)
+		}
+		for i, host := range p.AllowedHosts {
+			if host == "" {
+				return fmt.Errorf("provider_profiles: profile %q allowed_hosts entry %d is empty", name, i)
+			}
+		}
+		for i, host := range p.BlockedHosts {
+			if host == "" {
+				return fmt.Errorf("provider_profiles: profile %q blocked_hosts entry %d is empty", name, i)
+			}
+		}
+		for _, allowed := range p.AllowedHosts {
+			if slices.Contains(p.BlockedHosts, allowed) {
+				return fmt.Errorf("provider_profiles: profile %q host %q is in both allowed_hosts and blocked_hosts", name, allowed)
 			}
 		}
 		if err := validateAgentConfig(name, p.AgentConfig); err != nil {

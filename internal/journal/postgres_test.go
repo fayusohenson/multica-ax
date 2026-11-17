@@ -450,6 +450,10 @@ func TestPostgresWritesFailFastAfterLockLoss(t *testing.T) {
 	require.ErrorIs(t, err, errLostJournalLock)
 	err = s.UpdateRun(ctx, "pg-lostlock", func(_ *Run) error { return nil })
 	require.ErrorIs(t, err, errLostJournalLock)
+	err = s.TouchActor(ctx, "pg-lostlock-actor", time.Now().UTC())
+	require.ErrorIs(t, err, errLostJournalLock)
+	err = s.DeleteActorActivity(ctx, "pg-lostlock-actor")
+	require.ErrorIs(t, err, errLostJournalLock)
 
 	// The audited scenario: a second replica re-acquired the lock on the new
 	// primary. Writes must keep failing instead of racing it.
@@ -464,6 +468,10 @@ func TestPostgresWritesFailFastAfterLockLoss(t *testing.T) {
 	require.ErrorIs(t, err, errLostJournalLock)
 	err = s.UpdateRun(ctx, "pg-lostlock", func(_ *Run) error { return nil })
 	require.ErrorIs(t, err, errLostJournalLock)
+	err = s.TouchActor(ctx, "pg-lostlock-actor", time.Now().UTC())
+	require.ErrorIs(t, err, errLostJournalLock)
+	err = s.DeleteActorActivity(ctx, "pg-lostlock-actor")
+	require.ErrorIs(t, err, errLostJournalLock)
 
 	// Normal operation still succeeds once the lock is held again.
 	require.NoError(t, imposter.Close()) // releases the foreign lock
@@ -473,6 +481,14 @@ func TestPostgresWritesFailFastAfterLockLoss(t *testing.T) {
 		`SELECT pg_try_advisory_lock($1)`, s.lockKey).Scan(&acquired))
 	require.True(t, acquired)
 	require.NoError(t, s.CreateRun(ctx, mkRun("pg-lostlock", "claimed")))
+	require.NoError(t, s.TouchActor(ctx, "pg-lostlock-actor", time.Now().UTC()))
+	at, err := s.ActorLastActive(ctx, "pg-lostlock-actor")
+	require.NoError(t, err)
+	require.False(t, at.IsZero(), "the revalidated TouchActor must have written the activity row")
+	require.NoError(t, s.DeleteActorActivity(ctx, "pg-lostlock-actor"))
+	at, err = s.ActorLastActive(ctx, "pg-lostlock-actor")
+	require.NoError(t, err)
+	require.True(t, at.IsZero(), "the revalidated DeleteActorActivity must have removed the row")
 }
 
 func TestPostgresEmptyInstanceIDDefaults(t *testing.T) {

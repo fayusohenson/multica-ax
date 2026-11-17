@@ -134,6 +134,11 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 	if err != nil {
 		return fmt.Errorf("orchestrator: subscribe to provider events for run %q: %w", r.ID, err)
 	}
+	// reconnects counts channel re-opens after a close that the agent-loop
+	// probe judged a live turn. maxStreamReconnects bounds transient router
+	// failures (restart, network blip); beyond it the run fails instead of
+	// spinning against a hard-down router for the rest of its deadline.
+	reconnects := 0
 
 	// Poll the task status while streaming: a Multica cancel, delete, or
 	// server-side failure must stop the sandbox turn instead of letting it run
@@ -179,7 +184,39 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 				if sctx.Err() != nil {
 					return deadlineErr
 				}
-				return fmt.Errorf("orchestrator: event stream ended before turn completion for run %q", r.ID)
+				// The stream closed without a context error (router restart,
+				// network blip) while the actor and its turn are alive. The
+				// agent loop is the truth: idle means the turn settled and the
+				// recovered outcome is persisted (HandleTask's finalize then
+				// completes it with the live task); busy means the turn is
+				// still running and the stream is re-opened. Transient probe
+				// errors reconnect too: the next close re-probes.
+				if perr := o.probeIdleStream(sctx, r, sess, turn); perr != nil {
+					if errors.Is(perr, errStreamRecovered) {
+						// The run is durably finalizing; the caller's
+						// finalize completes it.
+						return nil
+					}
+					return perr
+				}
+				reconnects++
+				if reconnects > maxStreamReconnects {
+					return fmt.Errorf("orchestrator: event stream ended before turn completion for run %q", r.ID)
+				}
+				// Back off so a hard-down router is not hammered, then
+				// re-subscribe from the in-memory last-seen sequence (when it
+				// is a valid cursor, else turn.Cursor) so already-seen events
+				// are not replayed.
+				sleepCtx(sctx, o.attachBackoff)
+				cursor := turn.Cursor
+				if lastSeen > 0 {
+					cursor = strconv.FormatInt(lastSeen, 10)
+				}
+				events, err = sess.Events(sctx, cursor)
+				if err != nil {
+					return fmt.Errorf("orchestrator: subscribe to provider events for run %q: %w", r.ID, err)
+				}
+				continue
 			}
 			lastEventAt = time.Now()
 
@@ -319,6 +356,12 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 // costs one bounded probe.
 const defaultIdleWatchThreshold = 2 * time.Minute
 
+// maxStreamReconnects bounds how many times streamLoop re-opens the event
+// stream after a channel close without a context error. Transient router
+// failures recover within a few re-opens; more means the router is hard down
+// and the run fails (at its own deadline) instead of spinning.
+const maxStreamReconnects = 3
+
 func (o *Orchestrator) idleWatchThreshold() time.Duration {
 	if o.idleWatch > 0 {
 		return o.idleWatch
@@ -327,16 +370,18 @@ func (o *Orchestrator) idleWatchThreshold() time.Duration {
 }
 
 // errStreamRecovered is returned by probeIdleStream when the dead-stream
-// recovery finalized the turn from session history: the caller must stop
-// streaming and let the normal finalize path complete the run.
+// recovery persisted the turn's recovered outcome (durably finalizing): the
+// caller must stop streaming and let HandleTask's normal finalize complete
+// the run WITH the live task (the restart path finalizes differently, via
+// finalizeTurnEndedWhileAway).
 var errStreamRecovered = errors.New("orchestrator: stream recovered from session history")
 
 // probeIdleStream decides whether a silent event stream means a dead turn.
 // The session's agent loop is the truth: idle (WaitIdle returns) means the
-// turn settled without the stream delivering turn_end, so the run recovers
-// from session history exactly like the restart path; still running (probe
-// deadline exceeded) keeps streaming; other probe errors are transient and
-// retried on the next tick.
+// turn settled without the stream delivering turn_end, so the recovered
+// outcome is persisted exactly like the restart path (persistRecoveredTurn)
+// and the caller finalizes; still running (probe deadline exceeded) keeps
+// streaming; other probe errors are transient and retried on the next tick.
 func (o *Orchestrator) probeIdleStream(ctx context.Context, r *journal.Run, sess provider.Session, turn *turnState) error {
 	pctx, cancel := context.WithTimeout(ctx, o.recoveredTurnWait)
 	defer cancel()
@@ -344,7 +389,7 @@ func (o *Orchestrator) probeIdleStream(ctx context.Context, r *journal.Run, sess
 	switch {
 	case err == nil:
 		o.logger.Warn("provider event stream silent while the agent loop is idle; recovering the turn from session history", "run", r.ID)
-		if rerr := o.finalizeTurnEndedWhileAway(ctx, r, sess, turn); rerr != nil {
+		if rerr := o.persistRecoveredTurn(ctx, r, sess, turn); rerr != nil {
 			return rerr
 		}
 		return errStreamRecovered
@@ -454,6 +499,10 @@ func maxCursor(current, latest string) string {
 // stream that closes early, or a deadline all fail the run: the idempotent clone
 // prompt covers crash retries, but a bootstrap whose result cannot be observed
 // is not a usable workspace.
+//
+// No reconnect on stream close (unlike streamLoop): the bootstrap drain is
+// short and a re-open would re-deliver its whole window, so failing into the
+// idempotent retry is simpler and safe.
 func (o *Orchestrator) drainBootstrapTurn(ctx context.Context, r *journal.Run, sess provider.Session, baseline string) (string, error) {
 	deadline := o.runDeadline(r)
 	sctx, cancel := context.WithDeadline(ctx, deadline)

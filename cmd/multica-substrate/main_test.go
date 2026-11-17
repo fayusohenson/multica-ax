@@ -59,6 +59,7 @@ func TestRestartRequiredFields_ReloadableOnly(t *testing.T) {
 func TestRestartRequiredFields_NonReloadable(t *testing.T) {
 	next := baseConfig()
 	next.Multica.ServerURL = "https://other.example"
+	next.Multica.Provider = "other_provider"
 	next.Substrate.RouterEndpoint = "https://router2.example"
 	next.Substrate.ActorImage = "img@sha256:" + strings.Repeat("a", 64)
 	next.Substrate.ActorMemoryMB = 8192
@@ -69,6 +70,7 @@ func TestRestartRequiredFields_NonReloadable(t *testing.T) {
 	require.Equal(t, []string{
 		"journal.backend",
 		"journal.postgres_url",
+		"multica.provider",
 		"multica.server_url",
 		"substrate.actor_cpu_millis",
 		"substrate.actor_image",
@@ -108,6 +110,21 @@ func TestDrainTimeout(t *testing.T) {
 	require.Equal(t, shutdownDrainCap, drainTimeout(-time.Hour))
 }
 
+// A stray positional after the flags would otherwise be silently ignored and
+// the bridge daemon would start (register, claim real tasks) where the
+// operator meant `setup` — rejected with the flag-parse exit code instead.
+func TestRunRejectsPositionalArgs(t *testing.T) {
+	// The intercept never fires for flags-then-"setup", so without the guard
+	// this reaches the bridge wiring (which would exit 1 on the bad config).
+	require.Equal(t, 2, run([]string{"--config", "x.json", "setup"}))
+	require.Equal(t, 2, run([]string{"some-arg"}))
+}
+
+// The `setup` subcommand rejects its own stray positionals the same way.
+func TestRunSetupCommandRejectsPositionalArgs(t *testing.T) {
+	require.Equal(t, 2, run([]string{"setup", "stray"}))
+}
+
 func TestIsSetupInvocation(t *testing.T) {
 	tests := []struct {
 		name string
@@ -121,6 +138,12 @@ func TestIsSetupInvocation(t *testing.T) {
 		{"check short", []string{"-check"}, true},
 		{"check equals", []string{"--check=true"}, true},
 		{"check after config", []string{"--config", "c.json", "--check"}, true},
+		{"check equals true", []string{"--check=TRUE"}, true},
+		{"check equals 1", []string{"--check=1"}, true},
+		// Value-aware: a false value is bridge mode, so logs stay on stdout.
+		{"check equals false", []string{"--check=false"}, false},
+		{"check equals 0", []string{"--check=0"}, false},
+		{"short equals false", []string{"-check=false"}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -255,15 +255,65 @@ type AgentCred struct {
 	Ref    CredentialRef
 }
 
+// DeveloperPresetHosts is the "developer" network profile: pass-through
+// egress hosts (no credential injection) that make builds, dependency
+// installs and toolchain downloads work out of the box. It mirrors the
+// default allowlists of GitHub Copilot's coding-agent firewall and nono's
+// "developer" network profile: per-language package registries, the OS
+// repositories the actor image is based on, the GitHub content hosts public
+// clones and release downloads need, mise's version host, and Sigstore for
+// artifact verification. A hostname-wide rule is exfiltration-permeable —
+// that is the documented trade-off for the default, and network_profile
+// "locked" restores credential-rules-only behavior.
+var DeveloperPresetHosts = []string{
+	// Package registries.
+	"registry.npmjs.org",
+	"registry.yarnpkg.com",
+	"pypi.org",
+	"files.pythonhosted.org",
+	"proxy.golang.org",
+	"sum.golang.org",
+	"crates.io",
+	"rubygems.org",
+	// OS repositories (the actor image is Debian-based).
+	"deb.debian.org",
+	"security.debian.org",
+	// GitHub content hosts: public clones, codeload archives, release and
+	// source downloads (github.com and api.github.com come from git_hosts).
+	"raw.githubusercontent.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	"codeload.github.com",
+	// Toolchain hosts: mise's version/attestation host plus the upstreams
+	// its core backends fetch (node from nodejs.org, Go from dl.google.com;
+	// Python comes from astral-sh/python-build-standalone GitHub releases,
+	// covered above).
+	"mise-versions.jdx.dev",
+	"mise.jdx.dev",
+	"nodejs.org",
+	"dl.google.com",
+	// Sigstore (cosign/keyless verification).
+	"fulcio.sigstore.dev",
+	"rekor.sigstore.dev",
+	"tuf-repo-cdn.sigstore.dev",
+}
+
 // DefaultEgressRules builds the egress rule set for a profile: one https rule
 // per git host (prefix "Basic " when a credential is usable, pass-through
 // otherwise), one for the model provider endpoint (header and prefix from
 // ModelAuthHeader), one for the Multica server host (prefix "Bearer "), one
-// per agent-scoped credential host, and one per operator/allowlisted MCP
-// host. The Multica server hostname is passed explicitly (it lives on the
-// Config, not the Profile). All credential URIs are
-// ate-secret://k8s.io/default/<namespace>/<secret>/<key>. No cleartext http
-// rules are emitted.
+// per agent-scoped credential host, one per operator/allowlisted MCP host,
+// and the profile's network-preset pass-through rules. The Multica server
+// hostname is passed explicitly (it lives on the Config, not the Profile).
+// All credential URIs are ate-secret://k8s.io/default/<namespace>/<secret>/<key>.
+// No cleartext http rules are emitted.
+//
+// Preset rules come last and are allow-only: network_profile "developer"
+// (the default) appends DeveloperPresetHosts plus profile allowed_hosts,
+// minus blocked_hosts, minus every host that already carries a rule — the
+// gateway rejects two rules sharing a hostname, so credentialed rules and
+// MCP rules always win and the preset only fills the gaps. network_profile
+// "locked" emits no preset rules.
 //
 // MCP rule precedence per host (see the MCP comment below): a host covered by
 // p.MCPAuth emits the credential-replacement rule keyed by mcpCreds[host];
@@ -276,6 +326,15 @@ type AgentCred struct {
 // mcp_servers URL). A git host without a usable credential is not a warning:
 // the pass-through rule is the intended anonymous-clone configuration.
 func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map[string]CredentialRef, modelCred, multicaCred CredentialRef, agentCreds map[string]AgentCred, mcpHosts []string, mcpCreds map[string]CredentialRef) (rules []EgressRule, warnings []string) {
+	// seen tracks every hostname a rule already covers; the preset may not
+	// duplicate any of them (the gateway rejects shared hostnames).
+	seen := map[string]bool{}
+	markSeen := func(hosts []string) {
+		for _, h := range hosts {
+			seen[strings.ToLower(strings.TrimSpace(h))] = true
+		}
+	}
+
 	for _, host := range p.GitHosts {
 		ref, ok := gitCreds[host]
 		if ok && ref != (CredentialRef{}) {
@@ -285,12 +344,14 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 				Prefix:        "Basic ",
 				CredentialURI: credentialURI(ref),
 			})
+			markSeen([]string{host})
 			continue
 		}
 		// No usable credential: the host stays reachable without header
 		// injection, so public repositories clone anonymously. (A deny would
 		// also deny those clones: the policy is deny-by-default.)
 		rules = append(rules, EgressRule{Hostnames: []string{host}})
+		markSeen([]string{host})
 	}
 
 	if mh := modelProviderHost(p); mh != "" {
@@ -301,6 +362,7 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 			Prefix:        prefix,
 			CredentialURI: credentialURI(modelCred),
 		})
+		markSeen([]string{mh})
 	} else if p.ModelProvider != "" {
 		warnings = append(warnings, fmt.Sprintf("unrecognized model provider %q (no dot, no mapping); skipping egress rule", p.ModelProvider))
 	}
@@ -312,6 +374,7 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 			Prefix:        "Bearer ",
 			CredentialURI: credentialURI(multicaCred),
 		})
+		markSeen([]string{multicaServerHost})
 	}
 
 	for _, host := range slices.Sorted(maps.Keys(agentCreds)) {
@@ -332,6 +395,7 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 			Prefix:        cred.Prefix,
 			CredentialURI: credentialURI(cred.Ref),
 		})
+		markSeen([]string{host})
 	}
 
 	// MCP rules. One rule per host: the gateway rejects two rules sharing a
@@ -365,9 +429,11 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 				Prefix:        prefix,
 				CredentialURI: credentialURI(mcpCreds[host]),
 			})
+			markSeen([]string{host})
 			return
 		}
 		rules = append(rules, EgressRule{Hostnames: []string{host}})
+		markSeen([]string{host})
 	}
 	for name, server := range p.MCPServers {
 		u, err := url.Parse(strings.TrimSpace(server.URL))
@@ -380,6 +446,37 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 	}
 	for _, host := range mcpHosts {
 		emitMCP(host)
+	}
+
+	// Network preset: pass-through rules for the developer hosts plus the
+	// profile's allowed_hosts, minus blocked_hosts, minus every host another
+	// rule already covers. A blocked host never suppresses a credentialed
+	// rule — those were emitted above and stay.
+	switch strings.ToLower(strings.TrimSpace(p.NetworkProfile)) {
+	case "", config.NetworkProfileDeveloper:
+		hosts := slices.Concat(DeveloperPresetHosts, p.AllowedHosts)
+		slices.Sort(hosts)
+		blocked := map[string]bool{}
+		for _, h := range p.BlockedHosts {
+			// Normalize here, not just at config load: a profile built
+			// outside config.Load must behave identically.
+			blocked[strings.ToLower(strings.TrimSpace(h))] = true
+		}
+		for _, host := range hosts {
+			host = strings.ToLower(strings.TrimSpace(host))
+			if host == "" || blocked[host] || seen[host] {
+				continue
+			}
+			// allowed_hosts may repeat a preset host; dedupe within the
+			// preset too, so every hostname lands in exactly one rule.
+			seen[host] = true
+			rules = append(rules, EgressRule{Hostnames: []string{host}})
+		}
+	case config.NetworkProfileLocked:
+		// Credential and allowlist rules only.
+	default:
+		// config.Load validates the value; anything else is a caller bug.
+		warnings = append(warnings, fmt.Sprintf("unrecognized network_profile %q; no preset rules emitted", p.NetworkProfile))
 	}
 
 	return rules, warnings

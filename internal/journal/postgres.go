@@ -297,7 +297,12 @@ func (s *PostgresStore) ActorLastActive(ctx context.Context, actorName string) (
 }
 
 // TouchActor upserts the last-activity timestamp for an actor, atomically.
+// The write revalidates the journal advisory lock first, like every write
+// (see the type comment): a lock-less replica must fail fast.
 func (s *PostgresStore) TouchActor(ctx context.Context, actorName string, at time.Time) error {
+	if err := s.revalidateAdvisoryLock(ctx); err != nil {
+		return err
+	}
 	return touchActor(ctx, s.db, actorName, at, dollarPh)
 }
 
@@ -307,7 +312,11 @@ func (s *PostgresStore) StaleActors(ctx context.Context, before time.Time) ([]st
 }
 
 // DeleteActorActivity removes an actor's activity row. It is a no-op when the
-// row is absent.
+// row is absent. The write revalidates the journal advisory lock first, like
+// every write (see the type comment): a lock-less replica must fail fast.
 func (s *PostgresStore) DeleteActorActivity(ctx context.Context, actorName string) error {
+	if err := s.revalidateAdvisoryLock(ctx); err != nil {
+		return err
+	}
 	return deleteActorActivity(ctx, s.db, actorName, dollarPh)
 }

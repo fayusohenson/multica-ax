@@ -803,7 +803,7 @@ func TestHandleCrash_RevertAndRetryOnce(t *testing.T) {
 
 	prompts := h.prov.sess.promptSnapshot()
 	require.Len(t, prompts, 1)
-	require.Equal(t, multicaclient.ComposePrompt(task), prompts[0])
+	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[0])
 }
 
 // Same retry via Reconcile: sanitized payload, PAT completion, no issue write.
@@ -900,7 +900,7 @@ func TestHandleCrash_RetryStartsFreshSessionWhenAttachFails(t *testing.T) {
 	prompts := h.prov.sess.promptSnapshot()
 	require.Len(t, prompts, 2)
 	require.Contains(t, prompts[0], "git clone")
-	require.Equal(t, multicaclient.ComposePrompt(task), prompts[1])
+	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[1])
 
 	// The retry subscribed from the fresh session's start (bootstrap drain)
 	// and then from the fresh session's own bootstrap terminal ("6") — never

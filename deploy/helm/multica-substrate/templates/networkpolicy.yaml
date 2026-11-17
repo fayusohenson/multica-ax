@@ -1,0 +1,38 @@
+{{- if .Values.networkPolicy.enabled -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "multica-substrate.fullname" . }}-metrics
+  labels:
+    {{- include "multica-substrate.labels" . | nindent 4 }}
+spec:
+  # Same pod selector as the Deployment: the policy covers the bridge pods.
+  podSelector:
+    matchLabels:
+      {{- include "multica-substrate.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- /* /metrics is unauthenticated by design (internal/server/http.go), so
+        the policy allows ingress to that port only, from the pods matching
+        networkPolicy.fromLabels. An empty fromLabels map allows every pod in
+        the policy's (release) namespace and nothing from other namespaces. */}}
+    {{- if .Values.networkPolicy.fromLabels }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- range $key, $value := .Values.networkPolicy.fromLabels }}
+              {{ $key | quote }}: {{ $value | quote }}
+              {{- end }}
+      ports:
+        - port: http
+          protocol: TCP
+    {{- else }}
+    - from:
+        # Empty podSelector = all pods in the release namespace.
+        - podSelector: {}
+      ports:
+        - port: http
+          protocol: TCP
+    {{- end }}
+{{- end }}

@@ -201,8 +201,14 @@ type fakeSession struct {
 	latestErr   error
 	latestCalls int
 	// Returned verbatim; a stalled stream stays open until the caller's context expires.
-	eventsCh   chan provider.Event
-	eventsGate <-chan struct{}
+	eventsCh chan provider.Event
+	// When eventsCh is set, the first Events call gets eventsCh and each
+	// subsequent call gets the next extraCh entry, in order (scripting a
+	// re-opened stream after a reconnect); when exhausted, eventsCh is served
+	// again. Extra channels are returned verbatim (no default turn_end).
+	extraCh     []<-chan provider.Event
+	extraServed int
+	eventsGate  <-chan struct{}
 	// true = turn settled while away; false+waitErr = probe error; default blocks until the budget expires (turn still running).
 	waitIdle  bool
 	waitErr   error
@@ -269,7 +275,13 @@ func (s *fakeSession) Events(ctx context.Context, sinceID string) (<-chan provid
 		evs = append([]provider.Event(nil), s.events...)
 	}
 	if s.eventsCh != nil && call > len(s.eventScripts) {
-		ch := s.eventsCh
+		// eventsCh serves the first such call; each later call gets the next
+		// extraCh entry (scripting a re-opened stream) until exhausted.
+		var ch <-chan provider.Event = s.eventsCh
+		if call > 1 && s.extraServed < len(s.extraCh) {
+			ch = s.extraCh[s.extraServed]
+			s.extraServed++
+		}
 		s.mu.Unlock()
 		return ch, nil
 	}
@@ -308,6 +320,13 @@ func (s *fakeSession) Events(ctx context.Context, sinceID string) (<-chan provid
 		}
 	}()
 	return ch, nil
+}
+
+// eventCallCount returns how many times Events was invoked.
+func (s *fakeSession) eventCallCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.eventCalls
 }
 
 func (s *fakeSession) LatestEventID(_ context.Context) (string, error) {
@@ -354,13 +373,6 @@ func (s *fakeSession) abortCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.aborts
-}
-
-func (s *fakeSession) Diff(_ context.Context) ([]byte, error) {
-	if s.isClosed() {
-		return nil, provider.ErrSessionClosed
-	}
-	return nil, nil
 }
 
 func (s *fakeSession) FileContent(_ context.Context, path string) ([]byte, error) {
@@ -1106,6 +1118,17 @@ func (f *fakeCredentials) lastWrite() (secretWrite, bool) {
 	return f.writes[len(f.writes)-1], true
 }
 
+// expectedTaskPrompt is the full task-turn prompt HandleTask submits: the
+// composed task prompt plus the environment-notes block (issue and squad
+// runs). Tests that assert prompts must build them the same way.
+func expectedTaskPrompt(cfg config.Config, task multicaclient.Task) string {
+	prompt := multicaclient.ComposePrompt(task)
+	if notes := BuildEnvNotes(cfg.Profiles["default"], task.Kind); notes != "" {
+		prompt += "\n\n" + notes
+	}
+	return prompt
+}
+
 func testConfig() config.Config {
 	cfg := config.Config{
 		Profiles: map[string]config.Profile{
@@ -1113,6 +1136,10 @@ func testConfig() config.Config {
 				ActorTemplate: "tmpl-a",
 				Model:         "model-a",
 				Agents:        []string{"build"},
+				// network_profile locked: these tests assert the
+				// credential-rule shapes; the developer preset is covered
+				// in substrate's egresspreset_test.go.
+				NetworkProfile: config.NetworkProfileLocked,
 			},
 		},
 		DefaultProfile: "default",
@@ -1253,7 +1280,7 @@ func TestHandleTask_FreshActorFlow(t *testing.T) {
 	require.Len(t, prompts, 2)
 	require.Contains(t, prompts[0], "git clone")
 	require.Contains(t, prompts[0], "--branch main")
-	require.Equal(t, multicaclient.ComposePrompt(task), prompts[1])
+	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[1])
 
 	require.NotContains(t, string(r.Payload), task.AuthToken)
 	require.NotContains(t, string(r.Payload), "AuthToken")
@@ -1325,6 +1352,74 @@ func TestHandleTask_SameActorTasksAreSerialized(t *testing.T) {
 		[]string{"prompt:first", "end:first", "prompt:second", "end:second"},
 		trace.snapshot(),
 		"the runs must execute strictly one after the other on the shared actor")
+}
+
+// The per-actor lock is context-aware: a run whose context expires while it
+// waits for another run's turn returns promptly with the wait error instead
+// of pinning its concurrency slot until the holder finishes. The holder
+// completes normally, and the expired waiter is never journaled (the lock is
+// acquired before the run is created).
+func TestHandleTask_ActorLockWaitHonorsDeadline(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecSubstrate()
+
+	trace := newTraceLog()
+	gate := make(chan struct{})
+	first := &fakeSession{
+		id: "sess-1", trace: trace, traceName: "first", eventsGate: gate,
+		events: []provider.Event{turnEnd("1")},
+	}
+	second := &fakeSession{
+		id: "sess-2", trace: trace, traceName: "second",
+		events: []provider.Event{turnEnd("1")},
+	}
+	prov := &scriptedProvider{sessions: []provider.Session{first, second}}
+	orch := New(Deps{
+		Store:       h.store,
+		Multica:     h.mc,
+		Substrate:   sub,
+		ProviderFor: func(string, string) (provider.Provider, error) { return prov, nil },
+		Cfg:         h.cfg,
+	})
+
+	chatTask := func(id string) multicaclient.Task {
+		return multicaclient.Task{
+			RunID: "run-" + id, TaskID: "task-" + id, WorkspaceID: "ws-1",
+			AgentID: "agent-1", Kind: "chat", ChatSessionID: "chat-1",
+			AuthToken: "mat_supersecret",
+		}
+	}
+	taskA, taskB := chatTask("a"), chatTask("b")
+
+	doneA := make(chan error, 1)
+	go func() { doneA <- orch.HandleTask(context.Background(), taskA) }()
+	waitForTrace(t, trace, "prompt:first")
+
+	// The second run's context expires while it waits for the actor lock.
+	doneB := make(chan error, 1)
+	bctx, cancelB := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelB()
+	go func() { doneB <- orch.HandleTask(bctx, taskB) }()
+
+	select {
+	case err := <-doneB:
+		require.Error(t, err, "the waiter must fail at its own deadline")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Contains(t, err.Error(), "wait for actor")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiter returned only after the holder finished: the lock is not context-aware")
+	}
+	require.Less(t, len(trace.snapshot()), 2, "the expired waiter never touched the shared actor")
+
+	close(gate)
+	select {
+	case err := <-doneA:
+		require.NoError(t, err, "the holder completes normally")
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not finish")
+	}
+	_, err := h.store.Run(context.Background(), taskB.RunID)
+	require.Error(t, err, "the waiter expired before the run was journaled")
 }
 
 func TestEnsureActor_ResumeOnFingerprintMatch(t *testing.T) {
@@ -1673,7 +1768,7 @@ func TestSubmitTurn_CommitsPendingBeforeSend(t *testing.T) {
 	task.RepoURL = "" // one prompt only: the task turn
 	task.Branch = ""
 
-	wantPrompt := multicaclient.ComposePrompt(task)
+	wantPrompt := expectedTaskPrompt(h.cfg, task)
 	var seenStatus journal.RunStatus
 	var seenPending *journal.PendingSubmit
 	var seen bool
@@ -1751,7 +1846,7 @@ func TestHandleTask_SecondRunAttachesToPriorSession(t *testing.T) {
 
 	prompts := h.prov.sess.promptSnapshot()
 	require.Len(t, prompts, 1, "resumed actor is not bootstrapped; only the task turn is sent")
-	require.Equal(t, multicaclient.ComposePrompt(second), prompts[0])
+	require.Equal(t, expectedTaskPrompt(h.cfg, second), prompts[0])
 
 	r, err := h.store.Run(context.Background(), second.RunID)
 	require.NoError(t, err)
@@ -2260,7 +2355,7 @@ func TestEnsureEgressPolicy_EmptyRulesWithExistingPolicyFailsLoudly(t *testing.T
 		ProviderFor: func(string, string) (provider.Provider, error) { return h.prov, nil },
 		Cfg:         h.cfg,
 	})
-	p := config.Profile{ActorTemplate: "tmpl-a", Model: "m"}
+	p := config.Profile{ActorTemplate: "tmpl-a", Model: "m", NetworkProfile: config.NetworkProfileLocked}
 
 	err := orch.ensureEgressPolicy(context.Background(), actor, "default", p, "", nil, nil)
 	require.Error(t, err, "a live policy with an empty intended rule set must fail loudly, not silently run over-broad")

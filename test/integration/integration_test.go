@@ -44,6 +44,13 @@ import (
 // Baked into the fixture template so the suite exercises the Basic-auth path.
 const fixturePassword = "it-opencode-password"
 
+// fixturePAT is the workspace PAT every suite config carries; the daemon
+// fixture enforces it on the daemon-control surface (internal/multicaclient
+// sends `Authorization: Bearer <cfg.Multica.Token>` there). The task-scoped
+// token (multicaFixture.taskToken) governs /api/issues, exactly like the real
+// daemon: issueDo refuses the PAT there.
+const fixturePAT = "integration-pat"
+
 // digestPrefix returns the first 8 hex characters of an image's sha256 digest,
 // or the truncated reference itself when no digest is present.
 func digestPrefix(image string) string {
@@ -103,7 +110,7 @@ func startRun(t *testing.T, ensureTemplate func(*cluster) string, profileName, m
 	cfg := c.config(t)
 	multicaServer := newMulticaFixture(t)
 	cfg.Multica.ServerURL = strings.Replace(multicaServer.server.URL, "127.0.0.1", "localhost", 1)
-	cfg.Multica.Token = "integration-pat"
+	cfg.Multica.Token = fixturePAT
 	cfg.Multica.WorkspaceID = multicaServer.workspaceID
 
 	// The atespace must exist before any template references it (FK-enforced),
@@ -365,6 +372,77 @@ func TestEgressInjection(t *testing.T) {
 	t.Fatalf("egress injection did not succeed before the deadline: %s", last)
 }
 
+// TestActorServerRejectsWrongPassword exercises the actor server's Basic-auth
+// contract through the router path. The fixture agent enforces Basic auth
+// (user "opencode") on every route when a password is set — middleware that
+// runs before any handler — so a wrong password must yield 401 with
+// WWW-Authenticate on a representative route where the correct password
+// reaches the handler (404 for an unknown session), and never 401.
+func TestActorServerRejectsWrongPassword(t *testing.T) {
+	c := newCluster(t)
+	if c.fixtureImage == "" {
+		t.Skip("fixture image digest unknown; run `mise run kind-up` or set INTEGRATION_FIXTURE_IMAGE")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	cfg := c.config(t)
+	adapter := c.adapter(t, cfg)
+	if err := adapter.EnsureAtespace(ctx, cfg.Substrate.Atespace); err != nil {
+		t.Fatalf("EnsureAtespace: %v", err)
+	}
+	template := c.ensureFixtureTemplate(t)
+
+	actor := "multica-it-auth-" + randomSuffix(t)
+	deleteActorLater(t, adapter, actor)
+	if err := adapter.CreateActor(ctx, actor, template); err != nil {
+		t.Fatalf("CreateActor: %v", err)
+	}
+	if _, err := adapter.ResumeActor(ctx, actor); err != nil {
+		t.Fatalf("ResumeActor: %v", err)
+	}
+	waitForState(t, ctx, adapter, actor, "RUNNING", 30*time.Second)
+
+	// Same wiring as routerClient (which builds the provider's client with the
+	// correct password): the actor HTTP client dials through atenet-router and
+	// carries Basic auth on every request.
+	for _, attempt := range []struct {
+		name       string
+		password   string
+		wantStatus int
+	}{
+		{"wrong password", fixturePassword + "-wrong", http.StatusUnauthorized},
+		{"correct password", fixturePassword, http.StatusNotFound},
+	} {
+		t.Run(attempt.name, func(t *testing.T) {
+			c.ensureRouterCertificate(t)
+			client, err := substrate.NewActorHTTPClient(cfg, actor, "opencode", attempt.password)
+			if err != nil {
+				t.Fatalf("build actor HTTP client: %v", err)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/api/session/does-not-exist", nil)
+			if err != nil {
+				t.Fatalf("build actor request: %v", err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("actor request: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != attempt.wantStatus {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				t.Fatalf("actor route with %s: HTTP %d, want %d (body: %s)",
+					attempt.name, resp.StatusCode, attempt.wantStatus, strings.TrimSpace(string(body)))
+			}
+			if attempt.wantStatus == http.StatusUnauthorized {
+				if www := resp.Header.Get("WWW-Authenticate"); !strings.HasPrefix(www, `Basic realm="opencode"`) {
+					t.Fatalf("WWW-Authenticate = %q, want the Basic opencode challenge", www)
+				}
+			}
+		})
+	}
+}
+
 // ensureFixtureTemplate ensures the digest-pinned fixture-agent template. The
 // name includes the digest prefix because ateapi templates are immutable.
 func (c *cluster) ensureFixtureTemplate(t *testing.T) string {
@@ -450,6 +528,7 @@ type multicaFixture struct {
 	workspaceID string
 	issueID     string
 	taskToken   string
+	pat         string
 
 	mu           sync.Mutex
 	claimed      bool
@@ -469,6 +548,7 @@ func newMulticaFixture(t *testing.T) *multicaFixture {
 		workspaceID: "workspace-it",
 		issueID:     "issue-it",
 		taskToken:   "mat-integration-task-token",
+		pat:         fixturePAT,
 		calls:       map[string]int{},
 		issueStatus: "todo",
 		revision:    1,
@@ -547,10 +627,6 @@ func newMulticaFixture(t *testing.T) *multicaFixture {
 		writeFixtureJSON(w, []any{})
 	})
 	mux.HandleFunc("GET /api/issues/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		writeFixtureJSON(w, map[string]any{
@@ -592,9 +668,36 @@ func newMulticaFixture(t *testing.T) *multicaFixture {
 		})
 	})
 
-	m.server = httptest.NewServer(mux)
+	handler := m.requireAuth(mux)
+	m.server = httptest.NewServer(handler)
 	t.Cleanup(m.server.Close)
 	return m
+}
+
+// requireAuth centralizes bearer-token enforcement on the fixture, matching
+// the real daemon's split as internal/multicaclient sends it: the workspace
+// PAT guards the daemon-control surface (/api/daemon/*, /api/working-agents —
+// `Bearer <cfg.Multica.Token>` via client.do), while the task-scoped token
+// guards the task surfaces — /api/issues (issueDo refuses to fall back to the
+// PAT), /api/attachments (GetAttachment/FetchAttachment) and /api/upload-file
+// (UploadAttachment). Every route demands one of the two; there is no
+// unauthenticated surface.
+func (m *multicaFixture) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		expected := m.pat
+		for _, prefix := range []string{"/api/issues", "/api/attachments", "/api/upload-file"} {
+			if strings.HasPrefix(r.URL.Path, prefix) {
+				expected = m.taskToken
+				break
+			}
+		}
+		if r.Header.Get("Authorization") != "Bearer "+expected {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="multica"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (m *multicaFixture) callsFor(action string) int {

@@ -69,7 +69,8 @@ func TestMaterializeAgentConfig_WritesSkillsAndMCP(t *testing.T) {
 	require.Len(t, mcp, 1)
 	require.Contains(t, string(mcp["search"]), `"https://mcp.example.com/v1"`)
 	require.Contains(t, string(mcp["search"]), `"type":"remote"`)
-	require.Len(t, skills, 1)
+	// The rotating per-run directory plus the image-baked skills directory.
+	require.Equal(t, []string{skills[0], bakedSkillsDir}, skills)
 
 	skill, ok := h.prov.sess.writtenFile(skills[0] + "/review/SKILL.md")
 	require.True(t, ok)

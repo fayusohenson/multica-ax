@@ -185,7 +185,7 @@ func (o *Orchestrator) handleCrash(ctx context.Context, r *journal.Run) error {
 		r.EventCursor = baseline
 	}
 
-	prompt := multicaclient.ComposePrompt(task)
+	prompt := o.taskTurnPrompt(o.liveProfile(r.Profile), task)
 	if r.PendingSubmit != nil && strings.TrimSpace(r.PendingSubmit.Text) != "" {
 		prompt = r.PendingSubmit.Text
 	}

@@ -12,10 +12,12 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /mock-model 
 # Requires images/opencode:dev (mise run image-actor builds it).
 FROM ghcr.io/fayusohenson/multica-substrate-actor-opencode:dev
 
-COPY --from=build /mock-model /mock-model
-COPY mock-opencode.json /mock-opencode.json
-COPY dead-opencode.json /dead-opencode.json
-COPY --chmod=0755 entrypoint.sh /entrypoint.sh
+# The base ends in USER opencode; everything these copies place is owned by
+# opencode (execute/read bits are what matter, ownership keeps it unambiguous).
+COPY --from=build --chown=1000:1000 /mock-model /mock-model
+COPY --chown=1000:1000 mock-opencode.json /mock-opencode.json
+COPY --chown=1000:1000 dead-opencode.json /dead-opencode.json
+COPY --chmod=0755 --chown=1000:1000 entrypoint.sh /entrypoint.sh
 
 # The template's model config selects /mock-opencode.json (live mock) or
 # /dead-opencode.json (connection-refused provider error) via OPENCODE_CONFIG.

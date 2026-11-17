@@ -626,28 +626,6 @@ func (s *session) Abort(ctx context.Context) error {
 	return nil
 }
 
-func (s *session) Diff(ctx context.Context) ([]byte, error) {
-	if err := s.checkClosed(); err != nil {
-		return nil, err
-	}
-	var response struct {
-		Data []struct {
-			Patch string `json:"patch"`
-		} `json:"data"`
-	}
-	if err := doJSON(ctx, s.hc, http.MethodGet, s.path("/diff"), nil, nil, &response); err != nil {
-		return nil, fmt.Errorf("opencode: diff: %w", err)
-	}
-	patches := make([]string, 0, len(response.Data))
-	for _, file := range response.Data {
-		patches = append(patches, file.Patch)
-	}
-	if len(patches) == 0 {
-		return nil, nil
-	}
-	return []byte(strings.Join(patches, "\n")), nil
-}
-
 func (s *session) FileContent(ctx context.Context, path string) ([]byte, error) {
 	if err := s.checkClosed(); err != nil {
 		return nil, err

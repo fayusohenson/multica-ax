@@ -214,6 +214,18 @@ Provider profiles and agent bindings live in the same JSON config:
 - The bridge reports the profiles' models to Multica's model catalog, so the
   agent form's Model picker lists them; a per-agent model chosen there (the
   claim's `agent.model`) overrides the profile's model for that run.
+- A profile sets `network_profile` (default `developer`) to select the preset
+  of pass-through egress hosts — package registries, the Debian repos, GitHub
+  content hosts, mise's host — so builds, dependency installs and toolchain
+  downloads work out of the box; `allowed_hosts` extends and `blocked_hosts`
+  carves out of the preset, and `"locked"` restores credential-rules-only
+  egress. Credentialed rules always win over the preset. See deploy/README's
+  "Network preset (`network_profile`)".
+- The actor image bakes the toolchains (Node, Python, Go via exact-pinned
+  mise, the multica CLI, gh, and build tools), so a run never needs the
+  network to compile or test. The multica CLI reaches the Multica API with
+  the run's task-scoped credential injected at the egress gateway: the actor
+  can comment on its issue and update it; no token enters the sandbox.
 - A profile may set `agent_config` — a raw OpenCode config fragment (JSON
   object) merged into the actor workspace's `opencode.json` on every run,
   under the bridge-owned `mcp`/`skills` keys. Canonical use: disable
@@ -289,7 +301,11 @@ The actor holds no Multica, git, or model credentials. Git PATs, model API keys,
 task-scoped Multica token live in K8s Secrets and are injected by the egress gateway on
 requests the actor's `EgressPolicy` allows. A prompt-injected actor can only make requests
 the policy already permits, and those injected values never enter the sandbox, its
-snapshots, or its logs. The one shared secret that is expected in the sandbox is the
+snapshots, or its logs. The default `developer` network profile adds hostname-wide
+pass-through rules for package registries and code hosts — reachable, never
+credential-injected — so builds work out of the box; that host list is the exfiltration
+surface, and `network_profile: "locked"` removes it. The one shared secret that is
+expected in the sandbox is the
 template-level `OPENCODE_SERVER_PASSWORD` for the actor's own agent server. The
 bridge refuses to start without it, and `setup` fails with an explicit error
 when it is unset, because the actor agent server would otherwise run
@@ -311,6 +327,10 @@ value is ever treated as a credential.
   supervisor elections, and migrations are out of scope; they belong in Multica's server.
 - **No model shipping or proxying.** Model credentials belong to the operator; the bridge
   only registers them for egress injection.
+- **Unbounded run history.** The journal's runs table is never pruned — it is the audit
+  record. At the expected volume (a workspace's agent tasks) it stays small for years;
+  prune terminal rows (`status` in `done`, `failed`, `cancelled`) during maintenance if
+  retention matters.
 
 ## Development
 

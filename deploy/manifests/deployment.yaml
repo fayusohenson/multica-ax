@@ -45,7 +45,10 @@ spec:
       containers:
         - name: bridge
           image: ghcr.io/fayusohenson/multica-substrate:latest
-          imagePullPolicy: IfNotPresent
+          # :latest is a mutable tag: Always so nodes cannot silently keep a
+          # stale cached image across upgrades. Pin repository@digest and use
+          # IfNotPresent in production.
+          imagePullPolicy: Always
           args: ["--config", "/etc/multica-substrate/config.json"]
           envFrom:
             - secretRef:

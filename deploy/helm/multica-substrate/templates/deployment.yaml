@@ -44,7 +44,16 @@ spec:
       containers:
         - name: bridge
           image: {{ include "multica-substrate.image" . | quote }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- /* Empty image.pullPolicy derives the policy: IfNotPresent for an immutable digest, Always for a mutable tag (the setup-job stale-image trap). An explicit value wins. */}}
+          {{- $pullPolicy := .Values.image.pullPolicy -}}
+          {{- if not $pullPolicy -}}
+          {{- if .Values.image.digest -}}
+          {{- $pullPolicy = "IfNotPresent" -}}
+          {{- else -}}
+          {{- $pullPolicy = "Always" -}}
+          {{- end -}}
+          {{- end }}
+          imagePullPolicy: {{ $pullPolicy }}
           args: ["--config", "/etc/multica-substrate/config.json"]
           envFrom:
             - secretRef:

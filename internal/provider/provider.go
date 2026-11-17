@@ -1,7 +1,7 @@
 // Package provider defines the narrow agent-CLI abstraction the orchestrator
 // drives. A provider starts one server-mode session inside an actor and
 // exposes a durable, resumable event stream plus the few operations a run
-// needs (prompt, abort, diff, file content, close).
+// needs (prompt, abort, file content, close).
 //
 // The orchestrator depends only on this package, never on a concrete CLI. The
 // first implementation is OpenCode V2 (internal/provider/opencode).
@@ -145,9 +145,6 @@ type Session interface {
 
 	// Abort interrupts an active turn. An idle no-op is not an error.
 	Abort(ctx context.Context) error
-
-	// Diff returns the raw session diff for artifact/log use.
-	Diff(ctx context.Context) ([]byte, error)
 
 	// FileContent reads one file relative to the session workdir.
 	FileContent(ctx context.Context, path string) ([]byte, error)

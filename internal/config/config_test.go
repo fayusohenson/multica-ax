@@ -14,7 +14,7 @@ var requiredEnv = []string{
 	"MULTICA_TOKEN=t",
 	"MULTICA_WORKSPACE_ID=w",
 	"SUBSTRATE_API_ENDPOINT=ateapi:443",
-	"SUBSTRATE_ROUTER_ENDPOINT=router:80",
+	"SUBSTRATE_ROUTER_ENDPOINT=https://router.example.com",
 	"SUBSTRATE_ATESPACE=multica",
 	"SUBSTRATE_CREDENTIAL_NAMESPACE=creds",
 }
@@ -126,7 +126,7 @@ func TestLoadUnknownKeyRejected(t *testing.T) {
 func TestLoadMissingRequiredField(t *testing.T) {
 	env := []string{
 		"MULTICA_SERVER_URL=https://m.example", "MULTICA_TOKEN=t", "MULTICA_WORKSPACE_ID=w",
-		"SUBSTRATE_API_ENDPOINT=a", "SUBSTRATE_ROUTER_ENDPOINT=r",
+		"SUBSTRATE_API_ENDPOINT=a", "SUBSTRATE_ROUTER_ENDPOINT=https://r",
 		"SUBSTRATE_CREDENTIAL_NAMESPACE=c",
 	}
 	_, err := Load(env, nil)
@@ -261,6 +261,44 @@ func TestLoadRejectsInvalidTemplateInputs(t *testing.T) {
 func TestLoadProviderProfilesRequired(t *testing.T) {
 	_, err := Load(requiredEnv, nil)
 	require.ErrorContains(t, err, "provider_profiles")
+}
+
+// network_profile defaults to "developer" and only accepts the two presets;
+// allowed_hosts/blocked_hosts must be non-empty and may not overlap.
+func TestLoadNetworkProfile(t *testing.T) {
+	t.Run("default is developer", func(t *testing.T) {
+		c, err := Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m"}},"default_profile":"p"}`))
+		require.NoError(t, err)
+		require.Equal(t, NetworkProfileDeveloper, c.Profiles["p"].NetworkProfile)
+	})
+	t.Run("explicit presets accepted and hosts normalized", func(t *testing.T) {
+		c, err := Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m",
+			"network_profile":"developer",
+			"allowed_hosts":["  API.Internal.Example.COM ","cache.example.com"],
+			"blocked_hosts":["Crates.io"]}},"default_profile":"p"}`))
+		require.NoError(t, err)
+		require.Equal(t, NetworkProfileDeveloper, c.Profiles["p"].NetworkProfile)
+		require.Equal(t, []string{"api.internal.example.com", "cache.example.com"}, c.Profiles["p"].AllowedHosts)
+		require.Equal(t, []string{"crates.io"}, c.Profiles["p"].BlockedHosts)
+	})
+	t.Run("locked accepted", func(t *testing.T) {
+		c, err := Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","network_profile":"locked"}},"default_profile":"p"}`))
+		require.NoError(t, err)
+		require.Equal(t, NetworkProfileLocked, c.Profiles["p"].NetworkProfile)
+	})
+	t.Run("unknown preset rejected", func(t *testing.T) {
+		_, err := Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","network_profile":"open"}},"default_profile":"p"}`))
+		require.ErrorContains(t, err, `network_profile "open"`)
+	})
+	t.Run("empty allowed_hosts entry rejected", func(t *testing.T) {
+		_, err := Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","allowed_hosts":["   "]}},"default_profile":"p"}`))
+		require.ErrorContains(t, err, `allowed_hosts entry 0 is empty`)
+	})
+	t.Run("allowed and blocked overlap rejected", func(t *testing.T) {
+		_, err := Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m",
+			"allowed_hosts":["pypi.org"],"blocked_hosts":["pypi.org"]}},"default_profile":"p"}`))
+		require.ErrorContains(t, err, `both allowed_hosts and blocked_hosts`)
+	})
 }
 
 func TestLoadDefaultProfileNotInProfiles(t *testing.T) {
@@ -487,4 +525,87 @@ func TestLoadProfileMCPServersAndAuth(t *testing.T) {
 	_, err = Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","mcp_auth":{"m.example":{}}}},"default_profile":"p"}`))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `declared twice (the Multica server host and mcp_auth)`)
+}
+
+// The provider is the registration identity the server lowercases: the value
+// must be normalized into the stored config (a mixed-case value registers
+// onto the server's lowercased runtime row and then fails the strict echo
+// check), and a whitespace-ridden value must fail at load — the whitespace
+// check runs on the raw value, before normalization.
+func TestLoadProviderNormalization(t *testing.T) {
+	env := append(append([]string(nil), requiredEnv...), "MULTICA_PROVIDER=Qoder_Cloud")
+	c, err := Load(env, []byte(`{`+profilesJSON+`}`))
+	require.NoError(t, err)
+	require.Equal(t, "qoder_cloud", c.Multica.Provider)
+
+	// The default stays the documented identity.
+	c, err = Load(requiredEnv, []byte(`{`+profilesJSON+`}`))
+	require.NoError(t, err)
+	require.Equal(t, DefaultMulticaProvider, c.Multica.Provider)
+
+	for _, v := range []string{" multica_substrate ", "\tmultica", "multica\n"} {
+		env = append(append([]string(nil), requiredEnv...), "MULTICA_PROVIDER="+v)
+		_, err := Load(env, []byte(`{`+profilesJSON+`}`))
+		require.Errorf(t, err, "MULTICA_PROVIDER %q should be rejected", v)
+		require.Contains(t, err.Error(), "must not contain whitespace")
+	}
+}
+
+// The router endpoint must be an absolute http(s) URL: a scheme-less value
+// would pass load and fail every claim late, inside NewActorHTTPClient —
+// after journal writes, template ensure, actor create and egress-policy
+// apply.
+func TestLoadRouterEndpointValidation(t *testing.T) {
+	tests := []struct {
+		endpoint string
+		ok       bool
+	}{
+		{"https://router.example.com", true},
+		{"http://127.0.0.1:8080", true},
+		{"router:80", false},
+		{"ftp://x", false},
+		{"https://", false},
+		{"not a url", false},
+	}
+	for _, tt := range tests {
+		env := slices.Clone(requiredEnv)
+		env[4] = "SUBSTRATE_ROUTER_ENDPOINT=" + tt.endpoint
+		_, err := Load(env, []byte(`{`+profilesJSON+`}`))
+		if tt.ok {
+			require.NoErrorf(t, err, "endpoint %q should be accepted", tt.endpoint)
+		} else {
+			require.Errorf(t, err, "endpoint %q should be rejected", tt.endpoint)
+			require.Contains(t, err.Error(), "SUBSTRATE_ROUTER_ENDPOINT")
+		}
+	}
+}
+
+// git_hosts emit egress rules, and git sends a lowercase Host header: a
+// mixed-case entry would produce a rule the traffic never matches.
+func TestLoadGitHostsNormalization(t *testing.T) {
+	c, err := Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","git_hosts":["GitHub.com", " api.github.com "]}},"default_profile":"p"}`))
+	require.NoError(t, err)
+	require.Equal(t, []string{"github.com", "api.github.com"}, c.Profiles["p"].GitHosts)
+}
+
+// An unsupported backend only fails at openJournal today, and postgres
+// without a DSN dies in an opaque pgx ping error: both must fail at load.
+func TestLoadJournalBackendValidation(t *testing.T) {
+	env := append(append([]string(nil), requiredEnv...), "JOURNAL_BACKEND=postgress")
+	_, err := Load(env, []byte(`{`+profilesJSON+`}`))
+	require.ErrorContains(t, err, `journal.backend "postgress"`)
+
+	// The file path must be rejected too, not just the env path.
+	_, err = Load(requiredEnv, []byte(`{`+profilesJSON+`,"journal":{"backend":"mysql"}}`))
+	require.ErrorContains(t, err, `journal.backend "mysql"`)
+
+	env = append(append([]string(nil), requiredEnv...), "JOURNAL_BACKEND=postgres")
+	_, err = Load(env, []byte(`{`+profilesJSON+`}`))
+	require.ErrorContains(t, err, "journal.postgres_url")
+
+	env = append(env, "JOURNAL_POSTGRES_URL=postgres://u:p@db/x")
+	c, err := Load(env, []byte(`{`+profilesJSON+`}`))
+	require.NoError(t, err)
+	require.Equal(t, "postgres", c.Journal.Backend)
+	require.Equal(t, "postgres://u:p@db/x", c.Journal.PostgresURL)
 }

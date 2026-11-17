@@ -25,6 +25,12 @@ func runSetupCommand(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	// Same stray-positional guard as run(): the setup flag set would ignore
+	// trailing words and provision anyway, hiding the operator's typo.
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "multica-substrate setup: unexpected positional arguments %q\n", fs.Args())
+		return 2
+	}
 	cfg, err := loadConfig(*configPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "setup: invalid configuration:", err)

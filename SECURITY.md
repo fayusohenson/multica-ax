@@ -65,3 +65,12 @@ one needs a security review in the pull request.
 - Pure Go, no cgo. The bridge builds with `CGO_ENABLED=0` and the runtime
   images are static.
 - Digest-pin base images. Verify the digest by hand when you update one.
+- Digest-pin every binary and checksum-verify every artifact the actor image
+  downloads (the OpenCode tarball, mise, the multica CLI, the runtimes mise
+  installs).
+- The egress preset (`developer` network profile) adds hostname-wide
+  pass-through rules: an actor can send arbitrary data to an allowed
+  registry. That is the documented trade-off for out-of-the-box usefulness —
+  never claim the preset is an exfiltration boundary, and never add a
+  credential-injecting rule for a preset host. `locked` is the
+  credential-rules-only profile.

@@ -73,9 +73,6 @@ type fixture struct {
 
 	historyBody []byte
 
-	diffPatches []string
-	diffStatus  int
-
 	filePath   string
 	fileQuery  url.Values
 	fileBody   []byte
@@ -97,7 +94,6 @@ func newFixture(t *testing.T) *fixture {
 		historyStatus:   http.StatusOK,
 		logStatus:       http.StatusOK,
 		interruptStatus: http.StatusOK,
-		diffStatus:      http.StatusOK,
 		fileStatus:      http.StatusOK,
 	}
 	f.s = httptest.NewServer(http.HandlerFunc(f.handle))
@@ -287,26 +283,6 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"interrupted": true})
-
-	case r.Method == http.MethodGet && r.URL.Path == "/api/session/"+fixtureSessionID+"/diff":
-		f.mu.Lock()
-		patches, status := append([]string(nil), f.diffPatches...), f.diffStatus
-		f.mu.Unlock()
-		if status != http.StatusOK {
-			writeError(w, status)
-			return
-		}
-		data := make([]map[string]any, 0, len(patches))
-		for i, patch := range patches {
-			data = append(data, map[string]any{
-				"file":      fmt.Sprintf("file-%d", i),
-				"patch":     patch,
-				"additions": 1,
-				"deletions": 1,
-				"status":    "modified",
-			})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": data})
 
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/fs/read/"):
 		f.mu.Lock()
@@ -681,9 +657,6 @@ func TestSessionMethodsRejectAfterClose(t *testing.T) {
 	require.ErrorIs(t, err, provider.ErrSessionClosed)
 
 	require.ErrorIs(t, session.Abort(context.Background()), provider.ErrSessionClosed)
-
-	_, err = session.Diff(context.Background())
-	require.ErrorIs(t, err, provider.ErrSessionClosed)
 
 	_, err = session.FileContent(context.Background(), "a.txt")
 	require.ErrorIs(t, err, provider.ErrSessionClosed)
@@ -1082,28 +1055,6 @@ func TestHistoryBoundsDecodedResponse(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("History hung reading an oversized response body")
 	}
-}
-
-func TestDiff(t *testing.T) {
-	f := newFixture(t)
-	f.diffPatches = []string{
-		"--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new",
-		"--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-before\n+after",
-	}
-	session := startSession(t, f)
-
-	diff, err := session.Diff(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, strings.Join(f.diffPatches, "\n"), string(diff))
-}
-
-func TestDiffEmpty(t *testing.T) {
-	f := newFixture(t)
-	session := startSession(t, f)
-
-	diff, err := session.Diff(context.Background())
-	require.NoError(t, err)
-	require.Empty(t, diff)
 }
 
 func TestFileContent(t *testing.T) {

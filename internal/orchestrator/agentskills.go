@@ -36,6 +36,12 @@ const (
 	// agentConfigPath is the bridge's owned OpenCode project config file,
 	// relative to the actor workspace.
 	agentConfigPath = "opencode.json"
+	// bakedSkillsDir is the image-baked skills directory the base actor
+	// image carries (/opt/multica/skills/<name>/SKILL.md): multica CLI and
+	// sandbox-environment usage notes. Listed after the rotating per-run
+	// directory so a workspace skill wins a name collision — the run's
+	// agent-configured skills are the more specific source.
+	bakedSkillsDir = "/opt/multica/skills"
 	// skillsDirPrefix names the two rotating skill directories (relative to
 	// the workspace). The manifest inside each lists the skill names of the
 	// last run that used it.
@@ -129,7 +135,7 @@ func (o *Orchestrator) materializeAgentConfig(ctx context.Context, task multicac
 		return nil, err
 	}
 	notices = append(notices, skillNotices...)
-	current["skills"] = []string{skillDir}
+	current["skills"] = []string{skillDir, bakedSkillsDir}
 
 	encoded, err := json.Marshal(current)
 	if err != nil {

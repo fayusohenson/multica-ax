@@ -24,8 +24,10 @@ RUN go build -trimpath -buildvcs=false \
 
 # nonroot: the bridge runs as UID/GID 65532 by default (the chart and raw
 # manifests set matching podSecurityContext values and an initContainer chowns
-# the SQLite journal volume — see deploy/README.md, "Runtime user").
-FROM gcr.io/distroless/static-debian13@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+# the SQLite journal volume — see deploy/README.md, "Runtime user"). The
+# digest IS the :nonroot variant (Config.User=65532); the tag is documentation,
+# the digest governs. Never swap it for the root variant.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
 
 COPY --from=build /out/multica-substrate /multica-substrate
 COPY LICENSE /licenses/multica-substrate/LICENSE

@@ -19,14 +19,18 @@ metadata:
   name: multica-substrate-setup
   namespace: multica-system
   labels:
-    app.kubernetes.io/name: multica-substrate
+    # NOT the bridge's app.kubernetes.io/name label: the raw Deployment/Service
+    # select that name, and a shared label would make selector-based reads
+    # (`kubectl logs deployment/multica-substrate`, dashboards) pick up setup
+    # pods. The job name remains the way to target this Job.
+    app.kubernetes.io/name: multica-substrate-setup
     app.kubernetes.io/component: setup
 spec:
   backoffLimit: 0
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: multica-substrate
+        app.kubernetes.io/name: multica-substrate-setup
         app.kubernetes.io/component: setup
     spec:
       serviceAccountName: multica-substrate

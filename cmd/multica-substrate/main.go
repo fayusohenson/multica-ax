@@ -83,6 +83,13 @@ func run(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	// A stray positional ("multica-substrate --config x.json setup") would
+	// otherwise be silently ignored and the bridge daemon would start,
+	// register and claim real tasks where the operator meant a subcommand.
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "multica-substrate: unexpected positional arguments %q\n", fs.Args())
+		return 2
+	}
 
 	logWriter := os.Stdout
 	if isSetupInvocation(args) {
@@ -268,10 +275,18 @@ func run(args []string) int {
 // bridge mode keeps logs on stdout.
 func isSetupInvocation(args []string) bool {
 	for _, arg := range args {
-		switch {
-		case arg == "--check", arg == "-check":
+		name, value, hasValue := strings.Cut(arg, "=")
+		if name != "--check" && name != "-check" {
+			continue
+		}
+		if !hasValue {
 			return true
-		case strings.HasPrefix(arg, "--check="), strings.HasPrefix(arg, "-check="):
+		}
+		// Value-aware: only the flag package's truthy set selects setup mode.
+		// A bare prefix match would route `--check=false` (bridge mode) to
+		// stderr and corrupt the machine-readable stdout stream.
+		switch strings.ToLower(value) {
+		case "1", "t", "true":
 			return true
 		}
 	}
@@ -377,6 +392,10 @@ func restartRequiredFields(old, next config.Config) []string {
 	add("multica.workspace_id", old.Multica.WorkspaceID != next.Multica.WorkspaceID)
 	add("multica.bridge_name", old.Multica.BridgeName != next.Multica.BridgeName)
 	add("multica.max_concurrency", old.Multica.MaxConcurrency != next.Multica.MaxConcurrency)
+	// The provider is part of the registered runtime identity
+	// (workspace_id, daemon_id, provider): a change selects a different
+	// runtime row, so agents bound to the old one need a restart (rebind).
+	add("multica.provider", old.Multica.Provider != next.Multica.Provider)
 	add("substrate.api_endpoint", old.Substrate.APIEndpoint != next.Substrate.APIEndpoint)
 	add("substrate.router_endpoint", old.Substrate.RouterEndpoint != next.Substrate.RouterEndpoint)
 	add("substrate.atespace", old.Substrate.Atespace != next.Substrate.Atespace)

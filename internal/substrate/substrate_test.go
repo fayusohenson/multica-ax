@@ -168,9 +168,12 @@ func TestCredentialsRoundTripFakeClientset(t *testing.T) {
 }
 
 func TestDefaultEgressRulesShape(t *testing.T) {
+	// network_profile locked: this test asserts the credential-rule shape;
+	// preset coverage lives in egresspreset_test.go.
 	p := config.Profile{
-		GitHosts:      []string{"github.com", "api.github.com"},
-		ModelProvider: "anthropic",
+		GitHosts:       []string{"github.com", "api.github.com"},
+		ModelProvider:  "anthropic",
+		NetworkProfile: config.NetworkProfileLocked,
 	}
 	gitCreds := map[string]CredentialRef{
 		"github.com":     {Namespace: "creds", Secret: "git-github", Key: "token"},
@@ -255,7 +258,7 @@ func TestDefaultEgressRulesModelAuthPerProvider(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.provider, func(t *testing.T) {
-			p := config.Profile{ModelProvider: tt.provider}
+			p := config.Profile{ModelProvider: tt.provider, NetworkProfile: config.NetworkProfileLocked}
 			rules, warnings := DefaultEgressRules(p, "",
 				nil,
 				CredentialRef{Namespace: "c", Secret: "s", Key: "k"},
@@ -271,8 +274,9 @@ func TestDefaultEgressRulesModelAuthPerProvider(t *testing.T) {
 
 func TestDefaultEgressRulesWarnings(t *testing.T) {
 	p := config.Profile{
-		GitHosts:      []string{"github.com", "gitlab.com"},
-		ModelProvider: "unknownvendor",
+		GitHosts:       []string{"github.com", "gitlab.com"},
+		ModelProvider:  "unknownvendor",
+		NetworkProfile: config.NetworkProfileLocked,
 	}
 	gitCreds := map[string]CredentialRef{
 		"github.com": {Namespace: "cr", Secret: "g", Key: "t"},
@@ -293,7 +297,7 @@ func TestDefaultEgressRulesWarnings(t *testing.T) {
 }
 
 func TestDefaultEgressRulesDotProviderIsHostname(t *testing.T) {
-	p := config.Profile{GitHosts: []string{}, ModelProvider: "custom.example.com"}
+	p := config.Profile{GitHosts: []string{}, ModelProvider: "custom.example.com", NetworkProfile: config.NetworkProfileLocked}
 	rules, _ := DefaultEgressRules(p, "", nil, CredentialRef{Namespace: "c", Secret: "s", Key: "k"}, CredentialRef{}, nil, nil, nil)
 	require.Len(t, rules, 1)
 	require.Equal(t, []string{"custom.example.com"}, rules[0].Hostnames)
@@ -828,8 +832,9 @@ func TestSplitEndpoint(t *testing.T) {
 func TestDefaultEgressRulesOperatorMCPRules(t *testing.T) {
 	base := func() config.Profile {
 		return config.Profile{
-			GitHosts:      []string{},
-			ModelProvider: "gw.model",
+			GitHosts:       []string{},
+			ModelProvider:  "gw.model",
+			NetworkProfile: config.NetworkProfileLocked,
 		}
 	}
 

@@ -132,11 +132,31 @@ Boundaries worth knowing:
   first run after a change also waits for the recreated template's golden
   snapshot (claim-time provisioning).
 
+## Network preset (`network_profile`)
+
+`network_profile` (default `developer`) selects the pass-through egress hosts
+— no credential injection — a profile gets beyond its credential rules. The
+`developer` preset makes builds and dependency installs work out of the box:
+package registries (npm, PyPI, Go proxy, crates.io, RubyGems, yarn), the
+Debian repositories, GitHub content hosts (raw/codeload/release assets),
+mise's version host plus its core toolchain upstreams (nodejs.org,
+dl.google.com), and Sigstore.
+
+- `allowed_hosts` appends pass-through hosts; `blocked_hosts` carves hosts
+  out of the preset. A host that already carries a credentialed rule (git,
+  model, Multica, agent or MCP credential) keeps it — the preset never
+  duplicates or weakens it, and the gateway rejects shared hostnames.
+- `network_profile: "locked"` restores credential-rules-only egress (the
+  pre-preset behavior).
+- The preset is hygiene, not a secrecy boundary: a registry host is
+  reachable, so a prompt-injected actor can write to it. See SECURITY.md.
+- The preset list lives in `substrate.DeveloperPresetHosts`; it changes with
+  the bridge, not the config.
+
 ## Operator MCP servers
 
 `provider_profiles.<name>.mcp_servers` declares operator-owned remote MCP
 servers in git (HelmRelease values), instead of per-agent workspace edits:
-
 ```json
 "mcp_servers": {
   "tools":  { "url": "https://mcp-gw.example.com/v1" },
@@ -360,7 +380,10 @@ helm template multica-substrate deploy/helm/multica-substrate \
 
 Pin the bridge image with `image.digest=sha256:<64 hex>` (renders
 `repository@digest`; `tag` is then ignored) or a release `image.tag`. Production
-installs should use a digest.
+installs should use a digest. The container's `imagePullPolicy` derives from the
+image reference unless `image.pullPolicy` is set: `IfNotPresent` for an
+immutable digest, `Always` for a mutable tag (`:latest` with `IfNotPresent`
+would let a node silently keep a stale cached image across upgrades).
 
 Postgres: `--set journal.backend=postgres` (no PVC, no journal volume; supply
 `JOURNAL_POSTGRES_URL` in the env Secret). SQLite (default) mounts the
@@ -383,6 +406,23 @@ The secret checksum covers key names only — never values, whose sha256 would b
 an offline-crackable artifact. Rotating values in the rendered or an
 external env Secret therefore requires a manual restart:
 `kubectl -n multica-system rollout restart deployment/<fullname>`.
+
+### NetworkPolicy (`networkPolicy`)
+
+`/metrics` is unauthenticated by design (`internal/server/http.go`), and
+`networkPolicy.enabled` (default `false`) applies a NetworkPolicy that allows
+ingress to the bridge's http port (8085) only. Default off so an upgrade cannot
+break existing scrapers. The two values:
+
+| Value | Role |
+|---|---|
+| `networkPolicy.enabled` | `false` (default) renders nothing; `true` renders a NetworkPolicy selecting the bridge pods |
+| `networkPolicy.fromLabels` | label map ingress source pods must match (rendered as `matchLabels`); an empty map allows every pod in the release namespace, and nothing from other namespaces |
+
+Point `fromLabels` at your scraper, e.g.
+`--set networkPolicy.enabled=true --set-json
+'networkPolicy.fromLabels={"app.kubernetes.io/name":"prometheus"}'`. Health and
+readiness probes are kubelet traffic and unaffected.
 
 ## Verification without a cluster
 

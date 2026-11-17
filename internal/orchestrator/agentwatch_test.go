@@ -14,8 +14,10 @@ import (
 
 // A silently dead event stream must not leave the turn running to its
 // deadline: once the quiet threshold passes and the agent loop is idle, the
-// run recovers from session history.
-func TestStreamLoop_IdleWatchRecoversDeadStream(t *testing.T) {
+// recovered outcome is persisted (durably finalizing) and streamLoop returns
+// nil. streamLoop itself never completes the run — HandleTask's normal
+// finalize does, WITH the live task, so the completion happens exactly once.
+func TestStreamLoop_IdleWatchPersistsRecoveredTurn(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecSubstrate())
 	orch.idleWatch = 20 * time.Millisecond
@@ -39,8 +41,39 @@ func TestStreamLoop_IdleWatchRecoversDeadStream(t *testing.T) {
 
 	got, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
-	require.Equal(t, statusDone, got.Status, "the recovered run finalizes completely")
+	require.Equal(t, statusFinalizing, got.Status, "the run is durably finalizing; the caller's finalize completes it")
 	require.Equal(t, "recovered answer", got.FinalText)
+}
+
+// End-to-end regression for the recovered-turn handoff: a silent stream with
+// an idle agent loop driven through HandleTask must complete the task exactly
+// once. streamLoop persists the recovered outcome and returns; HandleTask's
+// finalize runs with the live task (credentials present), so issue transitions
+// and chat artifact delivery work. Before the probe/finalize split, both the
+// idle probe and the finalize called CompleteTask, double-reporting the task.
+func TestHandleTask_IdleRecoveredTurnCompletesOnce(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecSubstrate())
+	orch.idleWatch = 20 * time.Millisecond
+	orch.taskStatusInterval = 5 * time.Millisecond
+	task := chatTask()
+
+	h.prov.sess.eventsCh = make(chan provider.Event) // a silent stream
+	h.prov.sess.waitIdle = true
+	h.prov.sess.history = []provider.Message{
+		{ID: "u1", Role: "user", Text: task.ChatMessage},
+		{ID: "a1", Role: "assistant", Text: "recovered answer"},
+	}
+
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+
+	require.Equal(t, 1, h.mc.completionAttempts(), "the run must be completed exactly once")
+
+	r, err := h.store.Run(context.Background(), task.RunID)
+	require.NoError(t, err)
+	require.Equal(t, statusDone, r.Status)
+	require.Equal(t, "recovered answer", r.FinalText)
+	require.Empty(t, h.mc.failedSnapshot(), "the recovered run succeeds, never fails")
 }
 
 // A stream that goes quiet while the turn is still running must NOT be

@@ -12,6 +12,7 @@ import (
 
 func templateCfg() config.Config {
 	var cfg config.Config
+	cfg.Multica.ServerURL = "https://multica.example.com"
 	cfg.Substrate.ActorImage = "repo@sha256:" + strings.Repeat("0", 64)
 	cfg.Substrate.ActorMemoryMB = 2048
 	cfg.Substrate.ActorCPUMillis = 2000
@@ -60,6 +61,10 @@ func TestActorTemplateEnvProviderConfig(t *testing.T) {
 	env, warnings, err := ActorTemplateEnv(cfg, "base")
 	require.NoError(t, err)
 	require.Empty(t, warnings)
+	// The Multica CLI contract lands in every template that has a server URL:
+	// the URL verbatim, the token as the egress placeholder.
+	require.Equal(t, "https://multica.example.com", env["MULTICA_SERVER_URL"])
+	require.Equal(t, apiKeyPlaceholder, env["MULTICA_TOKEN"])
 
 	var content struct {
 		Provider map[string]struct {

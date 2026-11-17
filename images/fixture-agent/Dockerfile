@@ -8,8 +8,10 @@ COPY main.go /src/main.go
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /fixture-agent ./main.go
 
 # Digest-pinned; debian13 (trixie) is the current distroless base. Verify with
-# `docker buildx imagetools inspect gcr.io/distroless/static-debian13` when updating.
-FROM gcr.io/distroless/static-debian13@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+# `docker buildx imagetools inspect gcr.io/distroless/static-debian13` when
+# updating. The digest IS the :nonroot variant (Config.User=65532); the tag is
+# documentation, the digest governs.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
 
 # The fixture talks HTTPS to the egress gateway upstream; keep CA roots.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

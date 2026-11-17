@@ -287,28 +287,37 @@ type Orchestrator struct {
 	sem chan struct{}
 }
 
-// actorLocks is a keyed mutex map, one lock per actor name. Entity-named
+// actorLocks is a keyed lock set, one lock per actor name. Entity-named
 // actors (chat sessions/issues) can be claimed concurrently; HandleTask holds
 // the lock for its whole body so the runs never share one provider session.
+// Locks are buffered-1 channels acquired with a select over the slot and the
+// waiting context's Done: a waiter honors its own deadline instead of pinning
+// a concurrency slot past it, so the run fails at its own deadline and
+// ClaimLoop reports it rather than blocking until the holder finishes.
 type actorLocks struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]chan struct{}
 }
 
-// lock locks name's mutex and returns its unlock function.
-func (a *actorLocks) lock(name string) func() {
+// lock waits for name's lock slot or for ctx to expire, returning the unlock
+// function (a slot release) or ctx's error.
+func (a *actorLocks) lock(ctx context.Context, name string) (func(), error) {
 	a.mu.Lock()
 	if a.locks == nil {
-		a.locks = make(map[string]*sync.Mutex)
+		a.locks = make(map[string]chan struct{})
 	}
-	l, ok := a.locks[name]
+	ch, ok := a.locks[name]
 	if !ok {
-		l = &sync.Mutex{}
-		a.locks[name] = l
+		ch = make(chan struct{}, 1)
+		a.locks[name] = ch
 	}
 	a.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // New builds an Orchestrator and applies the default recovery cadence and
@@ -420,7 +429,13 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		task = hydrated
 	}
 
-	payload, err := json.Marshal(task)
+	// The durable payload is a copy with AgentMCPConfig blanked: no recovery
+	// path ever reads the field (only materializeAgentConfig uses it, live),
+	// journal.SanitizePayload cannot see inside the opaque blob, and its
+	// header values may carry credential material — so it must not persist.
+	payloadTask := task
+	payloadTask.AgentMCPConfig = nil
+	payload, err := json.Marshal(payloadTask)
 	if err != nil {
 		return fmt.Errorf("orchestrator: marshal task payload: %w", err)
 	}
@@ -433,8 +448,13 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		return err
 	}
 	// Serialize per actor (see actorLocks): held until return, so journal
-	// writes for this actor cannot interleave either.
-	unlockActor := o.actorLocks.lock(actorName)
+	// writes for this actor cannot interleave either. The wait honors the run
+	// context, so a run whose deadline expires behind another run's turn
+	// fails here instead of occupying its slot indefinitely.
+	unlockActor, err := o.actorLocks.lock(ctx, actorName)
+	if err != nil {
+		return fmt.Errorf("orchestrator: wait for actor %q: %w", actorName, err)
+	}
 	defer unlockActor()
 	r := journal.Run{
 		ID:            task.RunID,
@@ -614,7 +634,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		return err
 	}
 
-	prompt := multicaclient.ComposePrompt(task)
+	prompt := o.taskTurnPrompt(profile, task)
 	if blocks := o.BuildPromptAttachments(ctx, task); blocks != "" {
 		prompt += "\n\n" + blocks
 	}

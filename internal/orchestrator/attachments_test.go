@@ -199,6 +199,29 @@ func TestHandleTask_RotatesAndClearsTaskToken(t *testing.T) {
 	require.NotContains(t, string(journal.SanitizePayload(raw)), task.AuthToken)
 }
 
+// The durable payload must not carry AgentMCPConfig: its header values may
+// carry credential material, the payload sanitizer cannot see inside the
+// opaque blob (no key on that path matches), and no recovery path ever reads
+// the field. Mirrors the AuthToken payload assertions above.
+func TestHandleTask_JournalPayloadOmitsAgentMCPConfig(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecSubstrate())
+	task := chatTask()
+	task.AgentMCPConfig = []byte(`{"mcpServers":{"x":{"url":"https://mcp.example.com/x","headers":{"Authorization":"Bearer sk-agent-secret-123"}}}}`)
+
+	h.prov.sess.events = []provider.Event{msg("1", "hello"), turnEnd("2")}
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+
+	r, err := h.store.Run(context.Background(), task.RunID)
+	require.NoError(t, err)
+	// The field name still appears as "AgentMCPConfig":null (the claim struct
+	// has no omitempty tag), but no configuration material survives: not the
+	// secret header value, not the server URL, not the mcpServers object.
+	require.NotContains(t, string(r.Payload), "sk-agent-secret-123")
+	require.NotContains(t, string(r.Payload), "mcpServers")
+	require.NotContains(t, string(r.Payload), "https://mcp.example.com")
+}
+
 func TestHandleTask_ClearsTaskTokenWithDetachedContext(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecSubstrate())

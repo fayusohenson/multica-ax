@@ -272,12 +272,32 @@ func (o *Orchestrator) missedTurnText(ctx context.Context, sess provider.Session
 }
 
 // finalizeTurnEndedWhileAway finalizes a run whose turn settled while the
-// bridge was down. Remote termination wins over local reconstruction; an idle
-// session with no assistant output fails the run; otherwise the
-// history-reconstructed text finalizes through the PAT-only recovered path.
-// The recovered outcome is persisted first, so a second crash re-enters the
-// durably-finalizing path.
+// bridge was down. The recovered outcome is persisted first (persistRecoveredTurn),
+// so a second crash re-enters the durably-finalizing path; then the run
+// completes through the PAT-only recovered path. This is the RESTART path:
+// there is no live task, so finalizeRecovered runs without the task-scoped
+// credential.
 func (o *Orchestrator) finalizeTurnEndedWhileAway(ctx context.Context, r *journal.Run, sess provider.Session, turn *turnState) error {
+	if err := o.persistRecoveredTurn(ctx, r, sess, turn); err != nil {
+		return err
+	}
+	task, err := taskFromRun(r)
+	if err != nil {
+		return o.failResumedRun(ctx, r, err)
+	}
+	return o.finalizeRecovered(ctx, r, task, sess, turn)
+}
+
+// persistRecoveredTurn persists a turn that settled without the live stream
+// delivering turn_end, WITHOUT completing the run: remote termination wins
+// over local reconstruction; an idle session with no assistant output fails
+// the run; otherwise the history-reconstructed text is durably committed as
+// status finalizing with the guarded UpdateRun, and r.Status/turn.FinalText
+// are set to match. Completion is the caller's job: the restart path
+// (finalizeTurnEndedWhileAway) finalizes via finalizeRecovered, while the
+// live path (streamLoop's idle probe) returns so HandleTask's normal finalize
+// completes the run WITH the live task.
+func (o *Orchestrator) persistRecoveredTurn(ctx context.Context, r *journal.Run, sess provider.Session, turn *turnState) error {
 	if err := o.checkTaskStatus(ctx, r, sess); err != nil {
 		return err
 	}
@@ -301,12 +321,7 @@ func (o *Orchestrator) finalizeTurnEndedWhileAway(ctx context.Context, r *journa
 		return o.failResumedRun(ctx, r, fmt.Errorf("persist recovered turn: %w", err))
 	}
 	r.Status = statusFinalizing
-
-	task, err := taskFromRun(r)
-	if err != nil {
-		return o.failResumedRun(ctx, r, err)
-	}
-	return o.finalizeRecovered(ctx, r, task, sess, turn)
+	return nil
 }
 
 // failResumedRun terminally fails a run whose resume failed. The failure is

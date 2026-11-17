@@ -503,7 +503,7 @@ func TestHandleTask_StreamsAndSuspends(t *testing.T) {
 	prompts := h.prov.sess.promptSnapshot()
 	require.Len(t, prompts, 2)
 	require.Contains(t, prompts[0], "git clone")
-	require.Equal(t, multicaclient.ComposePrompt(task), prompts[1])
+	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[1])
 
 	require.Equal(t, []string{"", "6"}, h.prov.sess.sinceIDs,
 		"bootstrap drains from the session baseline; the task turn starts at its terminal")
@@ -552,6 +552,11 @@ func TestStreamLoop_OldTurnEndReplayDoesNotComplete(t *testing.T) {
 func TestStreamLoop_ChannelCloseBeforeTurnEndFails(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecSubstrate())
+	// A stream close without a context error now probes the agent loop and
+	// reconnects (bounded); shrink the probe budget and backoff so the
+	// exhausted budget fails fast instead of running out the defaults.
+	orch.recoveredTurnWait = 30 * time.Millisecond
+	orch.attachBackoff = time.Millisecond
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 
@@ -567,6 +572,92 @@ func TestStreamLoop_ChannelCloseBeforeTurnEndFails(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, statusFinalizing, got.Status)
 	require.Equal(t, "1", got.EventCursor, "the reported event is durable even though the turn failed")
+}
+
+// A stream that closes mid-turn while the agent loop is still busy must not
+// fail the run: streamLoop re-opens the stream from the last-seen cursor and
+// completes when the re-opened stream delivers turn_end. Already-seen events
+// are not replayed (the re-subscribe cursor skips them).
+func TestStreamLoop_ReconnectsAfterCloseWhileTurnRunning(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecSubstrate())
+	// The fake's default WaitIdle blocks until the probe budget expires (a
+	// busy agent loop); shrink the budget and the reconnect backoff.
+	orch.recoveredTurnWait = 30 * time.Millisecond
+	orch.attachBackoff = time.Millisecond
+	task := issueTask()
+	task.RepoURL = ""
+	task.Branch = ""
+	r := streamingRun(t, h, task, "")
+
+	first := make(chan provider.Event, 1)
+	first <- msg("1", "early")
+	reopened := make(chan provider.Event, 2)
+	reopened <- msg("2", "late answer")
+	reopened <- turnEnd("3")
+	h.prov.sess.eventsCh = first
+	h.prov.sess.extraCh = []<-chan provider.Event{reopened}
+	turn := &turnState{}
+
+	done := make(chan error, 1)
+	go func() { done <- orch.streamLoop(context.Background(), &r, h.prov.sess, turn) }()
+
+	// Wait until the first stream delivered its event, then drop the stream
+	// (router restart) while the turn is running.
+	require.Eventually(t, func() bool {
+		return len(h.mc.transcriptSnapshot()) == 1
+	}, 2*time.Second, time.Millisecond, "the first stream must be consumed before it is dropped")
+	close(first)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run must complete on the re-opened stream")
+	}
+
+	require.True(t, turn.SawTurnEnd)
+	require.Equal(t, "early\nlate answer", turn.FinalText)
+	require.Equal(t, "3", turn.Cursor)
+	require.Equal(t, 2, h.prov.sess.eventCallCount(), "exactly one reconnect after the first close")
+	require.Equal(t, []string{"", "1"}, h.prov.sess.sinceIDs,
+		"the re-open resumes from the last-seen cursor so seen events are not replayed")
+	posts := h.mc.transcriptSnapshot()
+	require.Len(t, posts, 2)
+	require.Equal(t, "task-1:1", posts[0].msg.IdempotencyKey)
+	require.Equal(t, "task-1:2", posts[1].msg.IdempotencyKey)
+
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusFinalizing, got.Status)
+}
+
+// Reconnects are bounded: a router that keeps closing the stream while the
+// agent loop stays busy fails the run after maxStreamReconnects re-opens,
+// instead of spinning until the deadline.
+func TestStreamLoop_ReconnectBudgetExhaustedFailsRun(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecSubstrate())
+	orch.recoveredTurnWait = 20 * time.Millisecond
+	orch.attachBackoff = time.Millisecond
+	task := issueTask()
+	task.RepoURL = ""
+	task.Branch = ""
+	r := streamingRun(t, h, task, "")
+
+	// Every subscribe returns a channel that closes immediately; the fake's
+	// default WaitIdle blocks until the probe budget expires (busy loop).
+	closed := make(chan provider.Event)
+	close(closed)
+	h.prov.sess.eventsCh = closed
+	turn := &turnState{}
+
+	err := orch.streamLoop(context.Background(), &r, h.prov.sess, turn)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ended before turn completion")
+	require.False(t, turn.SawTurnEnd)
+	require.Equal(t, maxStreamReconnects+1, h.prov.sess.eventCallCount(),
+		"the initial subscribe plus one per reconnect budget unit")
 }
 
 func TestStreamLoop_TranscriptRetryExhaustionKeepsCursor(t *testing.T) {

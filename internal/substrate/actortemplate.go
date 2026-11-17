@@ -69,6 +69,16 @@ func ActorTemplateEnv(cfg config.Config, baseTemplate string) (map[string]string
 	if cfg.OpenCodeServerPassword != "" {
 		env["OPENCODE_SERVER_PASSWORD"] = cfg.OpenCodeServerPassword
 	}
+	// The Multica CLI reads these. The server URL is deployment config; the
+	// token is the same placeholder pattern as the model-provider apiKey:
+	// the CLI sends it as its Authorization header and the egress gateway
+	// replaces the header in flight with the run's task-scoped credential,
+	// so no real token ever enters the sandbox. The task token authorizes
+	// issue comments, issue updates and attachment downloads.
+	if cfg.Multica.ServerURL != "" {
+		env["MULTICA_SERVER_URL"] = cfg.Multica.ServerURL
+		env["MULTICA_TOKEN"] = apiKeyPlaceholder
+	}
 
 	// One provider block per OpenCode provider key; a key shared by profiles
 	// must agree on its gateway or the config would be ambiguous.

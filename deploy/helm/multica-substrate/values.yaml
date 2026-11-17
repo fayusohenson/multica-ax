@@ -7,7 +7,12 @@ image:
   # When set, the image renders as repository@digest and tag is ignored.
   # Pin production installs, e.g. digest: sha256:<64 hex>.
   digest: ""
-  pullPolicy: IfNotPresent
+  # Empty derives the policy: "IfNotPresent" when image.digest is set (digests
+  # are immutable, so a cached pull is the same image) and "Always" otherwise —
+  # a mutable tag such as :latest with IfNotPresent lets a node silently keep a
+  # stale cached image across upgrades. Set a value here to override the
+  # derived policy.
+  pullPolicy: ""
 
 # The bridge is single-instance on both journal backends: SQLite is a single
 # writer, and Postgres uses one advisory lock (not sharding). replicaCount > 1
@@ -53,6 +58,22 @@ securityContext:
 service:
   type: ClusterIP
   port: 8085
+
+# Ingress policy for the bridge pods, applied when enabled=true. Default false:
+# an enabled-by-default policy would break existing scrapers on upgrade.
+# /metrics is unauthenticated by design (internal/server/http.go), so restrict
+# it here when the bridge port is reachable beyond the intended scrapers. The
+# policy allows ONLY the bridge's http port (8085) from the sources below —
+# health and readiness probes are kubelet traffic and unaffected.
+networkPolicy:
+  enabled: false
+  # Label map (key: value) that ingress source pods must match, rendered as
+  # matchLabels. Point it at your Prometheus, e.g.:
+  #   fromLabels:
+  #     app.kubernetes.io/name: prometheus
+  # An EMPTY map allows every pod in the release namespace (and nothing from
+  # other namespaces) to reach the port.
+  fromLabels: {}
 
 resources:
   requests:
