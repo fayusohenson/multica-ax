@@ -45,6 +45,10 @@ type FakeClient struct {
 	// without changing state. Keys are e.g. "ResumeActor", "SuspendActor", etc.
 	Errors map[string]error
 
+	// Calls counts the invocations of each method name, for memoization
+	// assertions.
+	Calls map[string]int
+
 	// ResumeLatency, when non-zero, is honored by ResumeActor before it returns.
 	// The mutex is released while sleeping so other actors can proceed.
 	ResumeLatency time.Duration
@@ -59,10 +63,19 @@ func New() *FakeClient {
 		Policies:  map[string][]substrate.EgressRule{},
 		Atespaces: map[string]bool{},
 		Errors:    map[string]error{},
+		Calls:     map[string]int{},
 	}
 }
 
+// CallsOf reports how often the named method was invoked.
+func (f *FakeClient) CallsOf(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Calls[name]
+}
+
 func (f *FakeClient) method(name string) error {
+	f.Calls[name]++
 	if err, ok := f.Errors[name]; ok {
 		return err
 	}
@@ -96,6 +109,22 @@ func (f *FakeClient) EnsureTemplate(_ context.Context, spec substrate.TemplateSp
 		return &substrate.ErrTemplateDrift{Name: spec.Name, Fields: []string{"image digest"}}
 	}
 	f.Templates[spec.Name] = spec
+	return nil
+}
+
+// WaitForTemplateReady reports ready for any template the fake holds and
+// ErrNotFound for an absent one; fake templates never need a compile wait.
+// Errors["WaitForTemplateReady"] is honored like every other method.
+func (f *FakeClient) WaitForTemplateReady(_ context.Context, name string, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls["WaitForTemplateReady"]++
+	if err, ok := f.Errors["WaitForTemplateReady"]; ok {
+		return err
+	}
+	if _, ok := f.Templates[name]; !ok {
+		return fmt.Errorf("substrate: template %q not found: %w", name, substrate.ErrNotFound)
+	}
 	return nil
 }
 

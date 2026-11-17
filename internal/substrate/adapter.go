@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/fayusohenson/multica-substrate/internal/config"
 	"google.golang.org/grpc"
@@ -255,6 +256,54 @@ func (a *adapter) CheckTemplate(ctx context.Context, spec TemplateSpec) error {
 		return fmt.Errorf("substrate: CheckTemplate %s: %w", name, ErrNotFound)
 	}
 	return templateDriftError(name, existing, spec)
+}
+
+// WaitForTemplateReady blocks until the named template's golden snapshot is
+// built: new actors restore from it, and a claim racing the compile window
+// parks placement until the snapshot exists (observed to 503 at the router
+// ingress after the parking budget). It returns immediately when the template
+// opted out of the golden snapshot, fails fast on the template reconciler's
+// terminal build error, and errors when timeout elapses first. Mirrors
+// substrate's own ate-setup WaitActorTemplateGolden.
+func (a *adapter) WaitForTemplateReady(ctx context.Context, name string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	// The last Get error rides along in the timeout error: a wait that spent
+	// its whole budget on a broken connection should say so, not point at the
+	// template reconciler.
+	var lastErr error
+	for {
+		template, err := a.readTemplate(ctx, name)
+		lastErr = err
+		if err == nil {
+			if template == nil {
+				lastErr = fmt.Errorf("substrate: template %q not found", name)
+			} else {
+				if template.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() ==
+					ateapi.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
+					// The template opted out: no golden snapshot will ever
+					// appear, and none is needed.
+					return nil
+				}
+				if template.GetStatus().GetGoldenSnapshotStatus().GetGoldenTag().GetName() != "" {
+					return nil
+				}
+				if msg := template.GetStatus().GetGoldenSnapshotStatus().GetErrorMessage(); msg != "" {
+					return fmt.Errorf("substrate: template %q golden snapshot failed: %s", name, msg)
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("substrate: timed out waiting for template %q golden snapshot: %w", name, lastErr)
+			}
+			return fmt.Errorf("substrate: timed out waiting for template %q golden snapshot", name)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(min(5*time.Second, time.Until(deadline))):
+		}
+	}
 }
 
 // templateDrift compares an existing template against spec and returns the

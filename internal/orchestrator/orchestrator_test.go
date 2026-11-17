@@ -1119,6 +1119,9 @@ func testConfig() config.Config {
 	}
 	cfg.Substrate.RunDeadline = time.Hour
 	cfg.Substrate.CredentialNamespace = "creds"
+	// A digest-pinned image: the claim path ensures the versioned template
+	// before actor creation, and the fake rejects a non-digest image.
+	cfg.Substrate.ActorImage = "repo@sha256:" + strings.Repeat("0", 64)
 	return cfg
 }
 

@@ -245,9 +245,11 @@ Provider profiles and agent bindings live in the same JSON config:
   the required credentials, and then registers, printing `runtime_id`. Actor
   templates carry a version suffix derived from every template input, so a
   config change selects a fresh immutable template instead of drifting into a
-  dead end; old templates become unreferenced and can be removed manually.
-  Egress policies are per-actor and are applied by the bridge when a run
-  starts, not by `setup`.
+  dead end — and the bridge provisions the resolved template at claim time and
+  waits for its golden snapshot, so an actor-image bump or a config change
+  self-heals on the next run with no operator step. Old templates become
+  unreferenced and can be removed manually. Egress policies are per-actor and
+  are applied by the bridge when a run starts, not by `setup`.
 - A profile selects the agent provider. OpenCode V2 is the current implementation; the
   profile and template names are conventions, not requirements.
 

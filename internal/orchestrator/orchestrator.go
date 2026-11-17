@@ -67,19 +67,50 @@ func (o *Orchestrator) sessionModelOpts(p config.Profile, model string) provider
 
 // resolveTemplate returns the profile with its base actor_template name
 // replaced by the versioned template name derived from every template input
-// (image, limits, fidelity, env). Setup derives the same name from the same
-// config, so both sides agree without shared state.
-func (o *Orchestrator) resolveTemplate(live config.Config, p config.Profile) (config.Profile, error) {
+// (image, limits, fidelity, env), the resolved spec, and the spec's warnings.
+// Setup derives the same name from the same config, so both sides agree
+// without shared state.
+func (o *Orchestrator) resolveTemplate(live config.Config, p config.Profile) (config.Profile, substrate.TemplateSpec, []string, error) {
 	base := strings.TrimSpace(p.ActorTemplate)
 	if base == "" {
-		return p, errors.New("profile has no actor_template")
+		return p, substrate.TemplateSpec{}, nil, errors.New("profile has no actor_template")
 	}
-	spec, _, err := substrate.ActorTemplateSpec(live, base)
+	spec, warnings, err := substrate.ActorTemplateSpec(live, base)
 	if err != nil {
-		return p, err
+		return p, substrate.TemplateSpec{}, nil, err
 	}
 	p.ActorTemplate = spec.Name
-	return p, nil
+	return p, spec, warnings, nil
+}
+
+// ensureTemplateAtClaim idempotently provisions the resolved versioned
+// template before actor creation, then waits for its golden snapshot so the
+// claim does not race the compile (a claim parked on placement 503s at the
+// router ingress). Memoized per process per template name: the inputs are
+// config-frozen, so one success covers the process lifetime and later claims
+// pay no substrate read. A failure is not memoized — the next claim retries,
+// which is the self-heal path.
+func (o *Orchestrator) ensureTemplateAtClaim(ctx context.Context, spec substrate.TemplateSpec) error {
+	o.templatesMu.Lock()
+	if o.templatesEnsured == nil {
+		o.templatesEnsured = map[string]bool{}
+	}
+	ensured := o.templatesEnsured[spec.Name]
+	o.templatesMu.Unlock()
+	if ensured {
+		return nil
+	}
+	if err := o.Substrate.EnsureTemplate(ctx, spec); err != nil {
+		return fmt.Errorf("ensure actor template %q: %w", spec.Name, err)
+	}
+	if err := o.Substrate.WaitForTemplateReady(ctx, spec.Name, o.Cfg.Substrate.RunDeadline); err != nil {
+		return fmt.Errorf("wait actor template %q golden snapshot: %w", spec.Name, err)
+	}
+	o.templatesMu.Lock()
+	o.templatesEnsured[spec.Name] = true
+	o.templatesMu.Unlock()
+	o.logger.Info("actor template ensured at claim time", "template", spec.Name)
+	return nil
 }
 
 // RunDeadlineFallback is the run deadline applied when the config leaves
@@ -248,6 +279,10 @@ type Orchestrator struct {
 	// uses the defaults); tests shorten them.
 	wedgedInterval time.Duration
 	wedgedGrace    time.Duration
+	// templatesEnsured memoizes claim-time template provisioning by
+	// versioned template name; templatesMu guards it.
+	templatesMu      sync.Mutex
+	templatesEnsured map[string]bool
 	// sem bounds concurrent runs (acquired before each run goroutine).
 	sem chan struct{}
 }
@@ -345,9 +380,17 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	}
 	// The versioned template name (base + hash of every template input) goes
 	// into the fingerprint, so an actor under a changed template is recreated.
-	profile, err = o.resolveTemplate(live, profile)
+	profile, templateSpec, templateWarnings, err := o.resolveTemplate(live, profile)
 	if err != nil {
 		return fmt.Errorf("orchestrator: resolve actor template: %w", err)
+	}
+	// Provision the template before actor creation: the template is normally
+	// created by setup, so an actor-image bump or a profile change would
+	// otherwise fail every claim with "actor template not found" until the
+	// operator re-runs setup. Memoized per process; the first claim after a
+	// change self-heals.
+	if err := o.ensureTemplateAtClaim(ctx, templateSpec); err != nil {
+		return fmt.Errorf("orchestrator: ensure actor template: %w", err)
 	}
 
 	// The claim's per-agent model must be one this runtime offers (a
@@ -357,6 +400,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	// prompt notice. Blanked before the payload marshal, so the journal
 	// records the effective model.
 	var agentNotices []string
+	agentNotices = append(agentNotices, templateWarnings...)
 	if task.AgentModel != "" && !modelOffered(live, task.AgentModel) {
 		o.logger.Warn("claim requests an unlisted model; using the profile's model",
 			"task", task.TaskID, "model", task.AgentModel)

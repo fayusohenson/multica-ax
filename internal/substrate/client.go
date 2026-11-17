@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -117,6 +118,12 @@ type Client interface {
 	// differs, and ErrNotFound (errors.Is-compatible) when it is absent. It
 	// never creates or updates anything.
 	CheckTemplate(ctx context.Context, spec TemplateSpec) error
+
+	// WaitForTemplateReady blocks until the named template's golden snapshot
+	// is built (new actors restore from it). It returns immediately when the
+	// template opted out of the golden snapshot, fails fast on a terminal
+	// build error, and reports an error when the timeout elapses first.
+	WaitForTemplateReady(ctx context.Context, name string, timeout time.Duration) error
 
 	// EnsureAtespace idempotently ensures an Atespace exists (CreateAtespace;
 	// gRPC AlreadyExists is success). It must run before any atespaced resource

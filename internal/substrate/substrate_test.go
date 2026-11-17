@@ -318,6 +318,9 @@ type fakeControl struct {
 	deleteErr   error
 
 	existingTemplate *ateapi.ActorTemplate
+	// templateForGet, when set, serves every GetActorTemplate dynamically
+	// (nil return = NotFound); it drives wait-state transitions in tests.
+	templateForGet func() *ateapi.ActorTemplate
 	// createTemplateAlreadyExists, when true, makes the first
 	// CreateActorTemplate return AlreadyExists once. While set,
 	// GetActorTemplate still reports NotFound, so the winning template only
@@ -392,6 +395,12 @@ func (f *fakeControl) DeleteActor(_ context.Context, req *ateapi.DeleteActorRequ
 
 func (f *fakeControl) GetActorTemplate(_ context.Context, req *ateapi.GetActorTemplateRequest) (*ateapi.ActorTemplate, error) {
 	f.gotTemplates = append(f.gotTemplates, req)
+	if f.templateForGet != nil {
+		if tpl := f.templateForGet(); tpl != nil {
+			return tpl, nil
+		}
+		return nil, status.Error(codes.NotFound, "not found")
+	}
 	if f.createTemplateAlreadyExists {
 		// A racing create has not been attempted yet: the winner is not
 		// visible until the create reports AlreadyExists.
