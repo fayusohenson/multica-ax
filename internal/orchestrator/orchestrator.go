@@ -10,9 +10,13 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,13 +46,40 @@ const (
 const workspaceDir = "/workspace"
 
 // sessionOpts builds the provider session options for a profile: every
-// session (fresh start or re-attach) runs in the shared workspace dir.
+// session (fresh start or re-attach) runs in the shared workspace dir. When
+// model is non-empty it overrides the profile's model (the claim's
+// agent.model, which the Multica model picker feeds from this bridge's
+// catalog).
 func (o *Orchestrator) sessionOpts(p config.Profile) provider.SessionOpts {
+	return o.sessionModelOpts(p, "")
+}
+
+func (o *Orchestrator) sessionModelOpts(p config.Profile, model string) provider.SessionOpts {
+	if strings.TrimSpace(model) == "" {
+		model = p.Model
+	}
 	return provider.SessionOpts{
-		Model:   p.Model,
+		Model:   model,
 		Agents:  append([]string(nil), p.Agents...),
 		Workdir: workspaceDir,
 	}
+}
+
+// resolveTemplate returns the profile with its base actor_template name
+// replaced by the versioned template name derived from every template input
+// (image, limits, fidelity, env). Setup derives the same name from the same
+// config, so both sides agree without shared state.
+func (o *Orchestrator) resolveTemplate(live config.Config, p config.Profile) (config.Profile, error) {
+	base := strings.TrimSpace(p.ActorTemplate)
+	if base == "" {
+		return p, errors.New("profile has no actor_template")
+	}
+	spec, _, err := substrate.ActorTemplateSpec(live, base)
+	if err != nil {
+		return p, err
+	}
+	p.ActorTemplate = spec.Name
+	return p, nil
 }
 
 // RunDeadlineFallback is the run deadline applied when the config leaves
@@ -203,6 +234,9 @@ type Orchestrator struct {
 	attachBackoff  time.Duration
 	// recoveredTurnWait bounds the WaitIdle probe on recovery.
 	recoveredTurnWait time.Duration
+	// idleWatch is how long a silent event stream is tolerated before the
+	// agent-loop probe; zero uses the default.
+	idleWatch time.Duration
 	// sem bounds concurrent runs (acquired before each run goroutine).
 	sem chan struct{}
 }
@@ -257,6 +291,7 @@ func New(d Deps) *Orchestrator {
 		attachAttempts:      defaultAttachAttempts,
 		attachBackoff:       defaultAttachBackoff,
 		recoveredTurnWait:   defaultRecoveredTurnWait,
+		idleWatch:           defaultIdleWatchThreshold,
 		multicaEgressHost:   substrate.EgressHostFromURL(d.Cfg.Multica.ServerURL),
 	}
 	if o.Cfg.Substrate.RunDeadline <= 0 {
@@ -292,9 +327,29 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 
 	// Profile resolution is pure (no side effects) and is required to compute
 	// the run's fingerprint, so it happens before the journal write.
-	profileName, profile, err := o.resolveProfile(task.AgentID)
+	profileName, profile, binding, live, err := o.resolveProfile(task.AgentID)
 	if err != nil {
 		return err
+	}
+	// The versioned template name (base + hash of every template input) goes
+	// into the fingerprint, so an actor under a changed template is recreated.
+	profile, err = o.resolveTemplate(live, profile)
+	if err != nil {
+		return fmt.Errorf("orchestrator: resolve actor template: %w", err)
+	}
+
+	// The claim's per-agent model must be one this runtime offers (a
+	// profile's model — exactly what the model catalog reports). Anything
+	// else would start the provider session on an arbitrary model on the
+	// operator's gateway, so it falls back to the profile's model with a
+	// prompt notice. Blanked before the payload marshal, so the journal
+	// records the effective model.
+	var agentNotices []string
+	if task.AgentModel != "" && !modelOffered(live, task.AgentModel) {
+		o.logger.Warn("claim requests an unlisted model; using the profile's model",
+			"task", task.TaskID, "model", task.AgentModel)
+		agentNotices = append(agentNotices, fmt.Sprintf("model %q is not offered by this runtime; the profile's model is used", task.AgentModel))
+		task.AgentModel = ""
 	}
 
 	// Issue tasks are hydrated (a read with the task-scoped credential) before
@@ -358,7 +413,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		return fmt.Errorf("orchestrator: create run %q: %w", r.ID, err)
 	}
 
-	sess, fresh, err := o.ensureActor(ctx, &r, task, profile)
+	sess, fresh, err := o.ensureActor(ctx, &r, task, profile, binding.Credentials)
 	o.observeClaimToActor(time.Since(claimStart).Seconds())
 	if err != nil {
 		o.markFailed(ctx, r.ID)
@@ -405,6 +460,18 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		defer cancel()
 		_ = o.ClearTaskToken(cctx, r.ActorName)
 	}()
+
+	// Materialize the claimed agent's skills and MCP servers into the actor
+	// workspace and repoint the bridge's owned config keys. Done every run
+	// (fresh or resumed): a previous agent's materialization must not
+	// survive into this agent's turn. Notices (dropped MCP servers, skipped
+	// skills) join the prompt so the user sees why something is absent.
+	notices, err := o.materializeAgentConfig(ctx, task, sess, profile)
+	if err != nil {
+		o.markFailed(ctx, r.ID)
+		return err
+	}
+	agentNotices = append(agentNotices, notices...)
 
 	// Seed the prior run's cursor only when the provider session is the same.
 	// A new provider session restarts durable sequence numbering, so an old
@@ -494,6 +561,10 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	prompt := multicaclient.ComposePrompt(task)
 	if blocks := o.BuildPromptAttachments(ctx, task); blocks != "" {
 		prompt += "\n\n" + blocks
+	}
+	if len(agentNotices) > 0 {
+		prompt += "\n\nMultica runtime notices (these configured items were not made available to this run):\n- " +
+			strings.Join(agentNotices, "\n- ")
 	}
 
 	if err := o.submitTurn(ctx, &r, sess, prompt); err != nil {
@@ -611,18 +682,90 @@ func (o *Orchestrator) HeartbeatLoop(ctx context.Context) {
 	}
 }
 
-// sendHeartbeat performs one heartbeat and records its success.
+// sendHeartbeat performs one heartbeat and records its success. The ack's
+// pending model-list request is answered immediately: the server times a
+// request out 30s after creation, and the catalog is built from the live
+// profile set (cheap, static).
 func (o *Orchestrator) sendHeartbeat(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if err := o.Multica.Heartbeat(ctx); err != nil {
+	ack, err := o.Multica.Heartbeat(ctx)
+	if err != nil {
 		if ctx.Err() == nil {
 			o.logger.Warn("heartbeat failed", "error", err)
 		}
 		return
 	}
+	if ack.RuntimeGone {
+		// Not recorded as a heartbeat success: readiness gates on
+		// LastHeartbeat, so a runtime whose server-side row is gone must
+		// surface as unhealthy instead of looking alive while receiving no
+		// claims. Recovery is re-running setup (which registers and prints a
+		// new runtime_id) and rebinding the agents.
+		o.logger.Warn("multica reports the runtime row as gone; readiness degraded until setup re-registers this runtime")
+		return
+	}
 	o.lastHeartbeatNanos.Store(time.Now().UnixNano())
+	if ack.PendingModelList == nil || ack.PendingModelList.ID == "" {
+		return
+	}
+	runtimeID := o.Multica.RuntimeID()
+	if runtimeID == "" {
+		return
+	}
+	models, supported := o.modelCatalog()
+	hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer hcancel()
+	if err := o.Multica.ReportModelList(hctx, runtimeID, ack.PendingModelList.ID, models, supported, ""); err != nil {
+		o.logger.Warn("model list report failed", "request", ack.PendingModelList.ID, "error", err)
+	}
+}
+
+// modelCatalog builds the profile-backed model list the Multica model picker
+// renders. One entry per distinct model: the OpenCode model reference the
+// bridge sends to the provider (and prefers from the claim's agent.model).
+// Duplicate model strings across profiles collapse into one entry and empty
+// model strings are skipped, so the picker shows each choice once. The
+// default profile is badged Default.
+func (o *Orchestrator) modelCatalog() ([]multicaclient.ModelEntry, bool) {
+	live := o.Cfg
+	if reloaded := o.liveCfg.Load(); reloaded != nil {
+		live = *reloaded
+	}
+	models := make([]multicaclient.ModelEntry, 0, len(live.Profiles))
+	index := map[string]int{}
+	for _, name := range slices.Sorted(maps.Keys(live.Profiles)) {
+		model := live.Profiles[name].Model
+		if model == "" {
+			continue
+		}
+		if i, ok := index[model]; ok {
+			// A duplicate from the default profile still badges Default.
+			if name == live.DefaultProfile {
+				models[i].Default = true
+			}
+			continue
+		}
+		index[model] = len(models)
+		models = append(models, multicaclient.ModelEntry{
+			ID:      model,
+			Label:   model,
+			Default: name == live.DefaultProfile,
+		})
+	}
+	return models, true
+}
+
+// modelOffered reports whether the model reference is one of the live
+// profiles' models — exactly the set the model catalog reports.
+func modelOffered(live config.Config, model string) bool {
+	for _, p := range live.Profiles {
+		if p.Model == model {
+			return true
+		}
+	}
+	return false
 }
 
 // LastHeartbeat returns the time of the last successful Multica heartbeat, or
@@ -718,22 +861,26 @@ func (o *Orchestrator) finalize(ctx context.Context, r *journal.Run, task multic
 	return nil
 }
 
-// resolveProfile returns the profile name and value for an agent, honoring
-// explicit bindings and falling back to the default profile.
-func (o *Orchestrator) resolveProfile(agentID string) (string, config.Profile, error) {
+// resolveProfile returns the profile name, value and binding for an agent,
+// honoring explicit bindings and falling back to the default profile. It also
+// returns the live configuration view (profiles, bindings and default profile
+// swapped over the startup config); the live view feeds template resolution
+// and per-run materialization.
+func (o *Orchestrator) resolveProfile(agentID string) (string, config.Profile, config.Binding, config.Config, error) {
 	live := o.Cfg
 	if reloaded := o.liveCfg.Load(); reloaded != nil {
 		live = *reloaded
 	}
 	p, err := live.ProfileFor(agentID)
 	if err != nil {
-		return "", config.Profile{}, fmt.Errorf("orchestrator: resolve profile: %w", err)
+		return "", config.Profile{}, config.Binding{}, live, fmt.Errorf("orchestrator: resolve profile: %w", err)
 	}
 	name := live.DefaultProfile
-	if b, ok := live.Bindings[agentID]; ok && b.Profile != "" {
-		name = b.Profile
+	binding := live.Bindings[agentID]
+	if binding.Profile != "" {
+		name = binding.Profile
 	}
-	return name, p, nil
+	return name, p, binding, live, nil
 }
 
 // Nil-safe instrumentation helpers: a deployment without metrics (or a test)

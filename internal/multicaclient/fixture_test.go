@@ -73,6 +73,13 @@ type fixture struct {
 
 	heartbeats []string
 
+	// heartbeat ack scripting and the model-catalog/skill-bundle surfaces.
+	pendingModelListID   string
+	runtimeGone          bool
+	modelReports         []map[string]any
+	skillResolveRequests []map[string]any
+	skillBundles         map[string]map[string]any
+
 	// workspace readability check (GET /api/working-agents).
 	workingAgentsStatus    int
 	workingAgentsBody      string
@@ -153,7 +160,35 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.heartbeats = append(f.heartbeats, body["runtime_id"])
+		ack := map[string]any{"status": "ok"}
+		if f.pendingModelListID != "" {
+			ack["pending_model_list"] = map[string]any{"id": f.pendingModelListID}
+		}
+		if f.runtimeGone {
+			ack["runtime_gone"] = true
+			ack["status"] = "runtime_gone"
+		}
+		f.writeJSON(w, 200, ack)
+	case strings.HasPrefix(path, "/api/daemon/runtimes/") && strings.Contains(path, "/models/") && strings.HasSuffix(path, "/result"):
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.modelReports = append(f.modelReports, body)
 		f.writeJSON(w, 200, map[string]any{"status": "ok"})
+	case strings.HasSuffix(path, "/skill-bundles/resolve"):
+		var body struct {
+			Skills []map[string]any `json:"skills"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.skillResolveRequests = append(f.skillResolveRequests, map[string]any{"skills": body.Skills})
+		if len(body.Skills) > 0 {
+			if ref := body.Skills[0]; f.skillBundles != nil {
+				if bundle, ok := f.skillBundles[ref["id"].(string)]; ok {
+					f.writeJSON(w, 200, map[string]any{"skills": []any{bundle}})
+					return
+				}
+			}
+		}
+		f.writeJSON(w, 404, map[string]any{"error": "no bundle"})
 	case strings.HasSuffix(path, "/tasks/claim"):
 		f.claimRequests++
 		f.claimTimes = append(f.claimTimes, time.Now())

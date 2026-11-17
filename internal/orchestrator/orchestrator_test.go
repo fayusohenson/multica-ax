@@ -214,6 +214,10 @@ type fakeSession struct {
 	fileContent map[string][]byte
 	fileErrors  map[string][]error
 	fileCalls   map[string]int
+	// WriteFile records workspace writes for materialization assertions.
+	writes map[string][]byte
+	// writeErr fails every WriteFile when set.
+	writeErr error
 }
 
 func (s *fakeSession) SessionID() string { return s.id }
@@ -378,7 +382,12 @@ func (s *fakeSession) FileContent(_ context.Context, path string) ([]byte, error
 	}
 	data, ok := s.fileContent[path]
 	if !ok {
-		return nil, fmt.Errorf("fakeSession: no scripted file content for %q", path)
+		// Written files are readable back (writes land in the same fake
+		// workspace); anything else mirrors a fresh workspace.
+		if w, ok := s.writes[path]; ok {
+			return w, nil
+		}
+		return nil, fmt.Errorf("fakeSession: no scripted file content for %q: %w", path, provider.ErrFileUnavailable)
 	}
 	return data, nil
 }
@@ -387,6 +396,31 @@ func (s *fakeSession) fileCallsFor(path string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.fileCalls[path]
+}
+
+// WriteFile records workspace writes so materialization tests can read back
+// what the bridge wrote.
+func (s *fakeSession) WriteFile(_ context.Context, path string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return provider.ErrSessionClosed
+	}
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	if s.writes == nil {
+		s.writes = map[string][]byte{}
+	}
+	s.writes[path] = append([]byte(nil), data...)
+	return nil
+}
+
+func (s *fakeSession) writtenFile(path string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.writes[path]
+	return data, ok
 }
 
 func (s *fakeSession) totalFileCalls() int {
@@ -584,6 +618,13 @@ type fakeMultica struct {
 	uploadCalls int
 	uploadErrs  []error
 	uploadID    string
+
+	// Model-catalog reports answered from a heartbeat ack's pending request.
+	modelReports []modelReport
+	// heartbeatAck is returned by Heartbeat; zero means no pending work.
+	heartbeatAck multicaclient.HeartbeatAck
+	// skillBundles scripts ResolveSkillBundle by ref id.
+	skillBundles map[string]multicaclient.Skill
 }
 
 type uploadCall struct {
@@ -636,9 +677,10 @@ func (f *fakeMultica) transcriptPosts() int {
 	return f.postCalls
 }
 
-func (f *fakeMultica) Heartbeat(_ context.Context) error {
+func (f *fakeMultica) Heartbeat(_ context.Context) (multicaclient.HeartbeatAck, error) {
 	f.mu.Lock()
 	f.heartbeats++
+	ack := f.heartbeatAck
 	ch := f.heartbeatCh
 	f.mu.Unlock()
 	if ch != nil {
@@ -647,7 +689,34 @@ func (f *fakeMultica) Heartbeat(_ context.Context) error {
 		default:
 		}
 	}
+	return ack, nil
+}
+
+func (f *fakeMultica) RuntimeID() string { return "rt-test" }
+
+func (f *fakeMultica) ReportModelList(_ context.Context, runtimeID, requestID string, models []multicaclient.ModelEntry, supported bool, errMsg string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.modelReports = append(f.modelReports, modelReport{runtimeID: runtimeID, requestID: requestID, models: models, supported: supported, errMsg: errMsg})
 	return nil
+}
+
+type modelReport struct {
+	runtimeID string
+	requestID string
+	models    []multicaclient.ModelEntry
+	supported bool
+	errMsg    string
+}
+
+// ResolveSkillBundle returns scripted bundles by ref id.
+func (f *fakeMultica) ResolveSkillBundle(_ context.Context, _ multicaclient.Task, ref multicaclient.SkillRef) (multicaclient.Skill, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if bundle, ok := f.skillBundles[ref.ID]; ok {
+		return bundle, nil
+	}
+	return multicaclient.Skill{}, errors.New("no bundle scripted")
 }
 
 func (f *fakeMultica) heartbeatCount() int {
@@ -985,7 +1054,7 @@ func (f *fakeCredentials) GetSecret(_ context.Context, ns, name, key string) (st
 			return w.value, nil
 		}
 	}
-	return "", errors.New("secret not found")
+	return "", fmt.Errorf("substrate: get secret %s/%s: %w", ns, name, substrate.ErrNotFound)
 }
 
 // EnsureSecretIfKeyAbsent mirrors the real semantics against the recorded
@@ -1085,6 +1154,19 @@ func (h *harness) orchestrator(sub substrate.Client) *Orchestrator {
 	})
 }
 
+// fingerprintProfile resolves a profile the way the orchestrator does before
+// fingerprinting: the base actor_template name is replaced by the versioned
+// template name.
+func (h *harness) fingerprintProfile(name string) config.Profile {
+	p := h.cfg.Profiles[name]
+	spec, _, err := substrate.ActorTemplateSpec(h.cfg, p.ActorTemplate)
+	if err != nil {
+		panic(err)
+	}
+	p.ActorTemplate = spec.Name
+	return p
+}
+
 func newRecSubstrate() *recSubstrate {
 	return &recSubstrate{Client: substratetest.New(), failOn: map[string]error{}}
 }
@@ -1150,7 +1232,7 @@ func TestHandleTask_FreshActorFlow(t *testing.T) {
 	require.Nil(t, r.PendingSubmit)
 	require.Equal(t, actorName(task), r.ActorName)
 	require.Equal(t, "sess-1", r.ProviderSessionID)
-	require.Equal(t, journal.Fingerprint("default", h.cfg.Profiles["default"], task.RepoURL, task.Branch), r.Fingerprint)
+	require.Equal(t, journal.Fingerprint("default", h.fingerprintProfile("default"), task.RepoURL, task.Branch), r.Fingerprint)
 	require.True(t, r.BootstrapDone)
 
 	calls := strings.Join(sub.callSnapshot(), ",")
@@ -1247,7 +1329,7 @@ func TestEnsureActor_ResumeOnFingerprintMatch(t *testing.T) {
 	sub := newRecSubstrate()
 	orch := h.orchestrator(sub)
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "sess-existing")
@@ -1258,7 +1340,7 @@ func TestEnsureActor_ResumeOnFingerprintMatch(t *testing.T) {
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
 
-	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err)
 	require.False(t, fresh, "matching fingerprint resumes")
 	require.Equal(t, "sess-1", sess.SessionID())
@@ -1289,7 +1371,7 @@ func TestEnsureActor_FingerprintMismatch(t *testing.T) {
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
 
-	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err)
 	require.True(t, fresh)
 
@@ -1313,7 +1395,7 @@ func TestEnsureActor_AttachFallsBackToStart(t *testing.T) {
 	sub := newRecSubstrate()
 	orch := h.orchestrator(sub)
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "sess-gone")
@@ -1324,7 +1406,7 @@ func TestEnsureActor_AttachFallsBackToStart(t *testing.T) {
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
 
-	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err)
 	require.True(t, fresh, "lost provider session forces a fresh provider session + bootstrap")
 	require.Equal(t, "sess-1", sess.SessionID())
@@ -1348,7 +1430,7 @@ func TestEnsureActor_AttachTransientErrorsRetried(t *testing.T) {
 	orch := h.orchestrator(sub)
 	orch.attachBackoff = time.Millisecond
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "sess-1")
@@ -1361,7 +1443,7 @@ func TestEnsureActor_AttachTransientErrorsRetried(t *testing.T) {
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
 
-	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err, "transient attach failures must be retried, not fatal")
 	require.False(t, fresh, "a successful re-attach keeps the resume branch; no re-clone")
 
@@ -1380,7 +1462,7 @@ func TestEnsureActor_StartTransientErrorsRetried(t *testing.T) {
 	orch := h.orchestrator(sub)
 	orch.attachBackoff = time.Millisecond
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "")
@@ -1393,7 +1475,7 @@ func TestEnsureActor_StartTransientErrorsRetried(t *testing.T) {
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
 
-	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	sess, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err, "transient start failures must be retried, not fatal")
 	require.False(t, fresh, "the existing actor is resumed, not recreated")
 
@@ -1412,7 +1494,7 @@ func TestEnsureActor_ResumeExhaustedRetried(t *testing.T) {
 	orch.actorSettleInterval = time.Millisecond
 	orch.attachBackoff = time.Millisecond
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "")
@@ -1428,7 +1510,7 @@ func TestEnsureActor_ResumeExhaustedRetried(t *testing.T) {
 	orig := sub.Client
 	sub.Client = resumeOnceExhausted{Client: orig, once: &exhausted}
 
-	_, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	_, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err, "a temporarily full pool must be retried, not fatal")
 	require.False(t, fresh)
 	require.True(t, exhausted.fired, "the exhausted resume must have been attempted once")
@@ -1464,7 +1546,7 @@ func TestEnsureActor_CrashedRevertsAndResumes(t *testing.T) {
 	sub := &recSubstrate{Client: base, failOn: map[string]error{}}
 	orch := h.orchestrator(sub)
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "sess-1")
@@ -1473,7 +1555,7 @@ func TestEnsureActor_CrashedRevertsAndResumes(t *testing.T) {
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
 
-	_, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	_, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err)
 	require.False(t, fresh)
 
@@ -1493,7 +1575,7 @@ func TestEnsureActor_UnsettledTransitionalStateTimesOut(t *testing.T) {
 	orch := h.orchestrator(sub)
 	orch.actorSettleInterval = time.Millisecond
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "sess-1")
@@ -1504,7 +1586,7 @@ func TestEnsureActor_UnsettledTransitionalStateTimesOut(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, _, err = orch.ensureActor(ctx, &r, task, p)
+	_, _, err = orch.ensureActor(ctx, &r, task, p, nil)
 	require.Error(t, err, "a transitional state that never settles must time out")
 	require.Contains(t, err.Error(), "SUSPENDING")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1675,6 +1757,45 @@ func TestHandleTask_SecondRunAttachesToPriorSession(t *testing.T) {
 	require.Equal(t, statusDone, r.Status)
 }
 
+// A claim's agent.model must be one this runtime offers (a profile's model).
+// Anything else falls back to the profile's model with a prompt notice: the
+// egress gateway authorizes by host, so an unchecked model string would run
+// arbitrary models on the operator's gateway.
+func TestHandleTask_UnlistedAgentModelFallsBackToProfile(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecSubstrate())
+	task := issueTask()
+	task.RepoURL = ""
+	task.Branch = ""
+	task.AgentModel = "litellm/not-offered"
+
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+
+	require.NotEmpty(t, h.prov.startOpts)
+	require.Equal(t, "model-a", h.prov.startOpts[0].Model, "unlisted agent model falls back to the profile's model")
+	require.Contains(t, h.prov.sess.promptSnapshot()[0], "not offered by this runtime")
+}
+
+// A listed agent.model (a profile's model) is honored as-is.
+func TestHandleTask_ListedAgentModelIsUsed(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecSubstrate())
+	second := testConfig()
+	second.Profiles["fast"] = config.Profile{ActorTemplate: "tmpl-a", Model: "model-b"}
+	orch.ReloadConfig(second)
+	task := issueTask()
+	task.RepoURL = ""
+	task.Branch = ""
+	task.AgentModel = "model-b"
+
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+
+	require.NotEmpty(t, h.prov.startOpts)
+	require.Equal(t, "model-b", h.prov.startOpts[0].Model)
+	prompt := h.prov.sess.promptSnapshot()[0]
+	require.NotContains(t, prompt, "not offered by this runtime")
+}
+
 func TestHandleTask_SecondRunFingerprintMismatch(t *testing.T) {
 	h := newHarness(t, testConfig())
 	sub := newRecSubstrate()
@@ -1703,7 +1824,7 @@ func TestHandleTask_SecondRunFingerprintMismatch(t *testing.T) {
 	r, err := h.store.Run(context.Background(), second.RunID)
 	require.NoError(t, err)
 	require.True(t, r.BootstrapDone)
-	require.Equal(t, journal.Fingerprint("default", h.cfg.Profiles["default"], second.RepoURL, second.Branch), r.Fingerprint)
+	require.Equal(t, journal.Fingerprint("default", h.fingerprintProfile("default"), second.RepoURL, second.Branch), r.Fingerprint)
 }
 
 func TestHandleTask_SecondRunAttachFailureFallsBackToStart(t *testing.T) {
@@ -2107,7 +2228,7 @@ func TestEnsureEgressPolicy_EmptyRulesWithExistingPolicyFailsLoudly(t *testing.T
 	})
 	p := config.Profile{ActorTemplate: "tmpl-a", Model: "m"}
 
-	err := orch.ensureEgressPolicy(context.Background(), actor, "default", p)
+	err := orch.ensureEgressPolicy(context.Background(), actor, "default", p, "", nil, nil)
 	require.Error(t, err, "a live policy with an empty intended rule set must fail loudly, not silently run over-broad")
 	require.Contains(t, err.Error(), "egress policy")
 }
@@ -2125,7 +2246,7 @@ func TestEnsureEgressPolicy_EmptyRulesWithoutPolicyIsDenyAll(t *testing.T) {
 	})
 	p := config.Profile{ActorTemplate: "tmpl-a", Model: "m"}
 
-	require.NoError(t, orch.ensureEgressPolicy(context.Background(), "multica-chat-chat-1", "default", p))
+	require.NoError(t, orch.ensureEgressPolicy(context.Background(), "multica-chat-chat-1", "default", p, "", nil, nil))
 }
 
 // TestClaimLoop_CompletedTaskIsNeverFailedAfterDoneMarkFails pins the

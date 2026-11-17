@@ -226,7 +226,7 @@ func (o *Orchestrator) failCrashRecovery(ctx context.Context, r *journal.Run, ca
 // the bootstrap rule: a repository workspace that was never bootstrapped
 // is cloned before the retried turn is submitted.
 func (o *Orchestrator) startRetrySession(ctx context.Context, r *journal.Run, task multicaclient.Task) (provider.Session, error) {
-	profileName, profile, err := o.resolveProfile(task.AgentID)
+	profileName, profile, _, _, err := o.resolveProfile(task.AgentID)
 	if err != nil {
 		return nil, err
 	}

@@ -142,6 +142,12 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 	statusPoll := time.NewTicker(o.statusPollInterval())
 	defer statusPoll.Stop()
 
+	// lastEventAt is the receive time of the most recent provider event (or
+	// the loop start). A stream that goes quiet is probed against the
+	// session's agent loop once the threshold passes: a silently dead stream
+	// must self-heal instead of running the turn to its deadline as a zombie.
+	lastEventAt := time.Now()
+
 	for {
 		select {
 		case <-sctx.Done():
@@ -154,6 +160,16 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 			if err := o.checkTaskStatus(sctx, r, sess); err != nil {
 				return err
 			}
+			if time.Since(lastEventAt) >= o.idleWatchThreshold() {
+				if err := o.probeIdleStream(sctx, r, sess, turn); err != nil {
+					if errors.Is(err, errStreamRecovered) {
+						// The run is durably finalizing; the caller's
+						// finalize completes it.
+						return nil
+					}
+					return err
+				}
+			}
 
 		case ev, ok := <-events:
 			if !ok {
@@ -165,6 +181,7 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 				}
 				return fmt.Errorf("orchestrator: event stream ended before turn completion for run %q", r.ID)
 			}
+			lastEventAt = time.Now()
 
 			seq, valid := parseEventSeq(ev.ID)
 			// Replays of already-reported progress (including an old turn_end
@@ -193,6 +210,17 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 				}
 				if err := o.postEventTranscript(sctx, r, ev, "text"); err != nil {
 					return joinStreamErr(err)
+				}
+				reported = true
+
+			case provider.EventThinking:
+				// The reasoning trace posts as its own transcript type (the
+				// shape Multica's own daemon posts) and never joins
+				// FinalText: thinking is not the answer.
+				if ev.Text != "" {
+					if err := o.postEventTranscript(sctx, r, ev, "thinking"); err != nil {
+						return joinStreamErr(err)
+					}
 				}
 				reported = true
 
@@ -285,6 +313,51 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 	}
 }
 
+// defaultIdleWatchThreshold is how long a streaming run tolerates a silent
+// event stream before probing the session's agent loop. Generous on purpose:
+// a long tool call can produce no events for minutes, and a false alarm only
+// costs one bounded probe.
+const defaultIdleWatchThreshold = 2 * time.Minute
+
+func (o *Orchestrator) idleWatchThreshold() time.Duration {
+	if o.idleWatch > 0 {
+		return o.idleWatch
+	}
+	return defaultIdleWatchThreshold
+}
+
+// errStreamRecovered is returned by probeIdleStream when the dead-stream
+// recovery finalized the turn from session history: the caller must stop
+// streaming and let the normal finalize path complete the run.
+var errStreamRecovered = errors.New("orchestrator: stream recovered from session history")
+
+// probeIdleStream decides whether a silent event stream means a dead turn.
+// The session's agent loop is the truth: idle (WaitIdle returns) means the
+// turn settled without the stream delivering turn_end, so the run recovers
+// from session history exactly like the restart path; still running (probe
+// deadline exceeded) keeps streaming; other probe errors are transient and
+// retried on the next tick.
+func (o *Orchestrator) probeIdleStream(ctx context.Context, r *journal.Run, sess provider.Session, turn *turnState) error {
+	pctx, cancel := context.WithTimeout(ctx, o.recoveredTurnWait)
+	defer cancel()
+	err := sess.WaitIdle(pctx)
+	switch {
+	case err == nil:
+		o.logger.Warn("provider event stream silent while the agent loop is idle; recovering the turn from session history", "run", r.ID)
+		if rerr := o.finalizeTurnEndedWhileAway(ctx, r, sess, turn); rerr != nil {
+			return rerr
+		}
+		return errStreamRecovered
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, provider.ErrSessionClosed):
+		// The turn is still running (or the session is being torn down);
+		// keep streaming and re-probe on a later tick.
+		return nil
+	default:
+		o.logger.Debug("idle-stream probe failed; retrying on the next tick", "run", r.ID, "error", err)
+		return nil
+	}
+}
+
 // postEventTranscript posts one event as a Multica transcript message using the
 // deadline-scoped run context. The idempotency key is derived from the task and
 // the durable event ID, so a replay or a retry can never duplicate the message.
@@ -297,6 +370,23 @@ func (o *Orchestrator) postEventTranscript(ctx context.Context, r *journal.Run, 
 		Content:        ev.Text,
 		IdempotencyKey: r.TaskID + ":" + ev.ID,
 		CreatedAt:      ev.Timestamp,
+	}
+	// Tool messages carry the same structure Multica's own daemon posts:
+	// tool name and call id on both halves of the pair, the decoded input
+	// object on tool_use, and the result text on tool_result's Output.
+	switch msgType {
+	case "tool_use":
+		msg.CallID = ev.CallID
+		msg.Tool = ev.Tool
+		if ev.Input != nil {
+			msg.Input = ev.Input
+			msg.Content = ""
+		}
+	case "tool_result":
+		msg.CallID = ev.CallID
+		msg.Tool = ev.Tool
+		msg.Content = ""
+		msg.Output = ev.Text
 	}
 	// The daemon requires a seq on every message; the event's durable sequence
 	// is monotonic per session and keeps the reported transcript ordered.

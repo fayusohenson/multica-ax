@@ -29,7 +29,7 @@ const (
 //
 // Store methods are deliberately never called inside an UpdateRun callback: the
 // sqlite journal uses a single-connection pool, so a nested call would deadlock.
-func (o *Orchestrator) ensureActor(ctx context.Context, r *journal.Run, task multicaclient.Task, p config.Profile) (provider.Session, bool, error) {
+func (o *Orchestrator) ensureActor(ctx context.Context, r *journal.Run, task multicaclient.Task, p config.Profile, agentCreds []config.HostCredential) (provider.Session, bool, error) {
 	actorName := r.ActorName
 	if actorName == "" {
 		actorName = actorNameFor(task, r)
@@ -49,7 +49,7 @@ func (o *Orchestrator) ensureActor(ctx context.Context, r *journal.Run, task mul
 	// inherit from their template. Apply (or backfill) it after lifecycle
 	// reconciliation and before any provider session exists, so a missing policy
 	// can never leave the actor silently deny-all for a run.
-	if err := o.ensureEgressPolicy(ctx, actorName, r.Profile, p); err != nil {
+	if err := o.ensureEgressPolicy(ctx, actorName, r.Profile, p, task.AgentID, agentCreds, p.MCPHosts); err != nil {
 		return nil, false, err
 	}
 
@@ -57,7 +57,9 @@ func (o *Orchestrator) ensureActor(ctx context.Context, r *journal.Run, task mul
 	if err != nil {
 		return nil, false, fmt.Errorf("orchestrator: provider for profile %q: %w", r.Profile, err)
 	}
-	opts := o.sessionOpts(p)
+	// The claim's per-agent model (from the Multica model picker, which this
+	// bridge's catalog feeds) wins over the profile's model.
+	opts := o.sessionModelOpts(p, task.AgentModel)
 
 	var sess provider.Session
 	switch {
@@ -234,18 +236,54 @@ func (o *Orchestrator) resumeWithRetry(ctx context.Context, actorName string) er
 // The refs are deterministic so setup's placeholder Secrets match what the
 // runtime resolves. An empty rule set means deny-all (the absence of a policy),
 // so the adapter is never called with an empty slice.
-func (o *Orchestrator) ensureEgressPolicy(ctx context.Context, actorName, profileName string, p config.Profile) error {
+//
+// Git rules are skipped when the profile's credential is absent or still the
+// setup placeholder: a missing credential is a legitimate configuration
+// (public repositories clone anonymously), and injecting a placeholder header
+// would break even those clones. Model, Multica and agent credentials are
+// required; a placeholder there keeps the rule (the gateway injects the
+// placeholder and the run fails loudly upstream).
+func (o *Orchestrator) ensureEgressPolicy(ctx context.Context, actorName, profileName string, p config.Profile, agentID string, agentCredsIn []config.HostCredential, mcpHosts []string) error {
 	gitCreds := make(map[string]substrate.CredentialRef, len(p.GitHosts))
 	for _, host := range p.GitHosts {
 		if strings.TrimSpace(host) == "" {
 			continue
 		}
-		gitCreds[host] = substrate.GitCredentialRef(o.Cfg.Substrate.CredentialNamespace, profileName, host)
+		ref := substrate.GitCredentialRef(o.Cfg.Substrate.CredentialNamespace, profileName, host)
+		value, err := o.Credentials.GetSecret(ctx, ref.Namespace, ref.Secret, ref.Key)
+		switch {
+		case err == nil && value != "" && value != substrate.PlaceholderSecretValue:
+			gitCreds[host] = ref
+		case errors.Is(err, substrate.ErrNotFound), errors.Is(err, substrate.ErrSecretKeyMissing):
+			o.logger.Warn("no usable git credential for host; egress rule skipped (public clones stay anonymous)",
+				"actor", actorName, "profile", profileName, "host", host)
+		default:
+			return fmt.Errorf("orchestrator: check git credential for actor %q host %q: %w", actorName, host, err)
+		}
 	}
 	modelCred := substrate.ModelCredentialRef(o.Cfg.Substrate.CredentialNamespace, profileName)
 	multicaCred := substrate.TaskTokenCredentialRef(o.Cfg.Substrate.CredentialNamespace, actorName)
 
-	rules, warnings := substrate.DefaultEgressRules(p, o.multicaEgressHost, gitCreds, modelCred, multicaCred)
+	// Agent-scoped credentials: one deterministic Secret per (agent, host);
+	// only this agent's runs get the rule.
+	agentCreds := make(map[string]substrate.AgentCred, len(agentCredsIn))
+	for _, cred := range agentCredsIn {
+		host := strings.ToLower(strings.TrimSpace(cred.Host))
+		if host == "" {
+			continue
+		}
+		agentCreds[host] = substrate.AgentCred{
+			Header: cred.Header,
+			Prefix: cred.Prefix,
+			Ref:    substrate.AgentCredentialRef(o.Cfg.Substrate.CredentialNamespace, agentID, host),
+		}
+	}
+
+	// MCP hosts allowlisted by the profile get egress rules so an
+	// agent-configured remote server can actually reach its endpoint. No
+	// credential: an MCP host that needs auth gets an agent-scoped
+	// credential via the binding.
+	rules, warnings := substrate.DefaultEgressRules(p, o.multicaEgressHost, gitCreds, modelCred, multicaCred, agentCreds, mcpHosts)
 	for _, warning := range warnings {
 		o.logger.Warn("egress rule skipped", "actor", actorName, "reason", warning)
 	}

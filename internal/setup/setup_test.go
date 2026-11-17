@@ -58,19 +58,13 @@ func setupConfig() config.Config {
 }
 
 func expectedSpec(cfg config.Config, name, password string) substrate.TemplateSpec {
-	var env map[string]string
-	if password != "" {
-		env = map[string]string{"OPENCODE_SERVER_PASSWORD": password}
+	specCfg := cfg
+	specCfg.OpenCodeServerPassword = password
+	spec, _, err := substrate.ActorTemplateSpec(specCfg, name)
+	if err != nil {
+		panic(err)
 	}
-	return substrate.TemplateSpec{
-		Name:             name,
-		Image:            cfg.Substrate.ActorImage,
-		MemoryMB:         cfg.Substrate.ActorMemoryMB,
-		CPUMillis:        cfg.Substrate.ActorCPUMillis,
-		SnapshotFidelity: cfg.Substrate.SnapshotFidelity,
-		Env:              env,
-		MountTrustBundle: true,
-	}
+	return spec
 }
 
 type fakeSubstrate struct {
@@ -325,8 +319,10 @@ func fullDeps(password string) (Deps, *fakeSubstrate, *fakeCredentials, *fakePol
 
 // Makes deps look like a completed provision (for dry-run checks).
 func populate(cfg config.Config, sub *fakeSubstrate, creds *fakeCredentials, policy *fakePolicy, password string) {
-	sub.templates["tmpl-a"] = expectedSpec(cfg, "tmpl-a", password)
-	sub.templates["tmpl-b"] = expectedSpec(cfg, "tmpl-b", password)
+	for _, base := range []string{"tmpl-a", "tmpl-b"} {
+		spec := expectedSpec(cfg, base, password)
+		sub.templates[spec.Name] = spec
+	}
 	for _, ref := range neededRefs(cfg) {
 		creds.put(ref.Namespace, ref.Secret, ref.Key, "real-value")
 	}
@@ -364,16 +360,16 @@ func TestProvisionEnsuresDistinctTemplatesAndPlaceholders(t *testing.T) {
 
 	// One EnsureTemplate per distinct profile template, reported per profile.
 	require.Equal(t, []string{"ate"}, sub.atespaceSnapshot())
-	require.Equal(t, []string{"tmpl-a", "tmpl-b"}, sub.ensureSnapshot())
+	require.Equal(t, []string{expectedSpec(cfg, "tmpl-a", "actor-password").Name, expectedSpec(cfg, "tmpl-b", "actor-password").Name}, sub.ensureSnapshot())
 	require.Len(t, report.Templates, 3)
 	actions := map[string]string{}
 	for _, ts := range report.Templates {
 		actions[ts.Profile] = ts.Action
 		require.Equal(t, "created", ts.Action)
 	}
-	require.Equal(t, "tmpl-a", report.Templates[0].Name)
+	require.Equal(t, expectedSpec(cfg, "tmpl-a", "actor-password").Name, report.Templates[0].Name)
 
-	spec := sub.templates["tmpl-a"]
+	spec := sub.templates[expectedSpec(cfg, "tmpl-a", "actor-password").Name]
 	require.Equal(t, expectedSpec(cfg, "tmpl-a", "actor-password"), spec)
 	require.True(t, spec.MountTrustBundle)
 	require.Equal(t, "MEMORY", spec.SnapshotFidelity)
@@ -381,10 +377,17 @@ func TestProvisionEnsuresDistinctTemplatesAndPlaceholders(t *testing.T) {
 	require.Empty(t, spec.Args)
 	require.Equal(t, "actor-password", spec.Env["OPENCODE_SERVER_PASSWORD"])
 
-	// Git + model secrets are placeholder-only; one per distinct ref.
+	// Git secrets are optional and only reported; model secrets are
+	// placeholder-only, one per distinct ref.
 	require.Len(t, report.Secrets, 6)
-	require.Equal(t, 6, creds.writeCount())
+	require.Equal(t, 2, creds.writeCount())
+	gitMissing := 0
 	for _, s := range report.Secrets {
+		if s.Action == "missing" {
+			gitMissing++
+			require.False(t, s.Present)
+			continue
+		}
 		require.True(t, s.Present)
 		require.True(t, s.Placeholder)
 		require.Equal(t, "created", s.Action)
@@ -392,6 +395,7 @@ func TestProvisionEnsuresDistinctTemplatesAndPlaceholders(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, substrate.PlaceholderSecretValue, v)
 	}
+	require.Equal(t, 4, gitMissing, "every git credential is reported missing")
 
 	require.True(t, report.NamespacePolicy.Granted)
 	require.Equal(t, "granted-by-setup", report.NamespacePolicy.Action)
@@ -428,7 +432,7 @@ func TestProvisionEnsureAtespaceErrorIsCollected(t *testing.T) {
 	// The sweep continues so one report shows every failure.
 	require.Equal(t, []string{"ate"}, sub.atespaceSnapshot())
 	require.NotEmpty(t, sub.ensureSnapshot())
-	require.Equal(t, 6, creds.writeCount())
+	require.Equal(t, 2, creds.writeCount())
 	require.Empty(t, report.RuntimeID)
 	require.Contains(t, strings.Join(report.Warnings, "\n"), "registration skipped")
 }
@@ -445,7 +449,7 @@ func TestProvisionLeavesExistingSecretUntouched(t *testing.T) {
 	v, ok := creds.value(existing.Namespace, existing.Secret, existing.Key)
 	require.True(t, ok)
 	require.Equal(t, "real-pat", v, "a real secret is never overwritten")
-	require.Equal(t, 5, creds.writeCount())
+	require.Equal(t, 2, creds.writeCount())
 
 	status, found := secretStatus(report, existing.Secret)
 	require.True(t, found)
@@ -453,7 +457,7 @@ func TestProvisionLeavesExistingSecretUntouched(t *testing.T) {
 	require.Equal(t, "verified", status.Action)
 
 	// The template env carries the required password.
-	require.Equal(t, "actor-password", sub.templates["tmpl-a"].Env["OPENCODE_SERVER_PASSWORD"])
+	require.Equal(t, "actor-password", sub.templates[expectedSpec(cfg, "tmpl-a", "actor-password").Name].Env["OPENCODE_SERVER_PASSWORD"])
 }
 
 func TestProvisionDryRunPerformsZeroWrites(t *testing.T) {
@@ -549,7 +553,7 @@ func TestProvisionRejectsNonDigestActorImage(t *testing.T) {
 		// Template operations are skipped, but the rest of the sweep still runs
 		// so the report shows secrets and policy state too.
 		require.Empty(t, sub.ensureSnapshot())
-		require.Equal(t, 6, creds.writeCount())
+		require.Equal(t, 2, creds.writeCount())
 		require.Equal(t, 1, policy.ensureCount())
 		regN, _ := mc.counts()
 		require.Zero(t, regN, "a runtime is never registered after a hard failure")
@@ -583,7 +587,7 @@ func TestProvisionValidatesResourceAndFidelityInputs(t *testing.T) {
 			report, err := Provision(context.Background(), deps, cfg, false)
 			require.ErrorContains(t, err, tc.field)
 			// The sweep continues even though a client input is invalid.
-			require.Equal(t, 6, creds.writeCount())
+			require.Equal(t, 2, creds.writeCount())
 			require.Equal(t, 1, policy.ensureCount())
 			require.Len(t, report.Secrets, 6)
 			require.Equal(t, "granted-by-setup", report.NamespacePolicy.Action)
@@ -600,7 +604,7 @@ func TestProvisionDryRunReportsTemplateDrift(t *testing.T) {
 
 	drifted := expectedSpec(cfg, "tmpl-a", "")
 	drifted.MemoryMB = 1024
-	sub.templates["tmpl-a"] = drifted
+	sub.templates[expectedSpec(cfg, "tmpl-a", "").Name] = drifted
 
 	report, err := Provision(context.Background(), deps, cfg, true)
 	require.ErrorContains(t, err, "drifted")
@@ -632,7 +636,7 @@ func TestProvisionNilGetenvUsesProcessEnv(t *testing.T) {
 
 	_, err := Provision(context.Background(), deps, cfg, false)
 	require.NoError(t, err)
-	require.Equal(t, "env-password", sub.templates["tmpl-a"].Env["OPENCODE_SERVER_PASSWORD"])
+	require.Equal(t, "env-password", sub.templates[expectedSpec(cfg, "tmpl-a", "env-password").Name].Env["OPENCODE_SERVER_PASSWORD"])
 }
 
 func TestProvisionReportsAlreadyGrantedNamespacePolicy(t *testing.T) {
@@ -670,7 +674,7 @@ func TestProvisionDryRunMissingSecretKeyKeepsSentinel(t *testing.T) {
 	cfg := setupConfig()
 	deps, sub, creds, policy, _ := fullDeps("")
 	populate(cfg, sub, creds, policy, "")
-	ref := substrate.GitCredentialRef("creds", "alpha", "github.com")
+	ref := substrate.ModelCredentialRef("creds", "alpha")
 	creds.put(ref.Namespace, ref.Secret, "other-key", "real-value")
 	creds.mu.Lock()
 	delete(creds.data, creds.key(ref.Namespace, ref.Secret, ref.Key))
@@ -685,12 +689,11 @@ func TestProvisionDryRunMissingSecretKeyKeepsSentinel(t *testing.T) {
 	require.False(t, status.Present)
 	require.Equal(t, "missing", status.Action)
 }
-
 func TestProvisionAddsMissingSecretKeyWithoutOverwriting(t *testing.T) {
 	cfg := setupConfig()
 	deps, sub, creds, policy, _ := fullDeps("actor-password")
 	populate(cfg, sub, creds, policy, "")
-	ref := substrate.GitCredentialRef("creds", "alpha", "github.com")
+	ref := substrate.ModelCredentialRef("creds", "alpha")
 	creds.put(ref.Namespace, ref.Secret, "other-key", "real-value")
 	creds.mu.Lock()
 	delete(creds.data, creds.key(ref.Namespace, ref.Secret, ref.Key))
@@ -806,7 +809,7 @@ func TestProvisionRequiresServerPassword(t *testing.T) {
 		} else {
 			require.NotEmpty(t, sub.ensureSnapshot())
 		}
-		wantWrites := 6
+		wantWrites := 2
 		if dryRun {
 			wantWrites = 0
 		}
@@ -822,7 +825,7 @@ func TestProvisionRequiresServerPassword(t *testing.T) {
 func TestProvisionPlaceholderDoesNotClobberConcurrentCredential(t *testing.T) {
 	cfg := setupConfig()
 	deps, _, creds, _, _ := fullDeps("actor-password")
-	ref := substrate.GitCredentialRef("creds", "alpha", "github.com")
+	ref := substrate.ModelCredentialRef("creds", "alpha")
 	creds.raceWrite = func(ns, name, key string) {
 		creds.mu.Lock()
 		defer creds.mu.Unlock()

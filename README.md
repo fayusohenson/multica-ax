@@ -20,7 +20,7 @@ OpenCode V2 is the current provider.
 ## Five-minute path
 
 Prerequisites: a Kubernetes cluster (step 1 installs Substrate), a Multica workspace with
-a daemon token and workspace ID, and an actor image published by digest.
+a Multica user token and workspace ID, and an actor image published by digest.
 
 1. **Install Substrate** (cluster-admin; see the
    [Substrate quickstart](https://github.com/agent-substrate/substrate)). Run this from the
@@ -148,7 +148,7 @@ for the server/token/workspace/bridge name, `MAX_CONCURRENCY` (legacy, unprefixe
 | Variable | Role |
 |---|---|
 | `MULTICA_SERVER_URL` | Multica server base URL |
-| `MULTICA_TOKEN` | Workspace daemon token |
+| `MULTICA_TOKEN` | Multica user token (the PAT a user generates in Multica) |
 | `MULTICA_WORKSPACE_ID` | Workspace the runtime registers into |
 | `MULTICA_BRIDGE_NAME` | Runtime display name (default `Multica Substrate`) |
 | `MAX_CONCURRENCY` | Concurrent runs (default 3; no cap — size the worker pool for it, see deploy/README) |
@@ -182,27 +182,61 @@ Provider profiles and agent bindings live in the same JSON config:
   "provider_profiles": {
     "opencode-default": {
       "actor_template": "multica-opencode",
-      "model": "anthropic/claude-sonnet-4-5",
-      "model_provider": "anthropic",
+      "model": "litellm/z-ai/glm-5.3-flash",
+      "model_provider": "litellm.internal",
+      "mcp_hosts": ["mcp.example.com"],
       "agents": ["build"]
     }
   },
-  "agent_bindings": { "<multica-agent-uuid>": { "profile": "opencode-default" } },
+  "agent_bindings": {
+    "<multica-agent-uuid>": {
+      "profile": "opencode-default",
+      "credentials": [{ "host": "api.example.com" }]
+    }
+  },
   "default_profile": "opencode-default"
 }
 ```
 
 - Multica agents bind to the runtime with `multica agent update <agent-id>
   --runtime-id <runtime-id>`; unlisted agents use `default_profile`.
-- A profile may set `git_hosts` (default `github.com` and `api.github.com`); the
-  bridge registers git credential egress for those hosts.
+- `model` is an OpenCode model reference: `provider/id[#variant]`, split on the
+  FIRST slash. For a custom model gateway (`model_provider` set to a hostname),
+  the bridge projects an OpenCode provider config into the actor template with
+  that provider key, `https://<host>/v1` as the base URL, and `id` as the
+  upstream's canonical model name (slashes are legal; the key is sent
+  verbatim). Built-in providers (`anthropic`, `google`, …) need no projection:
+  the actor image already carries their placeholder credential env.
+- The bridge reports the profiles' models to Multica's model catalog, so the
+  agent form's Model picker lists them; a per-agent model chosen there (the
+  claim's `agent.model`) overrides the profile's model for that run.
+- A profile may set `git_hosts` (default `github.com` and `api.github.com`);
+  the bridge registers git credential egress for those hosts. A git credential
+  is optional: when its Secret is absent or still the setup placeholder, the
+  egress rule is skipped and public repositories clone anonymously.
+- `mcp_hosts` allowlists the hostnames of remote MCP servers an agent may
+  configure; `mcp_local: true` additionally allows local (command) servers in
+  the sandbox (off by default). Agent-configured servers outside the allowlist
+  are dropped and named in the run's prompt notices.
+- Per-agent `credentials` in a binding declare egress credentials scoped to
+  that agent only (deterministic Secrets under
+  `multica-agent-cred-<agent-id>-<host>`, key `token`; value follows the
+  prefix — raw key for `Bearer `, `base64("user:pat")` for `Basic `). They are
+  the supported way to give one agent a credential the profile's other agents
+  never see; the bridge rejects agent `custom_env`/`custom_args` outright —
+  env is fixed at actor-server start, and secret-bearing env would enter the
+  sandbox.
 - The profile records a fingerprint in the journal; a profile change triggers a fresh
   actor rather than resuming a mismatched one.
 - The bridge links agents to profiles; it never creates or edits remote resources.
-- `setup` is idempotent. It creates the ActorTemplates from the profile config, patches
-  the atespace→namespace policy, creates the placeholder Secrets, and then registers,
-  printing `runtime_id`. Egress policies are per-actor and are applied by the bridge
-  when a run starts, not by `setup`.
+- `setup` is idempotent. It creates the ActorTemplates from the profile config,
+  patches the atespace→namespace policy, creates the placeholder Secrets for
+  the required credentials, and then registers, printing `runtime_id`. Actor
+  templates carry a version suffix derived from every template input, so a
+  config change selects a fresh immutable template instead of drifting into a
+  dead end; old templates become unreferenced and can be removed manually.
+  Egress policies are per-actor and are applied by the bridge when a run
+  starts, not by `setup`.
 - A profile selects the agent provider. OpenCode V2 is the current implementation; the
   profile and template names are conventions, not requirements.
 
@@ -217,6 +251,10 @@ template-level `OPENCODE_SERVER_PASSWORD` for the actor's own agent server. The
 bridge refuses to start without it, and `setup` fails with an explicit error
 when it is unset, because the actor agent server would otherwise run
 unauthenticated — so scope it to the deployment and rotate it with the template.
+Agent-configured skills and MCP servers are materialized into the actor
+workspace per run; their network access stays bounded by the egress policy
+(remote MCP hosts must be allowlisted in the profile), and no agent-supplied
+value is ever treated as a credential.
 
 ## Limitations
 

@@ -38,6 +38,10 @@ const (
 	EventToolResult EventKind = "tool_result"
 	// EventMessagePart is a completed assistant text part.
 	EventMessagePart EventKind = "message_part"
+	// EventThinking is a completed assistant reasoning part. It posts as its
+	// own "thinking" transcript type (the shape Multica's own daemon posts)
+	// and never joins the final text: thinking is not the answer.
+	EventThinking EventKind = "thinking"
 	// EventTurnEnd is the terminal event of a successful turn.
 	EventTurnEnd EventKind = "turn_end"
 	// EventError is a terminal run error reported by the provider.
@@ -70,6 +74,16 @@ type Event struct {
 	// (session.execution.interrupted) rather than a run failure. The reason is
 	// one of user, shutdown, superseded, inactivity.
 	Cancelled bool
+	// Tool is the tool name for tool events (from session.tool.input.started,
+	// the only durable OpenCode event that names the tool). Empty when the
+	// provider could not observe it.
+	Tool string
+	// CallID is the provider tool-call identity, so a transcript consumer can
+	// pair tool_use with its tool_result (Multica's own daemon posts the same
+	// pairing on its TaskMessageData).
+	CallID string
+	// Input is the decoded tool-call input object for EventToolCall.
+	Input any
 }
 
 // FileRef is one file a tool produced, referenced by its provider URI.
@@ -137,6 +151,12 @@ type Session interface {
 
 	// FileContent reads one file relative to the session workdir.
 	FileContent(ctx context.Context, path string) ([]byte, error)
+
+	// WriteFile writes one file relative to the session workdir, creating
+	// parent directories. It materializes per-run agent configuration
+	// (skills, MCP servers) into the actor workspace. ErrFileUnavailable is
+	// never returned: a write creates what it needs.
+	WriteFile(ctx context.Context, path string, data []byte) error
 
 	// Close disposes the provider-side session handle. It is non-destructive:
 	// the actor is suspended/resumed by the orchestrator.

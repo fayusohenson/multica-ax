@@ -21,9 +21,11 @@ import (
 	"github.com/fayusohenson/multica-substrate/internal/journal"
 )
 
-// Provider is the runtime provider constant this client registers as. It must
-// match the server's notion of a managed cloud runtime.
-const Provider = "qoder_cloud"
+// Provider is the runtime provider constant this client registers as. It is
+// deliberately harness-agnostic: one bridge identity that may later serve
+// more than one agent backend. It must be a unique string Multica keys
+// runtimes on (workspace_id, daemon_id, provider).
+const Provider = "multica_substrate"
 
 // HeartbeatInterval is how often the client heartbeats while alive. Exposed as
 // a package var so tests can shorten it.
@@ -89,6 +91,22 @@ type Task struct {
 
 	AgentInstructions string
 
+	// AgentModel is the agent's per-agent model reference (OpenCode
+	// provider/id[#variant]) from the claim payload, when set. The
+	// orchestrator prefers it over the profile's model.
+	AgentModel string
+
+	// AgentSkills and AgentSkillRefs carry the agent's Multica skills:
+	// inline bundles (content included) and hash-only refs the bridge
+	// resolves by download. CustomEnv/CustomArgs/MCPConfig carry the rest of
+	// the agent's per-agent configuration; env and args are rejected at
+	// claim time, MCP is honored through the profile's egress allowlist.
+	AgentSkills     []Skill
+	AgentSkillRefs  []SkillRef
+	AgentCustomEnv  map[string]string
+	AgentCustomArgs []string
+	AgentMCPConfig  json.RawMessage
+
 	TriggerCommentID      string
 	TriggerCommentContent string
 	TriggerAuthorName     string
@@ -103,6 +121,44 @@ type Task struct {
 type Comment struct {
 	AuthorName string
 	Content    string
+}
+
+// Skill is one Multica skill bundle (server/internal/service AgentSkillData).
+// Content is the SKILL.md body; Files are supporting files.
+type Skill struct {
+	ID          string
+	Source      string
+	Name        string
+	Description string
+	Hash        string
+	SizeBytes   int64
+	Content     string
+	Files       []SkillFile
+}
+
+// SkillFile is one supporting file inside a skill bundle.
+type SkillFile struct {
+	Path    string
+	Content string
+	SHA256  string
+}
+
+// SkillRef is a hash-only skill reference the bridge resolves by download
+// (server AgentSkillRefData).
+type SkillRef struct {
+	ID        string
+	Source    string
+	Name      string
+	Hash      string
+	SizeBytes int64
+	Files     []SkillFileRef
+}
+
+// SkillFileRef is one file of a referenced skill: path and digest only; the
+// content arrives with the resolved bundle.
+type SkillFileRef struct {
+	Path   string
+	SHA256 string
 }
 
 // AttachmentRef references one attachment's metadata. NeedsMetadata is set on
@@ -210,9 +266,21 @@ type Client interface {
 	// credential and returns the attachment ID; an empty ID is an error.
 	UploadAttachment(ctx context.Context, task Task, name string, data []byte) (attachmentID string, err error)
 
-	Heartbeat(ctx context.Context) error
+	// Heartbeat heartbeats the runtime and returns the ack (pending
+	// model-list requests, runtime-gone signal).
+	Heartbeat(ctx context.Context) (HeartbeatAck, error)
 
-	// WorkspaceReadable verifies the workspace PAT can read the workspace
+	// RuntimeID is the registered runtime's ID, empty before registration.
+	RuntimeID() string
+
+	// ReportModelList answers a pending model-catalog request with the
+	// runtime's profile-backed models.
+	ReportModelList(ctx context.Context, runtimeID, requestID string, models []ModelEntry, supported bool, errMsg string) error
+
+	// ResolveSkillBundle downloads one skill bundle referenced by a claim.
+	ResolveSkillBundle(ctx context.Context, task Task, ref SkillRef) (Skill, error)
+
+	// WorkspaceReadable verifies the Multica user token can read the workspace
 	// member list (GET /api/working-agents). It discards a bounded response
 	// body and never echoes the body or URL in an error.
 	WorkspaceReadable(ctx context.Context) error
@@ -261,8 +329,14 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 		PriorSessionID string `json:"prior_session_id"`
 
 		Agent *struct {
-			ID           string `json:"id"`
-			Instructions string `json:"instructions"`
+			ID           string            `json:"id"`
+			Instructions string            `json:"instructions"`
+			Model        string            `json:"model"`
+			Skills       []skillWire       `json:"skills"`
+			SkillRefs    []skillRefWire    `json:"skill_refs"`
+			CustomEnv    map[string]string `json:"custom_env"`
+			CustomArgs   []string          `json:"custom_args"`
+			McpConfig    json.RawMessage   `json:"mcp_config"`
 		} `json:"agent"`
 
 		TriggerCommentID      string `json:"trigger_comment_id"`
@@ -312,6 +386,23 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 	if p.Agent != nil {
 		t.AgentID = p.Agent.ID
 		t.AgentInstructions = p.Agent.Instructions
+		t.AgentModel = strings.TrimSpace(p.Agent.Model)
+		t.AgentSkills = decodeSkills(p.Agent.Skills)
+		t.AgentSkillRefs = decodeSkillRefs(p.Agent.SkillRefs)
+		t.AgentCustomEnv = p.Agent.CustomEnv
+		t.AgentCustomArgs = p.Agent.CustomArgs
+		t.AgentMCPConfig = json.RawMessage(strings.TrimSpace(string(p.Agent.McpConfig)))
+		if len(t.AgentCustomEnv) > 0 || len(t.AgentCustomArgs) > 0 {
+			// Explicit, not silent: the runtime cannot inject agent
+			// environment or CLI arguments (env is fixed at actor-server
+			// start; a CLI launch is not part of the bridge's design, and
+			// secret-bearing env would enter the sandbox, breaking the
+			// no-secrets-in-the-actor model). Operators declare credentials
+			// as egress rules in the agent's binding instead.
+			return t, fmt.Errorf("%w: agent %q carries custom_env/custom_args; "+
+				"this runtime does not inject agent environment or CLI arguments - "+
+				"declare credentials as egress rules in the agent binding", errClaimRejected, p.Agent.ID)
+		}
 	}
 	for _, a := range p.ChatMessageAttachment {
 		t.Attachments = append(t.Attachments, AttachmentRef{
@@ -355,7 +446,7 @@ func taskKind(t Task) string {
 // header and let the bridge deliver the delegation comment and evaluation
 // (R23). The grammar and the delivery instructions are identical to the
 // upstream bridge note; the provider name is the only substitution.
-const leaderBridgeNote = "Squad leader on OpenCode Cloud Agents: this session has no Multica CLI. " +
+const leaderBridgeNote = "Squad leader on the Multica Substrate bridge: this session has no Multica CLI. " +
 	"Never run `multica` commands; the bridge performs the delegation comment and the " +
 	"evaluation record from the Squad Operating Protocol for you. Do not change code or " +
 	"open pull requests. End your turn with a final message in exactly this form:\n\n" +
@@ -468,7 +559,7 @@ func ComposePrompt(t Task) string {
 var ErrRevisionMarkerRequired = errors.New("multica: revision marker required")
 
 // ErrTaskCredentialRequired is returned when a task-scoped operation is called
-// with an empty task token (never fall back to the workspace PAT).
+// with an empty task token (never fall back to the user token).
 var ErrTaskCredentialRequired = errors.New("multica: task credential required")
 
 // ErrAttachmentOversize is returned when an attachment exceeds maxAttachmentBytes.

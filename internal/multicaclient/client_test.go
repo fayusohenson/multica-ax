@@ -971,7 +971,7 @@ func TestHeartbeatSendsRuntimeID(t *testing.T) {
 	c := New(testConfig(fx.url()), http.DefaultClient)
 	cli := c.(*client)
 	cli.runtimeID = "rt-123"
-	if err := c.Heartbeat(context.Background()); err != nil {
+	if _, err := c.Heartbeat(context.Background()); err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}
 	fx.mu.Lock()

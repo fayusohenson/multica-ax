@@ -31,11 +31,34 @@ type Profile struct {
 	// "x-goog-api-key", both with no prefix.
 	ModelAuthHeader string `json:"model_auth_header,omitempty"`
 	ModelAuthPrefix string `json:"model_auth_prefix,omitempty"`
+
+	// MCPHosts allowlists the hostnames of remote MCP servers an agent may
+	// configure. The egress rule for each host is injected per actor, so an
+	// agent-configured server can only reach an operator-allowlisted host;
+	// anything else is dropped (and reported) at claim time.
+	MCPHosts []string `json:"mcp_hosts,omitempty"`
+	// MCPLocal allows agent-configured local (command) MCP servers to run in
+	// the actor sandbox. Off by default: a local server executes arbitrary
+	// commands, so it is an explicit operator opt-in.
+	MCPLocal bool `json:"mcp_local,omitempty"`
+}
+
+// HostCredential is one operator-declared egress credential: the header the
+// gateway replaces on requests to Host. An empty Header defaults to
+// "Authorization" with the "Bearer " prefix.
+type HostCredential struct {
+	Host   string `json:"host"`
+	Header string `json:"header,omitempty"`
+	Prefix string `json:"prefix,omitempty"`
 }
 
 // Binding maps a Multica agent ID to a profile name.
 type Binding struct {
 	Profile string `json:"profile"`
+	// Credentials are agent-scoped egress credentials: they apply only to
+	// runs of this agent, whatever profile it resolves to. Each maps one
+	// hostname to a deterministic Secret (substrate.AgentCredentialRef).
+	Credentials []HostCredential `json:"credentials,omitempty"`
 }
 
 // Config is the top-level runtime configuration.
@@ -72,7 +95,7 @@ type Config struct {
 		PostgresURL string `json:"postgres_url"`
 	} `json:"journal"`
 	// OpenCodeServerPassword is the shared OpenCode Basic-auth password
-	// (OPENCODE_SERVER_PASSWORD). Like the daemon token it comes from the
+	// (OPENCODE_SERVER_PASSWORD). Like the Multica user token it comes from the
 	// environment only; it is carried here so a reload can report password
 	// rotation as restart-required instead of silently keeping the old value.
 	OpenCodeServerPassword string             `json:"-"`
@@ -289,7 +312,7 @@ func applyFile(cfg *Config, data []byte) error {
 
 	// Secrets never belong in the JSON config file: it is commonly a
 	// ConfigMap (world-readable to the namespace) and is logged/validated by
-	// tooling. The daemon token and the journal DSN come from the environment
+	// tooling. The Multica user token and the journal DSN come from the environment
 	// (backed by a Kubernetes Secret) so they cannot be committed or rendered.
 	if fc.Multica != nil && fc.Multica.Token != nil {
 		return errors.New("multica.token is not allowed in the config file; set MULTICA_TOKEN in the environment")
@@ -379,7 +402,7 @@ func (c Config) validate() error {
 	if c.Multica.ServerURL == "" {
 		return errors.New("missing required field MULTICA_SERVER_URL")
 	}
-	// The daemon token is sent as a bearer credential to this URL; plaintext
+	// The Multica user token is sent as a bearer credential to this URL; plaintext
 	// transport is only acceptable for loopback destinations (same rule as the
 	// substrate adapter). An empty host ("https://") is equally unusable.
 	u, err := url.Parse(c.Multica.ServerURL)
@@ -460,6 +483,20 @@ func (c Config) validate() error {
 	for agentID, b := range c.Bindings {
 		if _, ok := c.Profiles[b.Profile]; !ok {
 			return fmt.Errorf("agent_bindings: agent %q bound to unknown profile %q", agentID, b.Profile)
+		}
+		for i, cred := range b.Credentials {
+			if strings.TrimSpace(cred.Host) == "" {
+				return fmt.Errorf("agent_bindings: agent %q credential %d has no host", agentID, i)
+			}
+		}
+	}
+	// MCP allowlist inputs are validated here so a typo fails at load instead
+	// of silently dropping every agent-configured server at claim time.
+	for name, p := range c.Profiles {
+		for i, host := range p.MCPHosts {
+			if strings.TrimSpace(host) == "" {
+				return fmt.Errorf("provider_profiles: profile %q mcp_hosts entry %d is empty", name, i)
+			}
 		}
 	}
 	return nil

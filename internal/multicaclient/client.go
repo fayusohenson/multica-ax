@@ -130,8 +130,8 @@ func IsAccessLost(err error) bool {
 		ae.Status == http.StatusNotFound
 }
 
-// do performs a request with an explicit token (empty means "use the workspace
-// PAT"). It never includes remote bodies/URLs in error text. Non-2xx responses
+// do performs a request with an explicit token (empty means "use the Multica
+// user token"). It never includes remote bodies/URLs in error text. Non-2xx responses
 // are returned as *APIError.
 func (c *client) do(ctx context.Context, method, path, token string, body any, out any) error {
 	var r io.Reader
@@ -385,7 +385,7 @@ func (c *client) CancelAck(ctx context.Context, task Task) error {
 	return c.taskDo(ctx, task, "/cancel-ack", map[string]any{}, nil)
 }
 
-// taskDo performs a /api/daemon/tasks/{id}... call using the workspace PAT
+// taskDo performs a /api/daemon/tasks/{id}... call using the Multica user token
 // (daemon-control surface), NOT the task token.
 func (c *client) taskDo(ctx context.Context, task Task, suffix string, body, out any) error {
 	return c.do(ctx, http.MethodPost, "/api/daemon/tasks/"+url.PathEscape(task.TaskID)+suffix, "", body, out)
@@ -602,14 +602,34 @@ func isLoopback(host string) bool {
 	return false
 }
 
-func (c *client) Heartbeat(ctx context.Context) error {
-	if c.runtimeID == "" {
-		return errors.New("multica: not registered")
-	}
-	return c.do(ctx, http.MethodPost, "/api/daemon/heartbeat", "", map[string]string{"runtime_id": c.runtimeID}, nil)
+// HeartbeatAck is the heartbeat response. Only the fields the runtime acts on
+// are decoded; the server may send more.
+type HeartbeatAck struct {
+	// PendingModelList is a pending model-catalog request: the runtime must
+	// answer it via ReportModelList promptly (the server times a request
+	// out 30s after creation).
+	PendingModelList *struct {
+		ID string `json:"id"`
+	} `json:"pending_model_list"`
+	// RuntimeGone reports the runtime row no longer exists server-side.
+	RuntimeGone bool `json:"runtime_gone"`
 }
 
-// WorkspaceReadable verifies the workspace PAT can read the workspace member list; the response body is discarded with a 1 MiB bound and never echoed in errors.
+func (c *client) Heartbeat(ctx context.Context) (HeartbeatAck, error) {
+	if c.runtimeID == "" {
+		return HeartbeatAck{}, errors.New("multica: not registered")
+	}
+	var ack HeartbeatAck
+	err := c.do(ctx, http.MethodPost, "/api/daemon/heartbeat", "", map[string]any{
+		"runtime_id": c.runtimeID,
+	}, &ack)
+	return ack, err
+}
+
+// runtimeID exposes the registered runtime ID (empty before registration).
+func (c *client) RuntimeID() string { return c.runtimeID }
+
+// WorkspaceReadable verifies the Multica user token can read the workspace member list; the response body is discarded with a 1 MiB bound and never echoed in errors.
 func (c *client) WorkspaceReadable(ctx context.Context) error {
 	const path = "/api/working-agents"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
@@ -629,7 +649,7 @@ func (c *client) WorkspaceReadable(ctx context.Context) error {
 	return nil
 }
 
-// UploadAttachment uploads one delivered artifact as multipart/form-data with the task-scoped credential (never the workspace PAT); the server attaches it to the task's reply.
+// UploadAttachment uploads one delivered artifact as multipart/form-data with the task-scoped credential (never the user token); the server attaches it to the task's reply.
 func (c *client) UploadAttachment(ctx context.Context, task Task, name string, data []byte) (string, error) {
 	if task.AuthToken == "" {
 		return "", ErrTaskCredentialRequired

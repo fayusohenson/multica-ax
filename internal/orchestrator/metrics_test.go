@@ -366,7 +366,7 @@ func TestReloadConfig_SwapsProfilesAndBindings(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecSubstrate())
 
-	name, profile, err := orch.resolveProfile("agent-1")
+	name, profile, _, _, err := orch.resolveProfile("agent-1")
 	require.NoError(t, err)
 	require.Equal(t, "default", name)
 	require.Equal(t, "model-a", profile.Model)
@@ -380,12 +380,12 @@ func TestReloadConfig_SwapsProfilesAndBindings(t *testing.T) {
 	next.Bindings = map[string]config.Binding{"agent-2": {Profile: "default"}}
 	orch.ReloadConfig(next)
 
-	name, profile, err = orch.resolveProfile("agent-1")
+	name, profile, _, _, err = orch.resolveProfile("agent-1")
 	require.NoError(t, err)
 	require.Equal(t, "fast", name)
 	require.Equal(t, "model-b", profile.Model)
 
-	name, profile, err = orch.resolveProfile("agent-2")
+	name, profile, _, _, err = orch.resolveProfile("agent-2")
 	require.NoError(t, err)
 	require.Equal(t, "default", name)
 	require.Equal(t, "model-a", profile.Model)
@@ -415,7 +415,7 @@ func TestReloadConfig_RaceFreeConcurrentReaders(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 200 {
-				name, p, err := orch.resolveProfile("agent-1")
+				name, p, _, _, err := orch.resolveProfile("agent-1")
 				if err != nil {
 					errs <- err
 					return

@@ -16,6 +16,15 @@ import (
 const (
 	// EventTextEnded is a completed assistant text part.
 	EventTextEnded = "session.text.ended"
+	// EventReasoningEnded is a completed assistant reasoning part. Durable in
+	// the pinned OpenCode V2 release; it is the thinking trace the transcript
+	// posts as a "thinking" message.
+	EventReasoningEnded = "session.reasoning.ended"
+	// EventToolInputStarted opens a tool invocation and is the only durable
+	// event that carries the tool NAME. The session remembers name by call id
+	// so the later called/succeeded/failed transcripts can carry it, exactly
+	// like Multica's own daemon tool messages.
+	EventToolInputStarted = "session.tool.input.started"
 	// EventToolCalled starts a tool invocation. It carries the tool-call ID and
 	// input, but not the tool name.
 	EventToolCalled = "session.tool.called"
@@ -90,6 +99,17 @@ func mapEnvelope(sseType string, envelope eventEnvelope) (provider.Event, bool, 
 		event.Text = data.Text
 		return event, true, nil
 
+	case EventReasoningEnded:
+		var data struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(envelope.Data, &data); err != nil {
+			return provider.Event{}, false, err
+		}
+		event.Kind = provider.EventThinking
+		event.Text = data.Text
+		return event, true, nil
+
 	case EventToolCalled:
 		var data struct {
 			ID    string          `json:"id"`
@@ -99,11 +119,20 @@ func mapEnvelope(sseType string, envelope eventEnvelope) (provider.Event, bool, 
 			return provider.Event{}, false, err
 		}
 		event.Kind = provider.EventToolCall
-		event.Text = strings.TrimSpace(data.ID + " " + compactJSON(data.Input))
+		event.CallID = data.ID
+		// The structured input rides along (Multica's own daemon posts the
+		// decoded map on tool_use); the compact JSON stays as the
+		// human-readable fallback for consumers that render text only.
+		var input map[string]any
+		if len(data.Input) > 0 && json.Unmarshal(data.Input, &input) == nil {
+			event.Input = input
+		}
+		event.Text = compactJSON(data.Input)
 		return event, true, nil
 
 	case EventToolSuccess:
 		var data struct {
+			ID      string `json:"id"`
 			Content []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -133,6 +162,7 @@ func mapEnvelope(sseType string, envelope eventEnvelope) (provider.Event, bool, 
 			}
 		}
 		event.Kind = provider.EventToolResult
+		event.CallID = data.ID
 		event.Files = files
 		event.Text = text.String()
 		// The compact JSON fallback exists only for a result with no text
@@ -144,6 +174,7 @@ func mapEnvelope(sseType string, envelope eventEnvelope) (provider.Event, bool, 
 
 	case EventToolFailed, EventExecutionFailed:
 		var data struct {
+			ID    string `json:"id"`
 			Error struct {
 				Message string `json:"message"`
 			} `json:"error"`
@@ -155,6 +186,7 @@ func mapEnvelope(sseType string, envelope eventEnvelope) (provider.Event, bool, 
 		// result, a turn failure is a terminal run error.
 		if sseType == EventToolFailed {
 			event.Kind = provider.EventToolResult
+			event.CallID = data.ID
 		} else {
 			event.Kind = provider.EventError
 		}

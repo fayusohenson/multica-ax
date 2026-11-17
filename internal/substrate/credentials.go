@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -272,18 +274,28 @@ func ModelAuthHeader(p config.Profile) (header, prefix string) {
 	return header, prefix
 }
 
+// AgentCred is one agent-scoped credential rule: the header to replace on
+// requests to the host and the Secret the value comes from.
+type AgentCred struct {
+	Header string
+	Prefix string
+	Ref    CredentialRef
+}
+
 // DefaultEgressRules builds the egress rule set for a profile: one https rule
 // per git host (prefix "Basic "), one for the model provider endpoint (header
-// and prefix from ModelAuthHeader), and one for the Multica server host (prefix
-// "Bearer "). The Multica server hostname is passed explicitly (it lives on the
+// and prefix from ModelAuthHeader), one for the Multica server host (prefix
+// "Bearer "), one per agent-scoped credential host, and one per allowlisted
+// MCP host. The Multica server hostname is passed explicitly (it lives on the
 // Config, not the Profile). All credential URIs are
 // ate-secret://k8s.io/default/<namespace>/<secret>/<key>. No cleartext http
 // rules are emitted.
 //
 // It returns the rules plus a slice of human-readable warnings describing
-// configured inputs that produced no rule (a git host with no credential, or an
-// unrecognized model provider with no dot).
-func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map[string]CredentialRef, modelCred, multicaCred CredentialRef) (rules []EgressRule, warnings []string) {
+// configured inputs that produced no rule (a git host with no credential, an
+// unrecognized model provider with no dot, or an empty agent credential
+// host).
+func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map[string]CredentialRef, modelCred, multicaCred CredentialRef, agentCreds map[string]AgentCred, mcpHosts []string) (rules []EgressRule, warnings []string) {
 	for _, host := range p.GitHosts {
 		ref, ok := gitCreds[host]
 		if !ok {
@@ -317,6 +329,36 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 			Prefix:        "Bearer ",
 			CredentialURI: credentialURI(multicaCred),
 		})
+	}
+
+	for _, host := range slices.Sorted(maps.Keys(agentCreds)) {
+		cred := agentCreds[host]
+		if cred.Ref == (CredentialRef{}) {
+			warnings = append(warnings, fmt.Sprintf("agent credential for host %q has no Secret; skipping egress rule", host))
+			continue
+		}
+		if cred.Header == "" {
+			cred.Header = "Authorization"
+			if cred.Prefix == "" {
+				cred.Prefix = "Bearer "
+			}
+		}
+		rules = append(rules, EgressRule{
+			Hostnames:     []string{host},
+			Header:        cred.Header,
+			Prefix:        cred.Prefix,
+			CredentialURI: credentialURI(cred.Ref),
+		})
+	}
+
+	// MCP allowlist hosts: reachable, no credential attached. Auth for such a
+	// host comes from an agent-scoped credential rule above.
+	for _, host := range mcpHosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" {
+			continue
+		}
+		rules = append(rules, EgressRule{Hostnames: []string{host}})
 	}
 
 	return rules, warnings

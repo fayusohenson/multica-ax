@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -166,9 +167,14 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 	if password == "" {
 		addErr("OPENCODE_SERVER_PASSWORD must be set: the actor agent server would run without authentication")
 	}
+	// The template env (and therefore the versioned template name) hashes the
+	// resolved password, so a rotation selects a fresh template.
+	cfg.OpenCodeServerPassword = password
 
 	// One TemplateSpec per distinct ActorTemplate; shared templates are
-	// ensured once and reported once per profile.
+	// ensured once and reported once per profile. The spec name carries the
+	// version suffix (a hash of every template input), so a config change
+	// selects a fresh immutable template instead of drifting into a dead end.
 	var templateNames []string
 	var templateRows []TemplateStatus
 	specs := map[string]substrate.TemplateSpec{}
@@ -179,18 +185,18 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 			continue
 		}
 		if _, ok := specs[templateName]; !ok {
-			specs[templateName] = substrate.TemplateSpec{
-				Name:             templateName,
-				Image:            image,
-				MemoryMB:         cfg.Substrate.ActorMemoryMB,
-				CPUMillis:        cfg.Substrate.ActorCPUMillis,
-				SnapshotFidelity: cfg.Substrate.SnapshotFidelity,
-				MountTrustBundle: true,
-				Env:              templateEnv(password),
+			spec, specWarnings, err := substrate.ActorTemplateSpec(cfg, templateName)
+			if err != nil {
+				addErr("profile %q: %v", profileName, err)
+				continue
 			}
+			for _, warning := range specWarnings {
+				addWarning("%s", warning)
+			}
+			specs[templateName] = spec
 			templateNames = append(templateNames, templateName)
 		}
-		templateRows = append(templateRows, TemplateStatus{Name: templateName, Profile: profileName})
+		templateRows = append(templateRows, TemplateStatus{Name: specs[templateName].Name, Profile: profileName})
 	}
 
 	templateActions := map[string]string{}
@@ -198,13 +204,13 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 		for _, templateName := range templateNames {
 			spec := specs[templateName]
 			action := provisionTemplate(ctx, deps.Substrate, spec, dryRun, &report, addErr, addWarning, logger)
-			templateActions[templateName] = action
+			templateActions[spec.Name] = action
 		}
 	} else {
 		// The image is a precondition for every template operation, but the rest
 		// of the sweep still runs so one report shows all failures.
 		for _, templateName := range templateNames {
-			templateActions[templateName] = "missing"
+			templateActions[specs[templateName].Name] = "missing"
 			addWarning("actor template %q was not checked because substrate.actor_image is invalid", templateName)
 		}
 	}
@@ -216,13 +222,20 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 	report.Templates = templateRows
 
 	// Deterministic credential refs cover every git host and known model
-	// provider. The per-actor Multica task-token Secret is created by the
-	// runtime at run start, not by setup.
-	refs := map[secretID]substrate.CredentialRef{}
-	addRef := func(ref substrate.CredentialRef) {
+	// provider. Git credentials are optional (public repositories clone
+	// anonymously), so they are only reported, never provisioned; model and
+	// agent credentials are required and get a setup placeholder. The
+	// per-actor Multica task-token Secret is created by the runtime at run
+	// start, not by setup.
+	type refEntry struct {
+		ref      substrate.CredentialRef
+		required bool
+	}
+	refs := map[secretID]refEntry{}
+	addRef := func(ref substrate.CredentialRef, required bool) {
 		id := secretID{namespace: ref.Namespace, name: ref.Secret, key: ref.Key}
 		if _, ok := refs[id]; !ok {
-			refs[id] = ref
+			refs[id] = refEntry{ref: ref, required: required}
 		}
 	}
 	for _, profileName := range profileNames {
@@ -231,7 +244,7 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 			if strings.TrimSpace(host) == "" {
 				continue
 			}
-			addRef(substrate.GitCredentialRef(cfg.Substrate.CredentialNamespace, profileName, host))
+			addRef(substrate.GitCredentialRef(cfg.Substrate.CredentialNamespace, profileName, host), false)
 		}
 		if p.ModelProvider == "" {
 			continue
@@ -240,35 +253,42 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 			addErr("profile %q: model provider %q has no known host; cannot build the model egress rule", profileName, p.ModelProvider)
 			continue
 		}
-		addRef(substrate.ModelCredentialRef(cfg.Substrate.CredentialNamespace, profileName))
+		addRef(substrate.ModelCredentialRef(cfg.Substrate.CredentialNamespace, profileName), true)
+	}
+	// Per-agent egress credentials are declared in the bindings; the operator
+	// opted in, so the placeholder follows the required rules.
+	for _, agentID := range slices.Sorted(maps.Keys(cfg.Bindings)) {
+		for _, cred := range cfg.Bindings[agentID].Credentials {
+			addRef(substrate.AgentCredentialRef(cfg.Substrate.CredentialNamespace, agentID, strings.ToLower(strings.TrimSpace(cred.Host))), true)
+		}
 	}
 
-	ordered := make([]substrate.CredentialRef, 0, len(refs))
-	for _, ref := range refs {
-		ordered = append(ordered, ref)
+	ordered := make([]refEntry, 0, len(refs))
+	for _, entry := range refs {
+		ordered = append(ordered, entry)
 	}
-	slices.SortFunc(ordered, func(a, b substrate.CredentialRef) int {
+	slices.SortFunc(ordered, func(a, b refEntry) int {
 		return cmp.Or(
-			cmp.Compare(a.Namespace, b.Namespace),
-			cmp.Compare(a.Secret, b.Secret),
-			cmp.Compare(a.Key, b.Key),
+			cmp.Compare(a.ref.Namespace, b.ref.Namespace),
+			cmp.Compare(a.ref.Secret, b.ref.Secret),
+			cmp.Compare(a.ref.Key, b.ref.Key),
 		)
 	})
 
-	for _, ref := range ordered {
-		status, action, err := provisionSecret(ctx, deps.Credentials, ref, dryRun)
+	for _, entry := range ordered {
+		status, action, err := provisionSecret(ctx, deps.Credentials, entry.ref, entry.required, dryRun)
 		if err != nil {
 			action = "missing"
-			addErr("secret %s/%s key %q: %w", ref.Namespace, ref.Secret, ref.Key, err)
+			addErr("secret %s/%s key %q: %w", entry.ref.Namespace, entry.ref.Secret, entry.ref.Key, err)
 		}
 		status.Action = action
 		report.Secrets = append(report.Secrets, status)
 		switch {
 		case action == "created":
-			addWarning("created placeholder secret %s/%s key %q; rotate it before the first run", ref.Namespace, ref.Secret, ref.Key)
-			logger.Info("placeholder secret created", "namespace", ref.Namespace, "secret", ref.Secret, "key", ref.Key)
+			addWarning("created placeholder secret %s/%s key %q; rotate it before the first run", entry.ref.Namespace, entry.ref.Secret, entry.ref.Key)
+			logger.Info("placeholder secret created", "namespace", entry.ref.Namespace, "secret", entry.ref.Secret, "key", entry.ref.Key)
 		case status.Present && status.Placeholder && action != "created":
-			addWarning("secret %s/%s key %q still holds the setup placeholder; rotate it before the first run", ref.Namespace, ref.Secret, ref.Key)
+			addWarning("secret %s/%s key %q still holds the setup placeholder; rotate it before the first run", entry.ref.Namespace, entry.ref.Secret, entry.ref.Key)
 		}
 	}
 
@@ -335,15 +355,6 @@ type secretID struct {
 	namespace string
 	name      string
 	key       string
-}
-
-// templateEnv carries the shared OpenCode Basic-auth password only when set, so
-// an empty value does not create template drift.
-func templateEnv(password string) map[string]string {
-	if password == "" {
-		return nil
-	}
-	return map[string]string{"OPENCODE_SERVER_PASSWORD": password}
 }
 
 // provisionTemplate verifies (dry-run) or ensures (provision) one template and
@@ -415,11 +426,14 @@ func reportTemplateWriteError(name string, err error, addErr func(string, ...any
 	return "missing"
 }
 
-// provisionSecret reads one Secret key and, outside dry-run, adds a
-// placeholder only when the key is absent. Existing values are never
-// overwritten: EnsureSecretIfKeyAbsent's create-only path keeps a real
-// credential written concurrently after the read above intact.
-func provisionSecret(ctx context.Context, creds substrate.Credentials, ref substrate.CredentialRef, dryRun bool) (SecretStatus, string, error) {
+// provisionSecret reads one Secret key and, when required and outside
+// dry-run, adds a placeholder only when the key is absent. Existing values are
+// never overwritten: EnsureSecretIfKeyAbsent's create-only path keeps a real
+// credential written concurrently after the read above intact. An absent
+// optional ref (a git credential the operator never set) is reported as
+// "missing" without failing: the runtime skips that egress rule, so public
+// repositories clone anonymously.
+func provisionSecret(ctx context.Context, creds substrate.Credentials, ref substrate.CredentialRef, required, dryRun bool) (SecretStatus, string, error) {
 	status := SecretStatus{Namespace: ref.Namespace, Name: ref.Secret, Key: ref.Key}
 	value, err := creds.GetSecret(ctx, ref.Namespace, ref.Secret, ref.Key)
 	switch {
@@ -435,8 +449,14 @@ func provisionSecret(ctx context.Context, creds substrate.Credentials, ref subst
 	}
 
 	if dryRun {
+		if !required {
+			return status, "missing", nil
+		}
 		return status, "missing", fmt.Errorf("secret %s/%s key %q: %w",
 			ref.Namespace, ref.Secret, ref.Key, substrate.ErrNotFound)
+	}
+	if !required {
+		return status, "missing", nil
 	}
 	existing, present, err := creds.EnsureSecretIfKeyAbsent(ctx, ref.Namespace, ref.Secret, ref.Key, substrate.PlaceholderSecretValue)
 	if err != nil {

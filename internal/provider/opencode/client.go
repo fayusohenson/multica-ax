@@ -173,6 +173,40 @@ type session struct {
 	mu      sync.Mutex
 	closed  bool
 	cancels []*streamCancel
+
+	// toolNames remembers the tool name each tool-call id carried on
+	// session.tool.input.started (the only durable event that names the
+	// tool), so the later called/succeeded/failed transcripts can carry the
+	// name like Multica's own daemon tool messages. Grows by one entry per
+	// tool call in the session's lifetime — the durable log is append-only,
+	// so replay after reconnect sees the same names.
+	toolNamesMu sync.Mutex
+	toolNames   map[string]string
+}
+
+// rememberTool records one tool name. Safe on a nil map.
+func (s *session) rememberTool(callID, name string) {
+	if callID == "" || name == "" {
+		return
+	}
+	s.toolNamesMu.Lock()
+	defer s.toolNamesMu.Unlock()
+	if s.toolNames == nil {
+		s.toolNames = map[string]string{}
+	}
+	if _, ok := s.toolNames[callID]; !ok {
+		s.toolNames[callID] = name
+	}
+}
+
+// toolName looks up a remembered tool name, "" when unknown.
+func (s *session) toolName(callID string) string {
+	if callID == "" {
+		return ""
+	}
+	s.toolNamesMu.Lock()
+	defer s.toolNamesMu.Unlock()
+	return s.toolNames[callID]
 }
 
 // streamCancel identifies one live event stream in the session's registry so
@@ -476,6 +510,20 @@ func (s *session) dispatchPayload(ctx context.Context, payload string, after int
 	if envelope.Durable != nil && envelope.Durable.Seq > 0 {
 		lastID = strconv.FormatInt(envelope.Durable.Seq, 10)
 	}
+	// session.tool.input.started carries the tool name; it is recorded, not
+	// forwarded — the later called/succeeded/failed events enrich with it.
+	if envelope.Type == EventToolInputStarted {
+		var data struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(envelope.Data, &data); err != nil {
+			s.emitError(ctx, out, cursorID(lastID), fmt.Sprintf("invalid %s event payload: %v", envelope.Type, err))
+			return false, ""
+		}
+		s.rememberTool(data.ID, data.Name)
+		return true, lastID
+	}
 	event, ok, err := mapEnvelope(envelope.Type, envelope)
 	if err != nil {
 		s.emitError(ctx, out, cursorID(lastID), fmt.Sprintf("invalid %s event payload: %v", envelope.Type, err))
@@ -483,6 +531,9 @@ func (s *session) dispatchPayload(ctx context.Context, payload string, after int
 	}
 	if !ok {
 		return true, lastID
+	}
+	if event.Kind == provider.EventToolCall || event.Kind == provider.EventToolResult {
+		event.Tool = s.toolName(event.CallID)
 	}
 	select {
 	case out <- event:
@@ -628,6 +679,38 @@ func (s *session) FileContent(ctx context.Context, path string) ([]byte, error) 
 		return nil, fmt.Errorf("opencode: read file: %w", err)
 	}
 	return content, nil
+}
+
+// WriteFile writes one file relative to the session workdir via OpenCode's
+// experimental fs write endpoint (missing parent directories are created).
+// It materializes per-run agent configuration into the actor workspace; the
+// endpoint is not confined to the location, so callers must pass paths under
+// the workdir only.
+func (s *session) WriteFile(ctx context.Context, path string, data []byte) error {
+	if err := s.checkClosed(); err != nil {
+		return err
+	}
+	relative := strings.TrimPrefix(path, "/")
+	endpoint := &url.URL{
+		Path:     "/api/experimental/fs/write",
+		RawQuery: url.Values{"location[directory]": {s.workdir}, "path": {relative}}.Encode(),
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("opencode: write file: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/octet-stream")
+
+	response, err := s.hc.Do(request)
+	if err != nil {
+		return fmt.Errorf("opencode: write file: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseBytes))
+	if !isOK(response) {
+		return fmt.Errorf("opencode: write file: %w", responseError(response))
+	}
+	return nil
 }
 
 func (s *session) Close(_ context.Context) error {

@@ -387,7 +387,7 @@ func (o *Orchestrator) reconcileFinalizing(ctx context.Context, r *journal.Run) 
 }
 
 // finalizeReconciledChat completes a chat task with the durable final text.
-// Completion uses the workspace PAT, so no task credential is needed.
+// Completion uses the Multica user token, so no task credential is needed.
 func (o *Orchestrator) finalizeReconciledChat(ctx context.Context, r *journal.Run) error {
 	task, err := taskFromRun(r)
 	if err != nil {
@@ -634,7 +634,7 @@ func (o *Orchestrator) attachProviderSession(ctx context.Context, r *journal.Run
 	if strings.TrimSpace(r.ProviderSessionID) == "" {
 		return nil, fmt.Errorf("orchestrator: run %q has no provider session id to attach", r.ID)
 	}
-	profileName, profile, err := o.resolveProfile(r.AgentID)
+	profileName, profile, _, _, err := o.resolveProfile(r.AgentID)
 	if err != nil {
 		return nil, err
 	}

@@ -63,6 +63,19 @@ func TaskTokenCredentialRef(namespace, actorName string) CredentialRef {
 	}
 }
 
+// AgentCredentialRef names the per-agent, per-host egress credential Secret:
+// multica-agent-cred-<agentID>-<host> under key "token". The value format
+// follows the rule's prefix (raw key for Bearer, base64("user:pat") for
+// Basic). Agent-scoped by construction: only runs of that agent get the
+// egress rule, so other agents on the same profile never see the credential.
+func AgentCredentialRef(namespace, agentID, host string) CredentialRef {
+	return CredentialRef{
+		Namespace: namespace,
+		Secret:    SanitizeSecretName(fmt.Sprintf("multica-agent-cred-%s-%s", agentID, host)),
+		Key:       "token",
+	}
+}
+
 // ModelHost exposes profile -> model-provider hostname mapping to setup.
 func ModelHost(p config.Profile) string {
 	return modelProviderHost(p)

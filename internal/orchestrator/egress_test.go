@@ -11,6 +11,7 @@ import (
 
 	"github.com/fayusohenson/multica-substrate/internal/config"
 	"github.com/fayusohenson/multica-substrate/internal/journal"
+	"github.com/fayusohenson/multica-substrate/internal/substrate"
 )
 
 // Enables all egress inputs; the Multica URL host (not port) becomes a rule.
@@ -43,7 +44,9 @@ func TestEnsureActor_AppliesEgressPolicyOnCreate(t *testing.T) {
 
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
-	_, _, err = orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"])
+	require.NoError(t, h.creds.EnsureSecret(context.Background(),
+		"creds", substrate.GitCredentialRef("creds", "default", "github.com").Secret, "token", "real-pat"))
+	_, _, err = orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"], nil)
 	require.NoError(t, err)
 
 	writes := sub.policySnapshot()
@@ -82,7 +85,7 @@ func TestEnsureActor_AppliesEgressPolicyOnResume(t *testing.T) {
 	sub := newRecSubstrate()
 	orch := h.orchestrator(sub)
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	seedRun(t, h, task, fp, "sess-existing")
@@ -90,7 +93,7 @@ func TestEnsureActor_AppliesEgressPolicyOnResume(t *testing.T) {
 
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
-	_, fresh, err := orch.ensureActor(context.Background(), &r, task, p)
+	_, fresh, err := orch.ensureActor(context.Background(), &r, task, p, nil)
 	require.NoError(t, err)
 	require.False(t, fresh)
 
@@ -109,7 +112,7 @@ func TestEnsureActor_EmptyRulesSkipsPolicy(t *testing.T) {
 
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
-	_, _, err = orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"])
+	_, _, err = orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"], nil)
 	require.NoError(t, err)
 
 	require.Empty(t, sub.policySnapshot())
@@ -126,7 +129,7 @@ func TestEnsureActor_PolicyFailureFailsBeforeProviderStart(t *testing.T) {
 
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
-	_, _, err = orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"])
+	_, _, err = orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"], nil)
 	require.ErrorContains(t, err, "policy boom")
 
 	start, attach := h.prov.counts()
@@ -143,7 +146,7 @@ func TestEnsureActor_CreateActorUsesProfileActorTemplate(t *testing.T) {
 
 	r, err := h.store.Run(context.Background(), task.RunID)
 	require.NoError(t, err)
-	_, fresh, err := orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"])
+	_, fresh, err := orch.ensureActor(context.Background(), &r, task, h.cfg.Profiles["default"], nil)
 	require.NoError(t, err)
 	require.True(t, fresh)
 

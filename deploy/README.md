@@ -20,7 +20,7 @@ Two equivalent deployment paths:
 - The Substrate control plane installed, including the egress gateway started
   with `--credential-provider='{"name":"k8s.io"}'`, and actors trusting the
   gateway CA. The bridge cannot grant these cluster-admin prerequisites itself.
-- A Multica workspace with a daemon token and a workspace ID.
+- A Multica workspace with a user token (the PAT a user generates in Multica) and a workspace ID.
 - The agent server password (`OPENCODE_SERVER_PASSWORD`, required) shared with
   the actor image. `setup` refuses to provision without it (the actor agent
   server would run unauthenticated), and the bridge refuses to start.
@@ -237,7 +237,7 @@ helm install multica-substrate \
   --set substrate.credentialNamespace=<credential-namespace> \
   --set image.digest=sha256:<64-hex> \
   --set env.create=true \
-  --set env.values.MULTICA_TOKEN=<daemon-token> \
+  --set env.values.MULTICA_TOKEN=<user-token> \
   --set env.values.OPENCODE_SERVER_PASSWORD=<actor-password>
 ```
 

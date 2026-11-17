@@ -179,7 +179,7 @@ func TestDefaultEgressRulesShape(t *testing.T) {
 	modelCred := CredentialRef{Namespace: "creds", Secret: "anthropic", Key: "key"}
 	multicaCred := CredentialRef{Namespace: "creds", Secret: "multica", Key: "token"}
 
-	rules, warnings := DefaultEgressRules(p, "multica.example.com", gitCreds, modelCred, multicaCred)
+	rules, warnings := DefaultEgressRules(p, "multica.example.com", gitCreds, modelCred, multicaCred, nil, nil)
 
 	require.Empty(t, warnings)
 	// 2 git hosts + 1 model + 1 multica.
@@ -259,7 +259,7 @@ func TestDefaultEgressRulesModelAuthPerProvider(t *testing.T) {
 			rules, warnings := DefaultEgressRules(p, "",
 				nil,
 				CredentialRef{Namespace: "c", Secret: "s", Key: "k"},
-				CredentialRef{})
+				CredentialRef{}, nil, nil)
 			require.Empty(t, warnings)
 			require.Len(t, rules, 1)
 			require.Equal(t, []string{tt.host}, rules[0].Hostnames)
@@ -281,7 +281,7 @@ func TestDefaultEgressRulesWarnings(t *testing.T) {
 	modelCred := CredentialRef{Namespace: "cr", Secret: "m", Key: "t"}
 	multicaCred := CredentialRef{Namespace: "cr", Secret: "mc", Key: "t"}
 
-	rules, warnings := DefaultEgressRules(p, "", gitCreds, modelCred, multicaCred)
+	rules, warnings := DefaultEgressRules(p, "", gitCreds, modelCred, multicaCred, nil, nil)
 
 	require.Len(t, rules, 1) // only github.com
 	require.Len(t, warnings, 2)
@@ -291,7 +291,7 @@ func TestDefaultEgressRulesWarnings(t *testing.T) {
 
 func TestDefaultEgressRulesDotProviderIsHostname(t *testing.T) {
 	p := config.Profile{GitHosts: []string{}, ModelProvider: "custom.example.com"}
-	rules, _ := DefaultEgressRules(p, "", nil, CredentialRef{Namespace: "c", Secret: "s", Key: "k"}, CredentialRef{})
+	rules, _ := DefaultEgressRules(p, "", nil, CredentialRef{Namespace: "c", Secret: "s", Key: "k"}, CredentialRef{}, nil, nil)
 	require.Len(t, rules, 1)
 	require.Equal(t, []string{"custom.example.com"}, rules[0].Hostnames)
 }

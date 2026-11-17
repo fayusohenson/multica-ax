@@ -80,6 +80,11 @@ type fixture struct {
 	fileQuery  url.Values
 	fileBody   []byte
 	fileStatus int
+
+	writePath     string
+	writeLocation string
+	writeData     []byte
+	writeStatus   int
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -316,6 +321,26 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 
+	case r.Method == http.MethodPost && r.URL.Path == "/api/experimental/fs/write":
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			f.recordError(fmt.Errorf("read write body: %w", err))
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		f.writePath = r.URL.Query().Get("path")
+		f.writeLocation = r.URL.Query().Get("location[directory]")
+		f.writeData = append([]byte(nil), body...)
+		f.writeStatus = http.StatusOK
+		status := f.writeStatus
+		f.mu.Unlock()
+		if status != http.StatusOK {
+			writeError(w, status)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"path": f.writePath})
+
 	default:
 		http.NotFound(w, r)
 	}
@@ -450,15 +475,18 @@ func TestSessionLifecycle(t *testing.T) {
 	f := newFixture(t)
 	f.logEvents = []string{
 		sseEvent(1, EventTextEnded, fixtureSessionID, map[string]any{"text": "answer", "assistantMessageID": "msg_2"}),
-		sseEvent(2, EventToolCalled, fixtureSessionID, map[string]any{
+		sseEvent(2, EventToolInputStarted, fixtureSessionID, map[string]any{
+			"id": "call_1", "name": "read", "assistantMessageID": "msg_2",
+		}),
+		sseEvent(3, EventToolCalled, fixtureSessionID, map[string]any{
 			"id": "call_1", "input": map[string]any{"path": "a.txt"}, "executed": true,
 		}),
-		sseEvent(3, EventToolSuccess, fixtureSessionID, map[string]any{
+		sseEvent(4, EventToolSuccess, fixtureSessionID, map[string]any{
 			"id":       "call_1",
 			"content":  []map[string]any{{"type": "text", "text": "file body"}},
 			"executed": true,
 		}),
-		sseEvent(4, EventExecutionSucceeded, fixtureSessionID, nil),
+		sseEvent(5, EventExecutionSucceeded, fixtureSessionID, nil),
 	}
 
 	p := NewOpenCode(f.client())
@@ -484,23 +512,29 @@ func TestSessionLifecycle(t *testing.T) {
 
 	events := collect(t, mustEvents(t, session, ""))
 	require.Len(t, events, 4)
-	require.Equal(t, []string{"1", "2", "3", "4"}, eventIDs(events))
+	require.Equal(t, []string{"1", "3", "4", "5"}, eventIDs(events))
 
 	require.Equal(t, provider.EventMessagePart, events[0].Kind)
 	require.Equal(t, "answer", events[0].Text)
 	require.Equal(t, time.UnixMilli(1760000000001), events[0].Timestamp)
 
+	// The tool name comes from session.tool.input.started (not forwarded);
+	// the call carries the call id and the decoded input object.
 	require.Equal(t, provider.EventToolCall, events[1].Kind)
-	require.Contains(t, events[1].Text, "call_1")
+	require.Equal(t, "call_1", events[1].CallID)
+	require.Equal(t, "read", events[1].Tool)
+	require.Equal(t, map[string]any{"path": "a.txt"}, events[1].Input)
 	require.Contains(t, events[1].Text, `{"path":"a.txt"}`)
 
 	require.Equal(t, provider.EventToolResult, events[2].Kind)
+	require.Equal(t, "call_1", events[2].CallID)
+	require.Equal(t, "read", events[2].Tool)
 	require.Equal(t, "file body", events[2].Text)
 
 	require.Equal(t, provider.EventTurnEnd, events[3].Kind)
 	require.Empty(t, events[3].Text)
-	require.Equal(t, time.UnixMilli(1760000000004), events[3].Timestamp)
-	require.JSONEq(t, f.logEvents[3], string(events[3].Raw))
+	require.Equal(t, time.UnixMilli(1760000000005), events[3].Timestamp)
+	require.JSONEq(t, f.logEvents[4], string(events[3].Raw))
 
 	require.NoError(t, session.Abort(context.Background()))
 	require.Equal(t, 1, f.interruptN)
@@ -760,6 +794,25 @@ func TestEventsFilteredToSession(t *testing.T) {
 	require.Equal(t, provider.EventMessagePart, events[0].Kind)
 	require.Equal(t, provider.EventToolResult, events[1].Kind)
 	require.Equal(t, "boom", events[1].Text)
+	require.Equal(t, "call_2", events[1].CallID)
+}
+
+// A completed reasoning part maps to the thinking event kind; it is durable,
+// so it participates in the cursor like every other transcripted event.
+func TestEventsReasoningEnded(t *testing.T) {
+	f := newFixture(t)
+	f.logEvents = []string{
+		sseEvent(1, EventReasoningEnded, fixtureSessionID, map[string]any{
+			"text": "let me think", "assistantMessageID": "msg_1", "ordinal": 0,
+		}),
+		sseEvent(2, EventExecutionSucceeded, fixtureSessionID, nil),
+	}
+	session := startSession(t, f)
+
+	events := collect(t, mustEvents(t, session, ""))
+	require.Equal(t, []string{"1", "2"}, eventIDs(events))
+	require.Equal(t, provider.EventThinking, events[0].Kind)
+	require.Equal(t, "let me think", events[0].Text)
 }
 
 func TestEventsHTTPError(t *testing.T) {
@@ -1073,6 +1126,24 @@ func TestFileContentTrimsLeadingSlash(t *testing.T) {
 	_, err := session.FileContent(context.Background(), "/dir/file.txt")
 	require.NoError(t, err)
 	require.Equal(t, "dir/file.txt", f.filePath)
+}
+
+func TestWriteFile(t *testing.T) {
+	f := newFixture(t)
+	session := startSession(t, f)
+
+	require.NoError(t, session.WriteFile(context.Background(), ".multica/skills/review/SKILL.md", []byte("body")))
+	require.Equal(t, ".multica/skills/review/SKILL.md", f.writePath)
+	require.Equal(t, fixtureWorkdir, f.writeLocation)
+	require.Equal(t, []byte("body"), f.writeData)
+}
+
+func TestWriteFileTrimsLeadingSlash(t *testing.T) {
+	f := newFixture(t)
+	session := startSession(t, f)
+
+	require.NoError(t, session.WriteFile(context.Background(), "/opencode.json", []byte("{}")))
+	require.Equal(t, "opencode.json", f.writePath)
 }
 
 func TestFileContentBoundsBodyRead(t *testing.T) {

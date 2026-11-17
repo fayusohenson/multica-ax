@@ -47,29 +47,40 @@ func TestStreamLoop_PostsTranscriptsInOrder(t *testing.T) {
 
 	h.prov.sess.events = []provider.Event{
 		msg("1", "first"),
-		{ID: "2", Kind: provider.EventToolCall, Text: "call-1 {}"},
-		{ID: "3", Kind: provider.EventToolResult, Text: "ok"},
-		turnEnd("4"),
+		{ID: "2", Kind: provider.EventThinking, Text: "pondering"},
+		{ID: "3", Kind: provider.EventToolCall, Text: `{"path":"a.txt"}`, CallID: "call-1", Tool: "read", Input: map[string]any{"path": "a.txt"}},
+		{ID: "4", Kind: provider.EventToolResult, Text: "ok", CallID: "call-1", Tool: "read"},
+		turnEnd("5"),
 	}
 	turn := &turnState{Cursor: r.EventCursor}
 
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, turn))
 
 	posts := h.mc.transcriptSnapshot()
-	require.Len(t, posts, 3)
-	require.Equal(t, []string{"task-1:1", "task-1:2", "task-1:3"}, []string{
-		posts[0].msg.IdempotencyKey, posts[1].msg.IdempotencyKey, posts[2].msg.IdempotencyKey,
+	require.Len(t, posts, 4)
+	require.Equal(t, []string{"task-1:1", "task-1:2", "task-1:3", "task-1:4"}, []string{
+		posts[0].msg.IdempotencyKey, posts[1].msg.IdempotencyKey, posts[2].msg.IdempotencyKey, posts[3].msg.IdempotencyKey,
 	})
-	require.Equal(t, []string{"text", "tool_use", "tool_result"}, []string{
-		posts[0].msg.Type, posts[1].msg.Type, posts[2].msg.Type,
+	require.Equal(t, []string{"text", "thinking", "tool_use", "tool_result"}, []string{
+		posts[0].msg.Type, posts[1].msg.Type, posts[2].msg.Type, posts[3].msg.Type,
 	})
-	require.Equal(t, []string{"first", "call-1 {}", "ok"}, []string{
-		posts[0].msg.Content, posts[1].msg.Content, posts[2].msg.Content,
-	})
+	// Text joins the final answer; thinking does not. Tool messages carry the
+	// structured shape Multica's own daemon posts: name, call id, input on
+	// tool_use and the result on tool_result's Output.
+	require.Equal(t, "first", posts[0].msg.Content)
+	require.Equal(t, "pondering", posts[1].msg.Content)
+	require.Equal(t, "", posts[2].msg.Content)
+	require.Equal(t, "read", posts[2].msg.Tool)
+	require.Equal(t, "call-1", posts[2].msg.CallID)
+	require.Equal(t, map[string]any{"path": "a.txt"}, posts[2].msg.Input)
+	require.Equal(t, "", posts[3].msg.Content)
+	require.Equal(t, "ok", posts[3].msg.Output)
+	require.Equal(t, "read", posts[3].msg.Tool)
+	require.Equal(t, "call-1", posts[3].msg.CallID)
 	require.Equal(t, "first", turn.FinalText)
 	require.True(t, turn.SawTurnEnd)
 	require.False(t, turn.SawError)
-	require.Equal(t, "4", turn.Cursor)
+	require.Equal(t, "5", turn.Cursor)
 }
 
 func TestStreamLoop_CompletionRequiresTurnEnd(t *testing.T) {
@@ -721,7 +732,7 @@ func TestHandleTask_SeedsPriorCursorForSameSession(t *testing.T) {
 	sub := newRecSubstrate()
 	orch := h.orchestrator(sub)
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	priorTask := task
@@ -752,7 +763,7 @@ func TestHandleTask_DoesNotSeedCursorForNewSession(t *testing.T) {
 	sub := newRecSubstrate()
 	orch := h.orchestrator(sub)
 	task := issueTask()
-	p := h.cfg.Profiles["default"]
+	p := h.fingerprintProfile("default")
 	fp := journal.Fingerprint("default", p, task.RepoURL, task.Branch)
 
 	priorTask := task

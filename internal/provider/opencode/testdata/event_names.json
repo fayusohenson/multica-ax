@@ -1,5 +1,7 @@
 {
   "EventTextEnded": "session.text.ended",
+  "EventReasoningEnded": "session.reasoning.ended",
+  "EventToolInputStarted": "session.tool.input.started",
   "EventToolCalled": "session.tool.called",
   "EventToolSuccess": "session.tool.success",
   "EventToolFailed": "session.tool.failed",
