@@ -403,3 +403,88 @@ func TestLoadProfileAgentConfig(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "exceeds 65536 bytes")
 }
+
+func TestLoadProfileMCPServersAndAuth(t *testing.T) {
+	c, err := Load(requiredEnv, []byte(`{
+		"provider_profiles": {
+			"p": {
+				"actor_template": "a",
+				"model": "m",
+				"model_provider": "gw.internal",
+				"mcp_servers": {
+					"tools": { "url": "https://mcp.example.com/v1" },
+					"search": { "url": "https://mcp.example.com/search" }
+				},
+				"mcp_auth": { "mcp.example.com": {} }
+			}
+		},
+		"default_profile": "p"
+	}`))
+	require.NoError(t, err)
+	require.Equal(t, "https://mcp.example.com/v1", c.Profiles["p"].MCPServers["tools"].URL)
+	// One gateway host may serve several servers, and the operator may list
+	// it in both declarations and allowlist: one rule per host.
+	require.Contains(t, c.Profiles["p"].MCPAuth, "mcp.example.com")
+	require.Equal(t, "", c.Profiles["p"].MCPAuth["mcp.example.com"].Header)
+
+	// Auth keys normalize to lowercase hostnames.
+	c, err = Load(requiredEnv, []byte(`{
+		"provider_profiles": {
+			"p": {
+				"actor_template": "a",
+				"model": "m",
+				"mcp_auth": { "  MCP.Example.com ": { "header": "X-Key" } }
+			}
+		},
+		"default_profile": "p"
+	}`))
+	require.NoError(t, err)
+	require.Contains(t, c.Profiles["p"].MCPAuth, "mcp.example.com")
+
+	rejects := []struct {
+		doc  string
+		want string
+	}{
+		{`{"provider_profiles":{"p":{"actor_template":"a","model":"m","mcp_servers":{"x":{"url":"http://m.example.com"}}}},"default_profile":"p"}`, "must be https"},
+		{`{"provider_profiles":{"p":{"actor_template":"a","model":"m","mcp_servers":{"x":{"url":"not a url"}}}},"default_profile":"p"}`, "unusable url"},
+		{`{"provider_profiles":{"p":{"actor_template":"a","model":"m","mcp_servers":{" ":{"url":"https://m.example.com"}}}},"default_profile":"p"}`, "empty server name"},
+		{`{"provider_profiles":{"p":{"actor_template":"a","model":"m","mcp_auth":{" ":{}}}},"default_profile":"p"}`, "empty host"},
+		{`{"provider_profiles":{"p":{"actor_template":"a","model":"m","mcp_auth":{"m.example.com":{}}},"agent_bindings":{},"default_profile":"p"},"git_hosts":[]}`, ""},
+	}
+	for _, tc := range rejects {
+		if tc.want == "" {
+			continue
+		}
+		_, err = Load(requiredEnv, []byte(tc.doc))
+		require.Errorf(t, err, "doc should be rejected: %s", tc.doc)
+		require.Contains(t, err.Error(), tc.want)
+	}
+
+	// A git host overlapping mcp_auth fails at load, naming both sources.
+	_, err = Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","git_hosts":["github.com"],"mcp_auth":{"github.com":{}}}},"default_profile":"p"}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `host "github.com" is declared twice (git_hosts and mcp_auth)`)
+
+	// The model host overlapping an operator server fails at load.
+	_, err = Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","model_provider":"gw.internal","mcp_servers":{"tools":{"url":"https://gw.internal/mcp"}}}},"default_profile":"p"}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `declared twice (model_provider and`)
+
+	// mcp_share_model_host exempts the model host explicitly.
+	_, err = Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","model_provider":"gw.internal","mcp_share_model_host":true,"mcp_servers":{"tools":{"url":"https://gw.internal/mcp"}}}},"default_profile":"p"}`))
+	require.NoError(t, err)
+
+	// An agent-binding credential overlapping mcp_auth fails at load.
+	_, err = Load(requiredEnv, []byte(`{
+		"provider_profiles": {"p": {"actor_template":"a","model":"m","mcp_auth":{"mcp.example.com":{}}}},
+		"agent_bindings": {"agent-1": {"profile":"p","credentials":[{"host":"mcp.example.com"}]}},
+		"default_profile": "p"
+	}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `declared twice (agent_bindings credentials (agent "agent-1") and mcp_auth)`)
+
+	// The Multica server host overlapping mcp_auth fails at load.
+	_, err = Load(requiredEnv, []byte(`{"provider_profiles":{"p":{"actor_template":"a","model":"m","mcp_auth":{"m.example":{}}}},"default_profile":"p"}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `declared twice (the Multica server host and mcp_auth)`)
+}

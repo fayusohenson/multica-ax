@@ -144,6 +144,23 @@ config:
       git_hosts:
         - github.com
         - api.github.com
+      # Operator-owned remote MCP servers, written into the actor's
+      # opencode.json every run (winning name collisions with agent-configured
+      # servers). Declaring a server here IS its allowlisting.
+      # mcp_servers:
+      #   tools:
+      #     url: https://mcp-gw.example.com/v1
+      #   search:
+      #     url: https://mcp-gw.example.com/search
+      # Gateway-injected credentials for MCP hosts: the actor config carries
+      # only a placeholder header; the Secret (provisioned by setup as
+      # multica-<profile>-mcp-<host>, key token) holds the real value.
+      # mcp_auth:
+      #   mcp-gw.example.com: {}
+      # MCP traffic to the model provider's host rides the model rule instead
+      # of a separate rule. The model credential must be granted MCP access by
+      # the upstream gateway.
+      # mcp_share_model_host: true
       # Optional raw OpenCode config fragment (JSON object) merged into the
       # actor workspace's opencode.json on every run, under the bridge-owned
       # keys ("mcp", "skills" are written by the bridge and rejected here).

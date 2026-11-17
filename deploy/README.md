@@ -132,6 +132,68 @@ Boundaries worth knowing:
   first run after a change also waits for the recreated template's golden
   snapshot (claim-time provisioning).
 
+## Operator MCP servers
+
+`provider_profiles.<name>.mcp_servers` declares operator-owned remote MCP
+servers in git (HelmRelease values), instead of per-agent workspace edits:
+
+```json
+"mcp_servers": {
+  "tools":  { "url": "https://mcp-gw.example.com/v1" },
+  "search": { "url": "https://mcp-gw.example.com/search" }
+}
+```
+
+Every run writes them into the actor workspace's `opencode.json` under the
+bridge-owned `mcp` key, merged alongside the agent's own configured servers;
+on a name collision the **operator entry wins**. Declaring a server here IS
+its allowlisting — no separate `mcp_hosts` entry is needed, and the agent's
+`mcp_hosts` continue to govern agent-configured servers only. One gateway
+host may serve many servers, and a host may appear in both declarations and
+allowlist: rules are one per host.
+
+### MCP auth (`mcp_auth`)
+
+`mcp_auth` gives a host a gateway-injected credential — the actor sends a
+placeholder header, the egress gateway replaces it with the Secret's value in
+flight. The actor workspace never carries credential material:
+
+```json
+"mcp_auth": {
+  "mcp-gw.example.com": { "header": "Authorization", "prefix": "Bearer " }
+}
+```
+
+- `header` defaults to `Authorization` with the `Bearer ` prefix; a set
+  header without a prefix sends the credential value unprefixed.
+- The credential Secret is deterministic (`multica-<profile>-mcp-<host>`,
+  key `token`) unless `secret_name`/`secret_key` point at an
+  operator-managed Secret. `setup` provisions a placeholder for it and warns
+  until the real value is set — exactly like the model credential.
+- Entries on a credentialed host (operator-declared or agent-configured)
+  carry the placeholder automatically. Agent-supplied header **values** on a
+  credentialed host are discarded by the gateway and replaced — never treat
+  an agent-supplied header as the auth for such a host.
+
+Auth postures, in priority order:
+
+| Posture | When | Notes |
+|---|---|---|
+| `mcp_auth` gateway injection | the default | zero credential material in the sandbox; rotate the Secret |
+| `mcp_share_model_host` | MCP lives on the model provider's host | MCP traffic rides the model rule; the model credential must be granted MCP access by the upstream gateway — `setup` warns, the operator owns that grant |
+| agent-supplied headers in `mcp_config` | escape hatch | the header value is written into the workspace and visible to the actor — discouraged |
+
+### Host collisions
+
+The egress gateway rejects two rules sharing a hostname, so `config.Load`
+fails — never the first claim — when a host is declared twice with differing
+credential semantics: a git host, the model host, the Multica host, an
+agent-binding credential, or an `mcp_auth` host may not overlap another
+credentialed declaration. The remedy is `mcp_auth` (one credential rule per
+host) or `mcp_share_model_host` for the model host. `agent_bindings`
+credentials remain the supported way to give one agent a personal credential
+the profile's other agents never see.
+
 ## Router TLS (atenet ingress)
 
 When the Substrate install authenticates router clients by SPIFFE identity, the

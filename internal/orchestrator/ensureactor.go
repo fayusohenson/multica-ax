@@ -289,7 +289,23 @@ func (o *Orchestrator) ensureEgressPolicy(ctx context.Context, actorName, profil
 	// agent-configured remote server can actually reach its endpoint. No
 	// credential: an MCP host that needs auth gets an agent-scoped
 	// credential via the binding.
-	rules, warnings := substrate.DefaultEgressRules(p, o.multicaEgressHost, gitCreds, modelCred, multicaCred, agentCreds, mcpHosts)
+	// Operator-declared MCP credentials: one Secret per (profile, host) —
+	// deterministic, or the operator's named override — matched by the
+	// lowercase host keys the rule assembly and the per-run placeholder
+	// injection both use.
+	mcpCreds := make(map[string]substrate.CredentialRef, len(p.MCPAuth))
+	for host, cred := range p.MCPAuth {
+		ref := substrate.MCPCredentialRef(o.Cfg.Substrate.CredentialNamespace, profileName, host)
+		if cred.SecretName != "" {
+			ref.Secret = substrate.SanitizeSecretName(cred.SecretName)
+		}
+		if cred.SecretKey != "" {
+			ref.Key = cred.SecretKey
+		}
+		mcpCreds[host] = ref
+	}
+
+	rules, warnings := substrate.DefaultEgressRules(p, o.multicaEgressHost, gitCreds, modelCred, multicaCred, agentCreds, mcpHosts, mcpCreds)
 	for _, warning := range warnings {
 		o.logger.Warn("egress rule skipped", "actor", actorName, "reason", warning)
 	}

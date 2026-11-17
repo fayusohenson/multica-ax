@@ -76,11 +76,26 @@ func (o *Orchestrator) materializeAgentConfig(ctx context.Context, task multicac
 		return nil, err
 	}
 	notices = append(notices, mcpNotices...)
-	if len(servers) > 0 {
-		current["mcp"] = servers
-	} else {
-		current["mcp"] = map[string]any{}
+
+	// Operator-declared MCP servers (profile mcp_servers) overlay the
+	// agent-configured ones: on a name collision the operator entry wins,
+	// because the operator owns the trusted tool surface. They are written
+	// unconditionally — no allowlist filter applies; declaring a server here
+	// IS the allowlisting.
+	for _, name := range slices.Sorted(maps.Keys(p.MCPServers)) {
+		entry, err := json.Marshal(mcpServer{Type: "remote", URL: strings.TrimSpace(p.MCPServers[name].URL)})
+		if err != nil {
+			return nil, fmt.Errorf("orchestrator: encode operator mcp server %q: %w", name, err)
+		}
+		servers[name] = entry
 	}
+	// A credentialed host's entries carry a placeholder header instead of
+	// real credential material: the gateway discards the placeholder and
+	// injects the Secret's value in flight (the model provider's apiKey
+	// pattern). Hosts covered by mcp_share_model_host need none — OpenCode's
+	// provider config already sends a valid Authorization shape there.
+	injectMCPPlaceholders(servers, p)
+	current["mcp"] = servers
 
 	// The operator's per-profile OpenCode config fragment merges first, so
 	// the bridge-owned keys below win over it by write order. Top-level

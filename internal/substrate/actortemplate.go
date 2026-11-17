@@ -28,6 +28,28 @@ import (
 // meaningful content.
 const apiKeyPlaceholder = "placeholder-injected-at-egress"
 
+// EgressHeaderPlaceholder is the header value written into actor-visible
+// config wherever the egress gateway will inject a credential in flight (the
+// gateway discards the value it receives and forwards the credential
+// instead). Actor workspaces carry only this placeholder — never credential
+// material.
+const EgressHeaderPlaceholder = apiKeyPlaceholder
+
+// MCPAuthHeader returns the credential-replacement header and value prefix
+// for one operator MCP credential. An empty Header defaults to
+// "Authorization" with the "Bearer " prefix; a set Header without Prefix
+// sends the credential value unprefixed.
+func MCPAuthHeader(cred config.MCPCredential) (header, prefix string) {
+	header, prefix = cred.Header, cred.Prefix
+	if header == "" {
+		header = "Authorization"
+		if prefix == "" {
+			prefix = "Bearer "
+		}
+	}
+	return header, prefix
+}
+
 // modelBasePath is appended to the custom model-provider host. Every
 // openai-compatible gateway this mechanism targets serves the API under /v1.
 const modelBasePath = "/v1"

@@ -265,6 +265,23 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 			addRef(substrate.AgentCredentialRef(cfg.Substrate.CredentialNamespace, agentID, strings.ToLower(strings.TrimSpace(cred.Host))), true)
 		}
 	}
+	// Operator MCP credentials (profile mcp_auth) are required too: the
+	// operator explicitly declared gateway-injected auth, and a missing
+	// Secret would fail every MCP call to that host opaquely. The
+	// deterministic ref matches what the runtime resolves; SecretName/
+	// SecretKey overrides point at the operator's own Secret.
+	for profileName := range cfg.Profiles {
+		for host, cred := range cfg.Profiles[profileName].MCPAuth {
+			ref := substrate.MCPCredentialRef(cfg.Substrate.CredentialNamespace, profileName, host)
+			if cred.SecretName != "" {
+				ref.Secret = substrate.SanitizeSecretName(cred.SecretName)
+			}
+			if cred.SecretKey != "" {
+				ref.Key = cred.SecretKey
+			}
+			addRef(ref, true)
+		}
+	}
 
 	ordered := make([]refEntry, 0, len(refs))
 	for _, entry := range refs {

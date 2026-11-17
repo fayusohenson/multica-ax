@@ -42,6 +42,33 @@ type Profile struct {
 	// commands, so it is an explicit operator opt-in.
 	MCPLocal bool `json:"mcp_local,omitempty"`
 
+	// MCPServers declares operator-owned remote MCP servers for this
+	// profile. The orchestrator writes them into the actor workspace's
+	// opencode.json every run under the bridge-owned "mcp" key, merged
+	// alongside the claim's agent-configured servers; on a name collision
+	// the operator entry wins (the operator owns the trusted tool surface).
+	// Each server's host is implicitly allowlisted — declaring it here IS
+	// the allowlisting — so no separate mcp_hosts entry is needed.
+	MCPServers map[string]MCPServer `json:"mcp_servers,omitempty"`
+
+	// MCPAuth declares gateway-injected credentials for MCP hosts (the
+	// operator servers' hosts and any mcp_hosts entry covered by it). The
+	// bridge emits the egress rule's header replacement AND writes a
+	// placeholder header into the actor's opencode.json entries on that
+	// host, mirroring the model provider's apiKey placeholder: the actor
+	// config carries no credential material, and the gateway injects the
+	// real value in flight. The credential Secret is provisioned by setup
+	// (placeholder) and must hold the real value the gateway forwards.
+	MCPAuth map[string]MCPCredential `json:"mcp_auth,omitempty"`
+
+	// MCPShareModelHost covers the same-host case explicitly: when set,
+	// MCP traffic to the model provider's host rides the model provider's
+	// egress rule (no separate rule is emitted) and OpenCode's own provider
+	// config supplies the Authorization header. The model credential must
+	// then be granted MCP access by the upstream gateway — setup warns, and
+	// the operator owns that grant.
+	MCPShareModelHost bool `json:"mcp_share_model_host,omitempty"`
+
 	// AgentConfig is a raw OpenCode config fragment (JSON object) the
 	// operator supplies per profile. The orchestrator merges it into the
 	// actor workspace's opencode.json on every run, under the bridge-owned
@@ -50,6 +77,24 @@ type Profile struct {
 	// hygiene, not a security boundary — the actor can edit its own workdir
 	// config; the egress gateway stays the enforcement layer.
 	AgentConfig json.RawMessage `json:"agent_config,omitempty"`
+}
+
+// MCPServer is one operator-owned remote MCP server. https only, same
+// validation as agent-configured remote entries.
+type MCPServer struct {
+	URL string `json:"url"`
+}
+
+// MCPCredential declares gateway-injected credential replacement for one MCP
+// host. An empty Header defaults to "Authorization" with the "Bearer "
+// prefix. The Secret is deterministic (substrate.MCPCredentialRef, key
+// "token") unless SecretName/SecretKey override it for installs whose
+// credential already lives in an operator-managed Secret.
+type MCPCredential struct {
+	Header     string `json:"header,omitempty"`
+	Prefix     string `json:"prefix,omitempty"`
+	SecretName string `json:"secret_name,omitempty"`
+	SecretKey  string `json:"secret_key,omitempty"`
 }
 
 // HostCredential is one operator-declared egress credential: the header the
@@ -307,6 +352,17 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 			p.AgentConfig = nil
 			cfg.Profiles[name] = p
 		}
+		// MCPAuth keys are hostnames; normalize them to lowercase/trimmed so
+		// egress rule emission and the per-run placeholder-header injection
+		// can look up by the same normalized host the rules carry.
+		if len(p.MCPAuth) > 0 {
+			normalized := make(map[string]MCPCredential, len(p.MCPAuth))
+			for host, cred := range p.MCPAuth {
+				normalized[strings.ToLower(strings.TrimSpace(host))] = cred
+			}
+			p.MCPAuth = normalized
+			cfg.Profiles[name] = p
+		}
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -557,6 +613,9 @@ func (c Config) validate() error {
 		if err := validateAgentConfig(name, p.AgentConfig); err != nil {
 			return err
 		}
+		if err := c.validateMCPProfile(name, p); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -569,6 +628,49 @@ const maxAgentConfigBytes = 64 << 10
 // rewrites every run; a fragment carrying them would be silently overwritten,
 // so it is rejected at load instead.
 var agentConfigReservedKeys = []string{"mcp", "skills"}
+
+// ModelHost maps a Profile.ModelProvider to its API hostname. A value that
+// contains a dot is treated as a literal hostname. Known provider families
+// accept both the bare name and a "<family>-..." variant (for example
+// "anthropic-beta" or "google-vertex"). An unknown value with no dot yields ""
+// (no model rule; documented behavior).
+func (p Profile) ModelHost() string {
+	m := strings.ToLower(strings.TrimSpace(p.ModelProvider))
+	if strings.Contains(m, ".") {
+		return m
+	}
+	switch p.ModelFamily() {
+	case "anthropic":
+		return "api.anthropic.com"
+	case "google":
+		return "generativelanguage.googleapis.com"
+	}
+	switch {
+	case m == "openai" || strings.HasPrefix(m, "openai-"):
+		return "api.openai.com"
+	case m == "openrouter" || strings.HasPrefix(m, "openrouter-"):
+		return "openrouter.ai"
+	case m == "mistral" || strings.HasPrefix(m, "mistral-"):
+		return "api.mistral.ai"
+	default:
+		return ""
+	}
+}
+
+// ModelFamily reports the provider family of the profile's model provider:
+// "anthropic", "google", or "" for every other (openai-compatible) provider.
+func (p Profile) ModelFamily() string {
+	m := strings.ToLower(strings.TrimSpace(p.ModelProvider))
+	switch {
+	case m == "anthropic" || strings.HasPrefix(m, "anthropic-"):
+		return "anthropic"
+	case m == "google" || m == "gemini" || strings.HasPrefix(m, "google-") ||
+		strings.HasPrefix(m, "gemini-"):
+		return "google"
+	default:
+		return ""
+	}
+}
 
 // validateAgentConfig checks one profile's raw agent_config fragment: absent
 // or null is fine, anything else must be a JSON object (arrays, strings and
@@ -592,6 +694,130 @@ func validateAgentConfig(profile string, raw json.RawMessage) error {
 	for _, reserved := range agentConfigReservedKeys {
 		if _, ok := object[reserved]; ok {
 			return fmt.Errorf("provider_profiles: profile %q agent_config sets reserved key %q: bridge-owned, written per run", profile, reserved)
+		}
+	}
+	return nil
+}
+
+// validateMCPProfile checks one profile's operator MCP declarations: server
+// shapes and the egress rule-source collision set. The gateway rejects two
+// egress rules sharing a hostname ("ties with ..."), so every host that would
+// produce a CREDENTIALED rule (git hosts, the model host, the Multica host,
+// agent-binding credentials bound to this profile, mcp_auth hosts) may appear
+// at most once. Allow-only sources (operator mcp_servers, mcp_hosts) may
+// freely repeat a host — one gateway host can serve many servers — and a
+// host with a credential rule is already reachable, so an allow-only overlap
+// with it is harmless: the credential rule is emitted once and covers them.
+// mcp_share_model_host exempts the model host explicitly.
+func (c Config) validateMCPProfile(profile string, p Profile) error {
+	for name, server := range p.MCPServers {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("provider_profiles: profile %q mcp_servers has an empty server name", profile)
+		}
+		u, err := url.Parse(strings.TrimSpace(server.URL))
+		if err != nil || u.Host == "" || u.Scheme != "https" {
+			return fmt.Errorf("provider_profiles: profile %q mcp_servers entry %q has an unusable url %q (must be https)", profile, name, server.URL)
+		}
+	}
+	for host := range p.MCPAuth {
+		if strings.TrimSpace(host) == "" {
+			return fmt.Errorf("provider_profiles: profile %q mcp_auth has an empty host", profile)
+		}
+	}
+
+	// The credentialed rule sources, keyed by host. take rejects a second
+	// credentialed source on the same host.
+	sources := map[string]string{}
+	take := func(host, what string) error {
+		if prev, ok := sources[host]; ok {
+			return fmt.Errorf("provider_profiles: profile %q egress rule for host %q is declared twice (%s and %s); the gateway rejects two rules sharing a hostname",
+				profile, host, prev, what)
+		}
+		sources[host] = what
+		return nil
+	}
+	for _, host := range p.GitHosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" {
+			continue
+		}
+		if err := take(host, "git_hosts"); err != nil {
+			return err
+		}
+	}
+	if mh := p.ModelHost(); mh != "" {
+		if err := take(mh, "model_provider"); err != nil {
+			return err
+		}
+	}
+	if u, err := url.Parse(c.Multica.ServerURL); err == nil && u.Hostname() != "" {
+		if err := take(strings.ToLower(u.Hostname()), "the Multica server host"); err != nil {
+			return err
+		}
+	}
+	for agentID, b := range c.Bindings {
+		if b.Profile != profile {
+			continue
+		}
+		for _, cred := range b.Credentials {
+			host := strings.ToLower(strings.TrimSpace(cred.Host))
+			if host == "" {
+				continue
+			}
+			if err := take(host, fmt.Sprintf("agent_bindings credentials (agent %q)", agentID)); err != nil {
+				return err
+			}
+		}
+	}
+	for host := range p.MCPAuth {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" {
+			continue
+		}
+		if p.MCPShareModelHost && host == p.ModelHost() {
+			continue // the model rule covers this host by explicit opt-in
+		}
+		if err := take(host, "mcp_auth"); err != nil {
+			return err
+		}
+	}
+
+	// The MCP allow-only sources (operator servers and mcp_hosts) collapse to
+	// a host set: one gateway host may serve many servers, and the operator
+	// may declare a server on a host it also allowlists for agents. Each
+	// distinct host must then be covered by a credential (mcp_auth — the
+	// credential rule makes it reachable) or collide with nothing: a second
+	// rule on a credentialed host would tie at the gateway, not at load.
+	mcpHosts2 := map[string]string{} // host -> human source, for the error
+	for name, server := range p.MCPServers {
+		u, err := url.Parse(strings.TrimSpace(server.URL))
+		if err != nil || u.Host == "" || u.Scheme != "https" {
+			continue // already rejected above with a dedicated message
+		}
+		host := strings.ToLower(u.Hostname())
+		if _, ok := mcpHosts2[host]; !ok {
+			mcpHosts2[host] = fmt.Sprintf("mcp_servers entry %q", name)
+		}
+	}
+	for _, host := range p.MCPHosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host == "" {
+			continue
+		}
+		if _, ok := mcpHosts2[host]; !ok {
+			mcpHosts2[host] = "mcp_hosts"
+		}
+	}
+	for host, what := range mcpHosts2 {
+		if _, ok := p.MCPAuth[host]; ok {
+			continue // covered by the credential rule; no separate rule is emitted
+		}
+		if p.MCPShareModelHost && host == p.ModelHost() {
+			continue // covered by the model rule by explicit opt-in
+		}
+		if prev, ok := sources[host]; ok {
+			return fmt.Errorf("provider_profiles: profile %q egress rule for host %q is declared twice (%s and %s); the gateway rejects two rules sharing a hostname — cover the host with mcp_auth, or set mcp_share_model_host for the model provider's host",
+				profile, host, prev, what)
 		}
 	}
 	return nil

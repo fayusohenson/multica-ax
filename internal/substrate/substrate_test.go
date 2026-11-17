@@ -179,7 +179,7 @@ func TestDefaultEgressRulesShape(t *testing.T) {
 	modelCred := CredentialRef{Namespace: "creds", Secret: "anthropic", Key: "key"}
 	multicaCred := CredentialRef{Namespace: "creds", Secret: "multica", Key: "token"}
 
-	rules, warnings := DefaultEgressRules(p, "multica.example.com", gitCreds, modelCred, multicaCred, nil, nil)
+	rules, warnings := DefaultEgressRules(p, "multica.example.com", gitCreds, modelCred, multicaCred, nil, nil, nil)
 
 	require.Empty(t, warnings)
 	// 2 git hosts + 1 model + 1 multica.
@@ -259,7 +259,7 @@ func TestDefaultEgressRulesModelAuthPerProvider(t *testing.T) {
 			rules, warnings := DefaultEgressRules(p, "",
 				nil,
 				CredentialRef{Namespace: "c", Secret: "s", Key: "k"},
-				CredentialRef{}, nil, nil)
+				CredentialRef{}, nil, nil, nil)
 			require.Empty(t, warnings)
 			require.Len(t, rules, 1)
 			require.Equal(t, []string{tt.host}, rules[0].Hostnames)
@@ -281,7 +281,7 @@ func TestDefaultEgressRulesWarnings(t *testing.T) {
 	modelCred := CredentialRef{Namespace: "cr", Secret: "m", Key: "t"}
 	multicaCred := CredentialRef{Namespace: "cr", Secret: "mc", Key: "t"}
 
-	rules, warnings := DefaultEgressRules(p, "", gitCreds, modelCred, multicaCred, nil, nil)
+	rules, warnings := DefaultEgressRules(p, "", gitCreds, modelCred, multicaCred, nil, nil, nil)
 
 	require.Len(t, rules, 2)
 	require.Equal(t, []string{"github.com"}, rules[0].Hostnames)
@@ -294,7 +294,7 @@ func TestDefaultEgressRulesWarnings(t *testing.T) {
 
 func TestDefaultEgressRulesDotProviderIsHostname(t *testing.T) {
 	p := config.Profile{GitHosts: []string{}, ModelProvider: "custom.example.com"}
-	rules, _ := DefaultEgressRules(p, "", nil, CredentialRef{Namespace: "c", Secret: "s", Key: "k"}, CredentialRef{}, nil, nil)
+	rules, _ := DefaultEgressRules(p, "", nil, CredentialRef{Namespace: "c", Secret: "s", Key: "k"}, CredentialRef{}, nil, nil, nil)
 	require.Len(t, rules, 1)
 	require.Equal(t, []string{"custom.example.com"}, rules[0].Hostnames)
 }
@@ -823,4 +823,106 @@ func TestSplitEndpoint(t *testing.T) {
 		require.Contains(t, err.Error(), "host:port without a URL path", in)
 		require.Contains(t, err.Error(), in, "the error must name the configured endpoint", in)
 	}
+}
+
+func TestDefaultEgressRulesOperatorMCPRules(t *testing.T) {
+	base := func() config.Profile {
+		return config.Profile{
+			GitHosts:      []string{},
+			ModelProvider: "gw.model",
+		}
+	}
+
+	// Two operator servers on one gateway host: one rule (plus the profile's
+	// model rule, emitted with an empty ref here).
+	p := base()
+	p.MCPServers = map[string]config.MCPServer{
+		"tools":  {URL: "https://mcp.example.com/v1"},
+		"search": {URL: "https://mcp.example.com/search"},
+	}
+	rules, warnings := DefaultEgressRules(p, "", nil, CredentialRef{}, CredentialRef{}, nil, nil, nil)
+	require.Empty(t, warnings)
+	require.Len(t, rules, 2)
+	byHost0 := map[string]EgressRule{}
+	for _, r := range rules {
+		byHost0[r.Hostnames[0]] = r
+	}
+	mcpRule := byHost0["mcp.example.com"]
+	require.Empty(t, mcpRule.Header, "no credential: allow-only")
+
+	// The same host in mcp_servers and mcp_hosts: still one rule.
+	p.MCPHosts = []string{"mcp.example.com"}
+	rules, _ = DefaultEgressRules(p, "", nil, CredentialRef{}, CredentialRef{}, nil, nil, nil)
+	require.Len(t, rules, 2)
+	for _, r := range rules {
+		if r.Hostnames[0] == "mcp.example.com" {
+			require.Empty(t, r.Header)
+		}
+	}
+
+	// mcp_auth turns the host's rule into a credential rule, with the
+	// operator's header/prefix and the deterministic ref.
+	creds := map[string]CredentialRef{
+		"mcp.example.com": MCPCredentialRef("creds", "profile", "mcp.example.com"),
+	}
+	p.MCPAuth = map[string]config.MCPCredential{
+		"mcp.example.com": {Header: "X-Api-Key", Prefix: ""},
+	}
+	rules, _ = DefaultEgressRules(p, "", nil, CredentialRef{}, CredentialRef{}, nil, nil, creds)
+	require.Len(t, rules, 2)
+	byHost1 := map[string]EgressRule{}
+	for _, r := range rules {
+		byHost1[r.Hostnames[0]] = r
+	}
+	require.Equal(t, "X-Api-Key", byHost1["mcp.example.com"].Header)
+	require.Equal(t, "", byHost1["mcp.example.com"].Prefix)
+	require.Equal(t, "ate-secret://k8s.io/default/creds/multica-profile-mcp-mcp.example.com/token", byHost1["mcp.example.com"].CredentialURI)
+
+	// Default header/prefix: Authorization + "Bearer ".
+	p.MCPAuth = map[string]config.MCPCredential{"mcp.example.com": {}}
+	rules, _ = DefaultEgressRules(p, "", nil, CredentialRef{}, CredentialRef{}, nil, nil, creds)
+	for _, r := range rules {
+		if r.Hostnames[0] == "mcp.example.com" {
+			require.Equal(t, "Authorization", r.Header)
+			require.Equal(t, "Bearer ", r.Prefix)
+		}
+	}
+
+	// An agent-configured host (mcp_hosts) on a credentialed host gets the
+	// credential rule too; an uncovered host stays allow-only.
+	p.MCPHosts = []string{"mcp.example.com", "agent-only.example.com"}
+	rules, _ = DefaultEgressRules(p, "", nil, CredentialRef{}, CredentialRef{}, nil, nil, creds)
+	require.Len(t, rules, 2)
+	byHost := map[string]EgressRule{}
+	for _, r := range rules {
+		byHost[r.Hostnames[0]] = r
+	}
+	require.NotEmpty(t, byHost["mcp.example.com"].CredentialURI)
+	require.Empty(t, byHost["agent-only.example.com"].CredentialURI)
+	require.Empty(t, byHost["agent-only.example.com"].Header)
+
+	// mcp_share_model_host: MCP traffic to the model host rides the model
+	// rule — no separate rule, no tie.
+	p = base()
+	p.MCPShareModelHost = true
+	p.MCPServers = map[string]config.MCPServer{"tools": {URL: "https://gw.model/mcp"}}
+	p.MCPHosts = []string{"gw.model"}
+	modelCred := CredentialRef{Namespace: "creds", Secret: "m", Key: "api-key"}
+	rules, _ = DefaultEgressRules(p, "", nil, modelCred, CredentialRef{}, nil, nil, nil)
+	require.Len(t, rules, 1)
+	require.Equal(t, []string{"gw.model"}, rules[0].Hostnames, "only the model rule remains")
+	require.NotEmpty(t, rules[0].CredentialURI)
+
+	// Without the share flag the overlap is a config error at load; the
+	// assembly here still emits both (defense in depth: Load is the gate).
+	p.MCPShareModelHost = false
+	rules, _ = DefaultEgressRules(p, "", nil, modelCred, CredentialRef{}, nil, nil, nil)
+	require.Len(t, rules, 2)
+}
+
+func TestMCPCredentialRefShape(t *testing.T) {
+	ref := MCPCredentialRef("creds", "alpha", "mcp.example.com")
+	require.Equal(t, "creds", ref.Namespace)
+	require.Equal(t, "token", ref.Key)
+	require.Contains(t, ref.Secret, "multica-alpha-mcp-")
 }

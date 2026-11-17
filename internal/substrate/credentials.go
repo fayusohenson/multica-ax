@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -211,16 +212,7 @@ func (c *secretCredentials) DeleteSecret(ctx context.Context, ns, name string) e
 // "google"/"gemini"/"google-…"/"gemini-…", and "" for anything else (literal
 // hosts, other providers, unknown values).
 func providerFamily(p config.Profile) string {
-	m := strings.ToLower(strings.TrimSpace(p.ModelProvider))
-	switch {
-	case m == "anthropic" || strings.HasPrefix(m, "anthropic-"):
-		return "anthropic"
-	case m == "google" || m == "gemini" || strings.HasPrefix(m, "google-") ||
-		strings.HasPrefix(m, "gemini-"):
-		return "google"
-	default:
-		return ""
-	}
+	return p.ModelFamily()
 }
 
 // modelProviderHost maps a Profile.ModelProvider to its API hostname. A value
@@ -229,26 +221,7 @@ func providerFamily(p config.Profile) string {
 // "anthropic-beta" or "google-vertex"). An unknown value with no dot yields ""
 // (no model rule; documented behavior).
 func modelProviderHost(p config.Profile) string {
-	m := strings.ToLower(strings.TrimSpace(p.ModelProvider))
-	if strings.Contains(m, ".") {
-		return m
-	}
-	switch providerFamily(p) {
-	case "anthropic":
-		return "api.anthropic.com"
-	case "google":
-		return "generativelanguage.googleapis.com"
-	}
-	switch {
-	case m == "openai" || strings.HasPrefix(m, "openai-"):
-		return "api.openai.com"
-	case m == "openrouter" || strings.HasPrefix(m, "openrouter-"):
-		return "openrouter.ai"
-	case m == "mistral" || strings.HasPrefix(m, "mistral-"):
-		return "api.mistral.ai"
-	default:
-		return ""
-	}
+	return p.ModelHost()
 }
 
 // ModelAuthHeader returns the egress credential header and value prefix for a
@@ -286,18 +259,23 @@ type AgentCred struct {
 // per git host (prefix "Basic " when a credential is usable, pass-through
 // otherwise), one for the model provider endpoint (header and prefix from
 // ModelAuthHeader), one for the Multica server host (prefix "Bearer "), one
-// per agent-scoped credential host, and one per allowlisted MCP host. The
-// Multica server hostname is passed explicitly (it lives on the Config, not
-// the Profile). All credential URIs are
+// per agent-scoped credential host, and one per operator/allowlisted MCP
+// host. The Multica server hostname is passed explicitly (it lives on the
+// Config, not the Profile). All credential URIs are
 // ate-secret://k8s.io/default/<namespace>/<secret>/<key>. No cleartext http
 // rules are emitted.
 //
+// MCP rule precedence per host (see the MCP comment below): a host covered by
+// p.MCPAuth emits the credential-replacement rule keyed by mcpCreds[host];
+// every other MCP host is allow-only. mcp_share_model_host skips MCP hosts
+// equal to the model provider's host (the model rule covers them).
+//
 // It returns the rules plus a slice of human-readable warnings describing
 // configured inputs that produced no rule (an unrecognized model provider
-// with no dot, or an empty agent credential host). A git host without a
-// usable credential is not a warning: the pass-through rule is the intended
-// anonymous-clone configuration.
-func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map[string]CredentialRef, modelCred, multicaCred CredentialRef, agentCreds map[string]AgentCred, mcpHosts []string) (rules []EgressRule, warnings []string) {
+// with no dot, an empty agent credential host, or an unusable operator
+// mcp_servers URL). A git host without a usable credential is not a warning:
+// the pass-through rule is the intended anonymous-clone configuration.
+func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map[string]CredentialRef, modelCred, multicaCred CredentialRef, agentCreds map[string]AgentCred, mcpHosts []string, mcpCreds map[string]CredentialRef) (rules []EgressRule, warnings []string) {
 	for _, host := range p.GitHosts {
 		ref, ok := gitCreds[host]
 		if ok && ref != (CredentialRef{}) {
@@ -356,17 +334,63 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 		})
 	}
 
-	// MCP allowlist hosts: reachable, no credential attached. Auth for such a
-	// host comes from an agent-scoped credential rule above.
-	for _, host := range mcpHosts {
+	// MCP rules. One rule per host: the gateway rejects two rules sharing a
+	// hostname, and the same host may legitimately carry several servers
+	// (one gateway) or appear in both the operator declarations and the
+	// agent allowlist. Rule precedence per host:
+	//   1. A credentialed source (mcp_auth) → the rule carries the header
+	//      replacement.
+	//   2. Otherwise allow-only (operator servers, mcp_hosts) → reachable,
+	//      no injection.
+	// A host covered by the model provider's rule (mcp_share_model_host) is
+	// skipped entirely: that rule already makes the host reachable, and
+	// OpenCode's provider config supplies the Authorization header itself.
+	// MCPAuth keys are lowercase hostnames (normalized at load), and mcpCreds
+	// carries the matching credential refs under the same keys.
+	mcpSeen := map[string]bool{}
+	emitMCP := func(host string) {
 		host = strings.ToLower(strings.TrimSpace(host))
-		if host == "" {
-			continue
+		if host == "" || mcpSeen[host] {
+			return
+		}
+		mcpSeen[host] = true
+		if p.MCPShareModelHost && host == modelProviderHost(p) {
+			return // covered by the model provider's rule
+		}
+		if cred, ok := p.MCPAuth[host]; ok {
+			header, prefix := mcpAuthHeader(cred)
+			rules = append(rules, EgressRule{
+				Hostnames:     []string{host},
+				Header:        header,
+				Prefix:        prefix,
+				CredentialURI: credentialURI(mcpCreds[host]),
+			})
+			return
 		}
 		rules = append(rules, EgressRule{Hostnames: []string{host}})
 	}
+	for name, server := range p.MCPServers {
+		u, err := url.Parse(strings.TrimSpace(server.URL))
+		if err != nil || u.Hostname() == "" {
+			// Config validation rejects this at load; skip defensively.
+			warnings = append(warnings, fmt.Sprintf("operator mcp server %q has an unusable url %q; no egress rule emitted", name, server.URL))
+			continue
+		}
+		emitMCP(u.Hostname())
+	}
+	for _, host := range mcpHosts {
+		emitMCP(host)
+	}
 
 	return rules, warnings
+}
+
+// mcpAuthHeader returns the credential-replacement header and value prefix
+// for one MCPCredential. An empty Header defaults to "Authorization" with
+// the "Bearer " prefix; a set Header without Prefix sends the credential
+// value unprefixed.
+func mcpAuthHeader(cred config.MCPCredential) (header, prefix string) {
+	return MCPAuthHeader(cred)
 }
 
 // credentialURI renders the k8s.io provider credential URI. The path begins

@@ -81,6 +81,21 @@ func ModelHost(p config.Profile) string {
 	return modelProviderHost(p)
 }
 
+// MCPCredentialRef names the per-profile MCP egress credential Secret:
+// multica-<profile>-mcp-<host> under key "token". The value format follows
+// the rule's prefix (raw key for Bearer, base64("user:pat") for Basic). The
+// operator's SecretName/SecretKey overrides (config MCPCredential) replace
+// the deterministic name when the credential already lives in an
+// operator-managed Secret. Operator-declared and profile-scoped: every actor
+// of the profile gets the egress rule.
+func MCPCredentialRef(namespace, profileName, host string) CredentialRef {
+	return CredentialRef{
+		Namespace: namespace,
+		Secret:    SanitizeSecretName(fmt.Sprintf("multica-%s-mcp-%s", profileName, host)),
+		Key:       "token",
+	}
+}
+
 // EgressHostFromURL returns the hostname (no port) of a configured URL. It
 // returns "" when the value is empty or cannot be parsed as an absolute URL.
 func EgressHostFromURL(rawURL string) string {

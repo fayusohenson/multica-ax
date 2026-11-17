@@ -235,7 +235,13 @@ Provider profiles and agent bindings live in the same JSON config:
 - `mcp_hosts` allowlists the hostnames of remote MCP servers an agent may
   configure; `mcp_local: true` additionally allows local (command) servers in
   the sandbox (off by default). Agent-configured servers outside the allowlist
-  are dropped and named in the run's prompt notices.
+  are dropped and named in the run's prompt notices. `mcp_servers` declares
+  operator-owned servers in git (written every run, winning name collisions);
+  `mcp_auth` gives a host a gateway-injected credential so the workspace never
+  carries credential material; `mcp_share_model_host` explicitly rides MCP
+  traffic on the model provider's rule. Host overlaps with differing
+  credential semantics fail at load, never at claim time. See deploy/README's
+  "Operator MCP servers".
 - Per-agent `credentials` in a binding declare egress credentials scoped to
   that agent only (deterministic Secrets under
   `multica-agent-cred-<agent-id>-<host>`, key `token`; value follows the

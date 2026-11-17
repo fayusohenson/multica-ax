@@ -336,3 +336,84 @@ func TestSanitizeSkillNames(t *testing.T) {
 	_, ok = sanitizeSkillFilePath("/absolute")
 	require.False(t, ok)
 }
+
+// Operator MCP servers are written into the actor config every run and win
+// name collisions with agent-configured servers.
+func TestMaterializeAgentConfig_OperatorMCPServers(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecSubstrate())
+	task := materializeTask()
+	// An agent-configured server with the same name loses to the operator.
+	task.AgentMCPConfig = []byte(`{"mcpServers":{"tools":{"url":"https://mcp.example.com/agent"},"agentown":{"url":"https://mcp.example.com/agent2"}}}`)
+
+	p := mcpProfile()
+	p.MCPServers = map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/operator"}}
+
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	require.NoError(t, err)
+
+	mcp, _ := materializedConfig(t, h.prov.sess)
+	require.Len(t, mcp, 2)
+	require.Contains(t, string(mcp["tools"]), "operator", "the operator entry wins the collision")
+	require.Contains(t, string(mcp["agentown"]), "agent2")
+	require.NotContains(t, string(mcp["tools"]), "agent")
+}
+
+// Entries on a credentialed host carry the placeholder header — the actor
+// workspace never holds credential material. Agent-supplied header values on
+// such a host are replaced by the placeholder too (the gateway discards the
+// received value anyway).
+func TestMaterializeAgentConfig_MCPAuthPlaceholder(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecSubstrate())
+	task := materializeTask()
+	task.AgentMCPConfig = []byte(`{"mcpServers":{"agent":{"url":"https://mcp.example.com/v1","headers":{"Authorization":"Bearer sk-agent-secret","X-Keep":"yes"}}}}`)
+
+	p := mcpProfile()
+	p.MCPServers = map[string]config.MCPServer{"operator": {URL: "https://mcp.example.com/operator"}}
+	p.MCPAuth = map[string]config.MCPCredential{"mcp.example.com": {}}
+
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	require.NoError(t, err)
+
+	data, ok := h.prov.sess.writtenFile("opencode.json")
+	require.True(t, ok)
+	// The written bytes carry no credential material: the agent's own header
+	// value was replaced with the gateway placeholder.
+	require.NotContains(t, string(data), "sk-agent-secret")
+	require.Contains(t, string(data), "placeholder-injected-at-egress")
+
+	var written struct {
+		MCP map[string]struct {
+			Headers map[string]string `json:"headers"`
+			URL     string            `json:"url"`
+		} `json:"mcp"`
+	}
+	require.NoError(t, json.Unmarshal(data, &written))
+	for _, name := range []string{"operator", "agent"} {
+		require.Equal(t, "Bearer placeholder-injected-at-egress", written.MCP[name].Headers["Authorization"], name)
+	}
+	require.Equal(t, "yes", written.MCP["agent"].Headers["X-Keep"], "other headers survive")
+}
+
+// Hosts covered by mcp_share_model_host get no placeholder: OpenCode's
+// provider config supplies the Authorization shape there.
+func TestMaterializeAgentConfig_SharedModelHostNoPlaceholder(t *testing.T) {
+	cfg := withMCPProfile()
+	p := cfg.Profiles["default"]
+	p.ModelProvider = "mcp.example.com"
+	p.MCPShareModelHost = true
+	cfg.Profiles["default"] = p
+
+	h := newHarness(t, cfg)
+	orch := h.orchestrator(newRecSubstrate())
+	task := materializeTask()
+	p.MCPServers = map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/mcp"}}
+
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	require.NoError(t, err)
+
+	mcp, _ := materializedConfig(t, h.prov.sess)
+	require.Contains(t, string(mcp["tools"]), "mcp.example.com")
+	require.NotContains(t, string(mcp["tools"]), "placeholder-injected-at-egress")
+}

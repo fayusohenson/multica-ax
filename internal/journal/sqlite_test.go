@@ -626,6 +626,25 @@ func TestFingerprintChangesOnAgentConfigChange(t *testing.T) {
 		"same fragment -> same digest")
 }
 
+// Operator MCP declarations are fingerprint inputs too: adding or changing
+// mcp_servers / mcp_auth recreates affected actors on their next run.
+func TestFingerprintChangesOnOperatorMCPChange(t *testing.T) {
+	p1 := config.Profile{ActorTemplate: "a", Model: "m"}
+	p2 := config.Profile{ActorTemplate: "a", Model: "m",
+		MCPServers: map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/v1"}}}
+	p3 := config.Profile{ActorTemplate: "a", Model: "m",
+		MCPServers: map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/v1"}},
+		MCPAuth:    map[string]config.MCPCredential{"mcp.example.com": {}}}
+
+	base := Fingerprint("profile", p1, "repo", "branch")
+	require.NotEqual(t, base, Fingerprint("profile", p2, "repo", "branch"), "adding mcp_servers changes the digest")
+	require.NotEqual(t, Fingerprint("profile", p2, "repo", "branch"), Fingerprint("profile", p3, "repo", "branch"), "adding mcp_auth changes the digest")
+	require.Equal(t,
+		Fingerprint("profile", p3, "repo", "branch"),
+		Fingerprint("profile", p3, "repo", "branch"),
+		"same declarations -> same digest")
+}
+
 func TestConcurrentUpdateRunSerialize(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
