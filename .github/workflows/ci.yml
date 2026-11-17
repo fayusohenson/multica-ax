@@ -125,6 +125,17 @@ jobs:
           git -C "${RUNNER_TEMP}/substrate" fetch --depth 1 origin "${SUBSTRATE_REF}"
           git -C "${RUNNER_TEMP}/substrate" checkout "${SUBSTRATE_REF}"
           echo "SUBSTRATE_SRC=${RUNNER_TEMP}/substrate" >> "$GITHUB_ENV"
+      - name: free runner disk
+        # The kind suite loads the actor base (~1.6 GB), the fixture agent and
+        # the Substrate control plane on a ~14 GB runner root. The preinstalled
+        # toolchains and images crowd it out; reclaim them first.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/lib/jvm /opt/microsoft /opt/google /usr/local/share/powershell
+          docker image prune -af
+          df -h /
       - name: create cluster and install substrate
         run: mise run kind-up
       - name: run integration suite
