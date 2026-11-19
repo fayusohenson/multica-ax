@@ -320,6 +320,9 @@ type fakeControl struct {
 	suspendErr  error
 	revertErr   error
 	deleteErr   error
+	// createActorErr, when set, is returned from CreateActor verbatim (the
+	// NotFound case drives the memo-drop path in the orchestrator).
+	createActorErr error
 
 	existingTemplate *ateapi.ActorTemplate
 	// templateForGet, when set, serves every GetActorTemplate dynamically
@@ -348,6 +351,9 @@ func (f *fakeControl) CreateAtespace(_ context.Context, req *ateapi.CreateAtespa
 
 func (f *fakeControl) CreateActor(_ context.Context, req *ateapi.CreateActorRequest) (*ateapi.Actor, error) {
 	f.created = append(f.created, req)
+	if f.createActorErr != nil {
+		return nil, f.createActorErr
+	}
 	if f.createActorAlreadyExists {
 		f.createActorAlreadyExists = false
 		return nil, status.Error(codes.AlreadyExists, "already exists")
@@ -577,6 +583,12 @@ func TestAdapterNotFoundMapping(t *testing.T) {
 	err = a.DeleteActor(context.Background(), "nope")
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrNotFound)
+
+	// A CreateActor whose referenced template was deleted out-of-band must
+	// surface ErrNotFound so the orchestrator can drop its claim-time
+	// provisioning memo and re-provision on the next claim.
+	fc.createActorErr = status.Error(codes.NotFound, "actor template not found")
+	require.ErrorIs(t, a.CreateActor(context.Background(), "a1", "opencode"), ErrNotFound)
 
 	// The fake ResumeActor overrides GetActor; NotFound needs the dedicated server below.
 	_, err = a.ResumeActor(context.Background(), "nope")

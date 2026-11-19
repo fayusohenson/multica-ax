@@ -12,65 +12,6 @@ import (
 	"github.com/fayusohenson/multica-substrate/internal/provider"
 )
 
-// cancelRun tears a run down without destroying its actor: the run is marked
-// cancelled, the provider turn is aborted, the bridge waits briefly for the
-// provider to settle, and the actor is suspended so partial work survives.
-// Teardown failures are best-effort and joined into the returned error; the
-// actor is still suspended (never deleted).
-//
-// Not wired into production (cancellation flows through the status poll in
-// status.go); retained for tests and programmatic use, so not dead code.
-func (o *Orchestrator) cancelRun(ctx context.Context, runID string) error {
-	r, err := o.Store.Run(ctx, runID)
-	if err != nil {
-		return fmt.Errorf("orchestrator: cancel run %q: %w", runID, err)
-	}
-
-	changed := false
-	if err := o.Store.UpdateRun(ctx, runID, func(rr *journal.Run) error {
-		switch rr.Status {
-		case statusDone, statusFailed:
-			// Cancellation must never clobber a finished run.
-			return nil
-		case statusCancelled:
-			return nil
-		}
-		rr.Status = statusCancelled
-		changed = true
-		return nil
-	}); err != nil {
-		return fmt.Errorf("orchestrator: mark run %q cancelled: %w", runID, err)
-	}
-	if !changed {
-		// Already terminal, or cancelled by someone else: the metric and the
-		// in-memory status belong to whoever made it terminal.
-		return nil
-	}
-	o.incRunState("cancelled")
-	r.Status = statusCancelled
-
-	var errs []error
-	sess, attachErr := o.attachProviderSession(ctx, &r)
-	if attachErr != nil {
-		errs = append(errs, attachErr)
-	} else {
-		if abortErr := sess.Abort(ctx); abortErr != nil {
-			errs = append(errs, fmt.Errorf("orchestrator: abort run %q: %w", runID, abortErr))
-		}
-		wait := o.cancelWait
-		if wait <= 0 {
-			wait = defaultCancelWait
-		}
-		if waitErr := o.waitForTerminalFor(ctx, sess, r.EventCursor, wait); waitErr != nil {
-			errs = append(errs, waitErr)
-		}
-		_ = sess.Close(ctx)
-	}
-
-	o.suspendAndTouch(ctx, &r)
-	return errors.Join(errs...)
-}
-
 // waitForTerminalFor waits at most wait for the provider stream to report a
 // terminal event. It also accepts a closed stream: V2 has no separate idle
 // event, so a closed stream means the aborted turn will not report again.

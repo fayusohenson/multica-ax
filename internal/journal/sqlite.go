@@ -310,12 +310,6 @@ func (s *SQLiteStore) RunsByStatus(ctx context.Context, statuses ...RunStatus) (
 	return runsByStatus(ctx, s.db, statuses, questionPh)
 }
 
-// ActorLastActive returns the last activity time for an actor, or the zero time
-// (and nil error) when the actor has no recorded activity.
-func (s *SQLiteStore) ActorLastActive(ctx context.Context, actorName string) (time.Time, error) {
-	return actorLastActive(ctx, s.db, actorName, questionPh)
-}
-
 // TouchActor upserts the last-activity timestamp for an actor, atomically.
 func (s *SQLiteStore) TouchActor(ctx context.Context, actorName string, at time.Time) error {
 	return touchActor(ctx, s.db, actorName, at, questionPh)

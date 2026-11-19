@@ -25,9 +25,6 @@ type ActorState struct {
 	// "NOTFOUND" means the actor does not exist; "UNSPECIFIED" means the server
 	// returned an actor without a recognizable state.
 	State string
-
-	// Worker is the assigned worker's pod IP, when the actor is RUNNING.
-	Worker string
 }
 
 // StateNotFound is the actor state reported when the actor does not exist.
@@ -143,7 +140,8 @@ type Client interface {
 	// deny-all: a live policy from an earlier run would keep applying.
 	HasEgressPolicy(ctx context.Context, actorName string) (bool, error)
 
-	// CreateActor creates an Actor from a template.
+	// CreateActor creates an Actor from a template. A missing referenced
+	// template reports ErrNotFound (errors.Is-compatible).
 	CreateActor(ctx context.Context, actorName, templateName string) error
 
 	// ResumeActor resumes a suspended actor and returns its state. A missing

@@ -67,10 +67,6 @@ type Task struct {
 	// Kind is "issue" | "chat" | "squad"; see KindIssue/KindChat/KindSquad.
 	Kind string
 
-	// Prompt is the composed task content. Empty means "compose from the
-	// fields below"; see ComposePrompt.
-	Prompt string
-
 	IssueID         string
 	IssueIdentifier string
 	IssueTitle      string
@@ -495,17 +491,9 @@ func branchName(identifier, title string) string {
 }
 
 // ComposePrompt builds the prompt passed to OpenCode from a claimed Task. It is
-// a faithful-but-simple subset of the upstream prompt (extraction §8). When
-// t.Prompt is non-empty it is used verbatim (pre-composed by the caller),
-// except that a squad prompt always carries the leader bridge note (R23);
-// otherwise the prompt is assembled from the populated fields.
+// a faithful-but-simple subset of the upstream prompt (extraction §8); a squad
+// prompt always carries the leader bridge note (R23).
 func ComposePrompt(t Task) string {
-	if t.Prompt != "" {
-		if t.Kind == KindSquad {
-			return t.Prompt + "\n\n" + leaderBridgeNote
-		}
-		return t.Prompt
-	}
 	var b strings.Builder
 	writeRun := func() {
 		if t.RunID != "" {

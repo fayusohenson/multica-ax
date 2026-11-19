@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -257,6 +259,45 @@ func TestReconcile_FinalizingIssueDoesNotTransition(t *testing.T) {
 	st, err := sub.ActorState(context.Background(), r.ActorName)
 	require.NoError(t, err)
 	require.Equal(t, "SUSPENDED", st.State)
+}
+
+// A durably finalizing run's completion can be a replay: the previous process
+// completed the task but died before the done-mark committed. When Multica
+// definitively refuses the replay (the task is already terminal server-side),
+// the run is finished, not reported as a failure, and the restart notice is
+// skipped — the original process did advance the issue.
+func TestReconcile_FinalizingIssueCompletionRefusedMarksDone(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecSubstrate()
+	orch := h.orchestrator(sub)
+	task := issueTask()
+
+	r := seedRun(t, h, task, "fp", "sess-1")
+	r = updateRun(t, h, r.ID, func(rr *journal.Run) error {
+		rr.Status = statusFinalizing
+		rr.FinalText = "done"
+		rr.IssueRevision = "7"
+		rr.Payload = sanitizedPayload(t, task)
+		return nil
+	})
+	require.NoError(t, sub.Client.CreateActor(context.Background(), r.ActorName, "tmpl-a"))
+	h.mc.completeErr = &multicaclient.APIError{
+		Status: http.StatusConflict,
+		Method: http.MethodPost,
+		Path:   "/api/daemon/tasks/" + task.TaskID + "/complete",
+	}
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	require.Equal(t, 1, h.mc.completionAttempts(), "the replayed completion was attempted once")
+	require.Empty(t, h.mc.failedSnapshot(), "no FailTask for a task the server already ended")
+
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusDone, got.Status, "the remote outcome is authoritative; the run is done")
+
+	require.Empty(t, h.mc.transcriptSnapshot(),
+		"the restart notice must not be posted: the original completion already advanced the issue")
 }
 
 // Squad delivery is not idempotent; never replay.
@@ -1056,9 +1097,13 @@ func TestTTLReaperDeletesStaleActor(t *testing.T) {
 		orch.TTLReaper(ctx)
 	}()
 
+	futureCutoff := func() []string {
+		stale, err := h.store.StaleActors(context.Background(), now.Add(time.Hour))
+		require.NoError(t, err)
+		return stale
+	}
 	require.Eventually(t, func() bool {
-		last, err := h.store.ActorLastActive(context.Background(), "stale-actor")
-		return err == nil && last.IsZero()
+		return !slices.Contains(futureCutoff(), "stale-actor")
 	}, 2*time.Second, time.Millisecond, "the stale actor's activity row must be deleted")
 
 	cancel()
@@ -1066,9 +1111,7 @@ func TestTTLReaperDeletesStaleActor(t *testing.T) {
 
 	require.Contains(t, strings.Join(sub.callSnapshot(), ","), "DeleteActor")
 
-	live, err := h.store.ActorLastActive(context.Background(), "live-actor")
-	require.NoError(t, err)
-	require.False(t, live.IsZero(), "an actor with an in-flight run must be skipped")
+	require.Contains(t, futureCutoff(), "live-actor", "an actor with an in-flight run must be skipped")
 }
 
 func TestTTLReaperDeletesTokenSecret(t *testing.T) {
@@ -1112,12 +1155,13 @@ func TestTTLReaper_ReapsCancelledRunActor(t *testing.T) {
 
 	require.NoError(t, orch.reapStaleActors(context.Background()))
 
-	last, err := h.store.ActorLastActive(context.Background(), "cancelled-actor")
+	future := now.Add(time.Hour)
+	stale, err := h.store.StaleActors(context.Background(), future)
 	require.NoError(t, err)
-	require.True(t, last.IsZero(), "a cancelled run must not keep its actor alive")
+	require.NotContains(t, stale, "cancelled-actor", "a cancelled run must not keep its actor alive")
 	require.Contains(t, strings.Join(sub.callSnapshot(), ","), "DeleteActor")
 
-	live, err := h.store.ActorLastActive(context.Background(), "streaming-actor")
+	stale, err = h.store.StaleActors(context.Background(), future)
 	require.NoError(t, err)
-	require.False(t, live.IsZero(), "an in-flight run still owns its actor")
+	require.Contains(t, stale, "streaming-actor", "an in-flight run still owns its actor")
 }

@@ -445,9 +445,9 @@ func TestStaleActorsAndDeleteActorActivity(t *testing.T) {
 	require.Equal(t, []string{"old"}, stale, "only actors strictly older than the cutoff are stale")
 
 	require.NoError(t, s.DeleteActorActivity(ctx, "old"))
-	last, err := s.ActorLastActive(ctx, "old")
+	stale, err = s.StaleActors(ctx, now.Add(-7*24*time.Hour))
 	require.NoError(t, err)
-	require.True(t, last.IsZero(), "deleted activity reads as zero")
+	require.NotContains(t, stale, "old", "deleted activity no longer lists the actor")
 
 	// Deleting an absent row is a no-op.
 	require.NoError(t, s.DeleteActorActivity(ctx, "never-there"))
@@ -682,29 +682,31 @@ func TestConcurrentUpdateRunSerialize(t *testing.T) {
 	}
 }
 
-func TestActorLastActiveTouchActor(t *testing.T) {
+func TestTouchActorUpsertsActivity(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 
-	// No row -> zero time, nil error.
-	last, err := s.ActorLastActive(ctx, "alice")
+	// No row: the actor is not listed as stale at any cutoff.
+	stale, err := s.StaleActors(ctx, time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
-	require.True(t, last.IsZero())
+	require.NotContains(t, stale, "alice", "an actor with no activity row is invisible to the sweep cutoffs")
 
 	// Touch upserts.
 	now := time.Now().UTC()
 	require.NoError(t, s.TouchActor(ctx, "alice", now))
-
-	last, err = s.ActorLastActive(ctx, "alice")
+	stale, err = s.StaleActors(ctx, now.Add(30*time.Second))
 	require.NoError(t, err)
-	require.Equal(t, now.UTC(), last.UTC())
+	require.Contains(t, stale, "alice", "the touched actor lists at a cutoff after its activity")
 
-	// Later touch overwrites.
-	later := now.Add(time.Minute)
+	// A later touch overwrites: the earlier cutoff no longer sees the row.
+	later := now.Add(2 * time.Minute)
 	require.NoError(t, s.TouchActor(ctx, "alice", later))
-	last, err = s.ActorLastActive(ctx, "alice")
+	stale, err = s.StaleActors(ctx, now.Add(30*time.Second))
 	require.NoError(t, err)
-	require.Equal(t, later.UTC(), last.UTC())
+	require.NotContains(t, stale, "alice", "the upsert moved the activity past the earlier cutoff")
+	stale, err = s.StaleActors(ctx, later.Add(time.Minute))
+	require.NoError(t, err)
+	require.Contains(t, stale, "alice", "the overwritten activity lists at the later cutoff")
 }
 
 func TestSQLitePing(t *testing.T) {
@@ -797,9 +799,15 @@ func TestMigrateRewritesLegacyTimestampFormat(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, base, got.UpdatedAt)
 	require.Equal(t, r.Deadline, got.Deadline)
-	last, err := s.ActorLastActive(ctx, "actor-legacy")
+
+	// The migrated activity timestamp orders correctly against sweep cutoffs
+	// (the legacy format broke lexicographic ordering).
+	stale, err := s.StaleActors(ctx, base.Add(time.Minute))
 	require.NoError(t, err)
-	require.Equal(t, base, last)
+	require.Contains(t, stale, "actor-legacy")
+	stale, err = s.StaleActors(ctx, base.Add(-time.Minute))
+	require.NoError(t, err)
+	require.NotContains(t, stale, "actor-legacy")
 }
 
 // A corrupt timestamp in the database must surface as an error, not as a

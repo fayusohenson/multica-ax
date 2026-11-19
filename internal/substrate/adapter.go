@@ -145,22 +145,11 @@ func mapState(s ateapi.ActorState) string {
 	}
 }
 
-func workerIP(a *ateapi.Actor) string {
-	if a == nil || a.Status == nil || a.Status.WorkerAssignment == nil {
-		return ""
-	}
-	ips := a.Status.WorkerAssignment.WorkerPodIps
-	if len(ips) == 0 {
-		return ""
-	}
-	return ips[0]
-}
-
 func stateFromActor(a *ateapi.Actor) ActorState {
 	if a == nil || a.Status == nil {
 		return ActorState{State: StateUnspecified}
 	}
-	return ActorState{State: mapState(a.Status.State), Worker: workerIP(a)}
+	return ActorState{State: mapState(a.Status.State)}
 }
 
 func isNotFound(err error) bool {
@@ -495,6 +484,14 @@ func (a *adapter) CreateActor(ctx context.Context, actorName, templateName strin
 		ActorTemplate: a.objectRef(templateName),
 	}
 	if _, err := a.client.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: actor}); err != nil {
+		if isNotFound(err) {
+			// The referenced template (or atespace) is absent. Surface the
+			// sentinel so callers can self-heal: the orchestrator's
+			// claim-time provisioning memo must drop for this template, so
+			// the next claim re-provisions it instead of failing every run
+			// until restart.
+			return fmt.Errorf("substrate: CreateActor %s: %w", actorName, ErrNotFound)
+		}
 		if status.Code(err) != codes.AlreadyExists {
 			return fmt.Errorf("substrate: CreateActor %s: %w", actorName, err)
 		}

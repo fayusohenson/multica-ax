@@ -346,6 +346,14 @@ func (o *Orchestrator) deleteExisting(ctx context.Context, actorName string) err
 
 func (o *Orchestrator) createAndResume(ctx context.Context, actorName, templateName string) error {
 	if err := o.Substrate.CreateActor(ctx, actorName, templateName); err != nil {
+		if errors.Is(err, substrate.ErrNotFound) {
+			// The versioned template is gone although a memoized claim-time
+			// provisioning succeeded (an operator's manual old-template
+			// cleanup can hit the live one). Drop the memo so the next
+			// claim re-provisions instead of failing every run until a
+			// bridge restart.
+			o.invalidateTemplateEnsured(templateName)
+		}
 		return fmt.Errorf("orchestrator: create actor %q: %w", actorName, err)
 	}
 	if err := o.resumeWithRetry(ctx, actorName); err != nil {
@@ -354,23 +362,27 @@ func (o *Orchestrator) createAndResume(ctx context.Context, actorName, templateN
 	return nil
 }
 
-// validateActorName reports whether name is a valid RFC-1123 label
-// (alphanumerics and '-', at most 63 characters, no leading/trailing '-').
-// Distinct entities must never collapse onto one name, so callers reject
-// instead of sanitizing (contrast substrate.SanitizeSecretName).
+// validateActorName reports whether name is a valid lowercase RFC-1123 label
+// (lowercase alphanumerics and '-', at most 63 characters, no leading/trailing
+// '-'). Actor names become Kubernetes object names, which are lowercase-only,
+// and the lowercased task-token Secret name must never fold two distinct
+// entities onto one Secret — so uppercase is bad server data like any other
+// non-label character. Distinct entities must never collapse onto one name,
+// so callers reject instead of sanitizing (contrast
+// substrate.SanitizeSecretName).
 func validateActorName(name string) error {
 	if name == "" || len(name) > 63 {
 		return fmt.Errorf("orchestrator: invalid actor name %q: must be 1-63 characters", name)
 	}
-	isAlnum := func(c byte) bool {
-		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+	isLowerAlnum := func(c byte) bool {
+		return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
 	}
-	if !isAlnum(name[0]) || !isAlnum(name[len(name)-1]) {
-		return fmt.Errorf("orchestrator: invalid actor name %q: must start and end with an alphanumeric", name)
+	if !isLowerAlnum(name[0]) || !isLowerAlnum(name[len(name)-1]) {
+		return fmt.Errorf("orchestrator: invalid actor name %q: must start and end with a lowercase alphanumeric", name)
 	}
 	for i := 0; i < len(name); i++ {
-		if c := name[i]; !isAlnum(c) && c != '-' {
-			return fmt.Errorf("orchestrator: invalid actor name %q: only alphanumerics and '-' are allowed", name)
+		if c := name[i]; !isLowerAlnum(c) && c != '-' {
+			return fmt.Errorf("orchestrator: invalid actor name %q: only lowercase alphanumerics and '-' are allowed", name)
 		}
 	}
 	return nil

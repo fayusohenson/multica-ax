@@ -1074,13 +1074,6 @@ func TestParseClaimPopulatesAllFields(t *testing.T) {
 	}
 }
 
-func TestComposePromptUsesPrecomposed(t *testing.T) {
-	tk := Task{Prompt: "precomposed", ChatMessage: "ignored"}
-	if got := ComposePrompt(tk); got != "precomposed" {
-		t.Fatalf("ComposePrompt = %q, want precomposed verbatim", got)
-	}
-}
-
 func TestIssuePopulatesAttachments(t *testing.T) {
 	fx := newFixture(t)
 	fx.issues["issue-1"] = map[string]any{

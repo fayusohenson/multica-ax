@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"path"
 	"strconv"
@@ -138,7 +137,7 @@ func (o *Orchestrator) deliverArtifact(ctx context.Context, task multicaclient.T
 		// A restarted bridge has no task token; the upload was never sent, so
 		// this is a definite skip rather than an ambiguous outcome.
 		return artifactReasonCredentialMissing
-	case err != nil && definitivelyRefusedUpload(err):
+	case err != nil && definitivelyRefused(err):
 		return artifactReasonRefused
 	case err != nil:
 		// Timeout, 5xx, transport or an unreadable response: the upload may
@@ -167,20 +166,6 @@ func transientArtifactReadError(fctx, ctx context.Context, err error) bool {
 		return false
 	}
 	return true
-}
-
-// definitivelyRefusedUpload reports whether Multica refused the upload, as
-// opposed to an ambiguous outcome that must not be replayed. Every 4xx is a
-// definitive rejection except request timeout and rate limiting, which may be
-// transient.
-func definitivelyRefusedUpload(err error) bool {
-	var apiErr *multicaclient.APIError
-	if !errors.As(err, &apiErr) {
-		return false
-	}
-	return apiErr.Status >= 400 && apiErr.Status < 500 &&
-		apiErr.Status != http.StatusRequestTimeout &&
-		apiErr.Status != http.StatusTooManyRequests
 }
 
 func uniqueArtifacts(files []provider.FileRef) []provider.FileRef {

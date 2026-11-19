@@ -290,12 +290,6 @@ func (s *PostgresStore) RunsByStatus(ctx context.Context, statuses ...RunStatus)
 	return runsByStatus(ctx, s.db, statuses, dollarPh)
 }
 
-// ActorLastActive returns the last activity time for an actor, or the zero time
-// (and nil error) when the actor has no recorded activity.
-func (s *PostgresStore) ActorLastActive(ctx context.Context, actorName string) (time.Time, error) {
-	return actorLastActive(ctx, s.db, actorName, dollarPh)
-}
-
 // TouchActor upserts the last-activity timestamp for an actor, atomically.
 // The write revalidates the journal advisory lock first, like every write
 // (see the type comment): a lock-less replica must fail fast.

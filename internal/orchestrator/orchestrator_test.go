@@ -2459,3 +2459,32 @@ func TestClaimLoop_RunDeadlineExpiryStillTearsDown(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "actor must end suspended")
 	require.True(t, h.prov.sess.isClosed(), "session must be closed")
 }
+
+// Actor names become Kubernetes object names (lowercase-only labels), and the
+// lowercased task-token Secret name must never fold two distinct entities onto
+// one Secret — so anything but a lowercase RFC-1123 label is bad server data,
+// rejected before any durable write.
+func TestValidateActorName(t *testing.T) {
+	for _, ok := range []string{
+		"multica-issue-1",
+		"multica-chat-01j8gex7qh",
+		"a",
+		strings.Repeat("a", 63),
+	} {
+		require.NoError(t, validateActorName(ok), ok)
+	}
+	for _, bad := range []string{
+		"",
+		strings.Repeat("a", 64),
+		"-leading",
+		"trailing-",
+		"under_score",
+		"dot.name",
+		// Uppercase is rejected, not folded: two entities differing only by
+		// case must not share an actor or a lowercased Secret name.
+		"Multica-Issue-1",
+		"multica-issue-01JABC",
+	} {
+		require.Error(t, validateActorName(bad), bad)
+	}
+}

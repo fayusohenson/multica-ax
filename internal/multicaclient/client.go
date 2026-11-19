@@ -159,7 +159,15 @@ func (c *client) do(ctx context.Context, method, path, token string, body any, o
 	if c.wsID != "" {
 		req.Header.Set("X-Workspace-ID", c.wsID)
 	}
-	resp, err := c.sendRequest(ctx, req, method, path, "multica: transport failed", 0)
+	// A 2xx response with nothing to decode is drained bounded, so the
+	// keep-alive connection survives the close (an unread body drops it, and
+	// the next call pays a fresh TCP+TLS handshake) — mirroring the non-2xx
+	// path's hygiene.
+	drainLimit := int64(0)
+	if out == nil {
+		drainLimit = 1 << 20
+	}
+	resp, err := c.sendRequest(ctx, req, method, path, "multica: transport failed", drainLimit)
 	if err != nil {
 		return err
 	}

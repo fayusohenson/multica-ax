@@ -29,9 +29,6 @@ type FakeClient struct {
 	// substrate.StateNotFound when absent.
 	State map[string]string
 
-	// Worker maps actor name to an assigned worker IP (optional fake detail).
-	Worker map[string]string
-
 	// Templates records the TemplateSpecs this fake has ensured, keyed by name.
 	Templates map[string]substrate.TemplateSpec
 
@@ -58,7 +55,6 @@ type FakeClient struct {
 func New() *FakeClient {
 	return &FakeClient{
 		State:     map[string]string{},
-		Worker:    map[string]string{},
 		Templates: map[string]substrate.TemplateSpec{},
 		Policies:  map[string][]substrate.EgressRule{},
 		Atespaces: map[string]bool{},
@@ -183,8 +179,8 @@ func (f *FakeClient) CreateActor(_ context.Context, actorName, _ string) error {
 	return nil
 }
 
-// ResumeActor marks the actor RUNNING with a worker IP; a missing actor
-// reports StateNotFound with a nil error. ResumeLatency is honored under ctx.
+// ResumeActor marks the actor RUNNING; a missing actor reports StateNotFound
+// with a nil error. ResumeLatency is honored under ctx.
 func (f *FakeClient) ResumeActor(ctx context.Context, actorName string) (substrate.ActorState, error) {
 	f.mu.Lock()
 	if err := f.method("ResumeActor"); err != nil {
@@ -208,9 +204,8 @@ func (f *FakeClient) ResumeActor(ctx context.Context, actorName string) (substra
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.Worker[actorName] = "10.0.0.1"
 	f.State[actorName] = "RUNNING"
-	return substrate.ActorState{State: "RUNNING", Worker: "10.0.0.1"}, nil
+	return substrate.ActorState{State: "RUNNING"}, nil
 }
 
 // ActorState returns the recorded state; absent actors report StateNotFound
@@ -224,7 +219,7 @@ func (f *FakeClient) ActorState(_ context.Context, actorName string) (substrate.
 	if f.State[actorName] == "" {
 		return substrate.ActorState{State: substrate.StateNotFound}, nil
 	}
-	return substrate.ActorState{State: f.State[actorName], Worker: f.Worker[actorName]}, nil
+	return substrate.ActorState{State: f.State[actorName]}, nil
 }
 
 // SuspendActor marks the actor SUSPENDED; a missing actor is ErrNotFound.
@@ -256,8 +251,8 @@ func (f *FakeClient) RevertActor(_ context.Context, actorName string) error {
 	return nil
 }
 
-// DeleteActor drops the actor's state and worker assignment; a missing actor
-// is idempotent success (nil), and egress policies are left untouched.
+// DeleteActor drops the actor's state; a missing actor is idempotent success
+// (nil), and egress policies are left untouched.
 func (f *FakeClient) DeleteActor(_ context.Context, actorName string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -265,7 +260,6 @@ func (f *FakeClient) DeleteActor(_ context.Context, actorName string) error {
 		return err
 	}
 	delete(f.State, actorName)
-	delete(f.Worker, actorName)
 	return nil
 }
 

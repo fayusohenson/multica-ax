@@ -403,6 +403,10 @@ func (o *Orchestrator) reconcileFinalizing(ctx context.Context, r *journal.Run) 
 
 // finalizeReconciledChat completes a chat task with the durable final text.
 // Completion uses the Multica user token, so no task credential is needed.
+// A completion Multica definitively refused means the task is already
+// terminal server-side (the completion can be a replay: the previous process
+// completed the task but died before the done-mark committed), so the run is
+// finished, never reported as a failure.
 func (o *Orchestrator) finalizeReconciledChat(ctx context.Context, r *journal.Run) error {
 	task, err := taskFromRun(r)
 	if err != nil {
@@ -411,6 +415,11 @@ func (o *Orchestrator) finalizeReconciledChat(ctx context.Context, r *journal.Ru
 			"chat run failed after a bridge restart", "restart-chat")
 	}
 	if err := o.Multica.CompleteTask(ctx, task, r.FinalText); err != nil {
+		if definitivelyRefused(err) {
+			o.logger.Warn("reconciled completion refused server-side; treating the task as already ended",
+				"run", r.ID, "task", r.TaskID, "error", err)
+			return o.markReconciledDone(ctx, r)
+		}
 		return o.failReconciledRun(ctx, r,
 			"chat completion failed after a bridge restart",
 			"chat run failed after a bridge restart", "restart-chat")
@@ -421,7 +430,10 @@ func (o *Orchestrator) finalizeReconciledChat(ctx context.Context, r *journal.Ru
 // finalizeReconciledIssue marks the run done without advancing the issue. A
 // restart has no task credential, so no in_review transition is possible; the
 // notice tells the user why the issue status did not move. Completion itself is
-// PAT-only, so it always runs.
+// PAT-only, so it always runs. A completion Multica definitively refused means
+// the previous process's completion already landed (the crash fell between
+// CompleteTask and the done-mark): the issue was advanced then, so the
+// restart notice is skipped and the run is finished, never failed.
 func (o *Orchestrator) finalizeReconciledIssue(ctx context.Context, r *journal.Run) error {
 	task, err := taskFromRun(r)
 	if err != nil {
@@ -430,6 +442,11 @@ func (o *Orchestrator) finalizeReconciledIssue(ctx context.Context, r *journal.R
 			"issue run failed after a bridge restart", "restart-issue")
 	}
 	if err := o.Multica.CompleteTask(ctx, task, r.FinalText); err != nil {
+		if definitivelyRefused(err) {
+			o.logger.Warn("reconciled completion refused server-side; treating the task as already ended",
+				"run", r.ID, "task", r.TaskID, "error", err)
+			return o.markReconciledDone(ctx, r)
+		}
 		return o.failReconciledRun(ctx, r,
 			"issue completion failed after a bridge restart",
 			"issue run failed after a bridge restart", "restart-issue")

@@ -88,8 +88,12 @@ func (o *Orchestrator) resolveTemplate(live config.Config, p config.Profile) (co
 // claim does not race the compile (a claim parked on placement 503s at the
 // router ingress). Memoized per process per template name: the inputs are
 // config-frozen, so one success covers the process lifetime and later claims
-// pay no substrate read. A failure is not memoized — the next claim retries,
-// which is the self-heal path.
+// pay no substrate read. Failures are not memoized — the next claim retries —
+// and a template deleted after a memoized success (an operator's manual
+// cleanup can hit the live one) is detected at actor creation: the NotFound
+// drops the memo (invalidateTemplateEnsured), so the claim after that
+// re-provisions instead of failing until restart. Both paths are the
+// self-heal.
 func (o *Orchestrator) ensureTemplateAtClaim(ctx context.Context, spec substrate.TemplateSpec) error {
 	o.templatesMu.Lock()
 	if o.templatesEnsured == nil {
@@ -111,6 +115,16 @@ func (o *Orchestrator) ensureTemplateAtClaim(ctx context.Context, spec substrate
 	o.templatesMu.Unlock()
 	o.logger.Info("actor template ensured at claim time", "template", spec.Name)
 	return nil
+}
+
+// invalidateTemplateEnsured drops the claim-time provisioning memo for one
+// versioned template name, so the next claim re-runs EnsureTemplate. Called
+// when actor creation reports the template absent: the server-side state is
+// not config-frozen, so a memoized success can go stale.
+func (o *Orchestrator) invalidateTemplateEnsured(name string) {
+	o.templatesMu.Lock()
+	defer o.templatesMu.Unlock()
+	delete(o.templatesEnsured, name)
 }
 
 // RunDeadlineFallback is the run deadline applied when the config leaves
@@ -294,9 +308,23 @@ type Orchestrator struct {
 // waiting context's Done: a waiter honors its own deadline instead of pinning
 // a concurrency slot past it, so the run fails at its own deadline and
 // ClaimLoop reports it rather than blocking until the holder finishes.
+//
+// An entry is dropped when its last holder releases and no waiter is parked
+// (or parking) on it, so the map tracks only actors with live or pending
+// runs instead of growing with the workspace's entity count over the process
+// lifetime.
 type actorLocks struct {
 	mu    sync.Mutex
-	locks map[string]chan struct{}
+	locks map[string]*actorLock
+}
+
+// actorLock is one actor's lock slot: the channel's buffered token is the
+// hold, and waiters counts lock calls parked in the acquire select. It is
+// incremented under the map mutex before parking, so a release can prune the
+// map entry only when no one can still hold a reference to the slot.
+type actorLock struct {
+	ch      chan struct{}
+	waiters int
 }
 
 // lock waits for name's lock slot or for ctx to expire, returning the unlock
@@ -304,19 +332,45 @@ type actorLocks struct {
 func (a *actorLocks) lock(ctx context.Context, name string) (func(), error) {
 	a.mu.Lock()
 	if a.locks == nil {
-		a.locks = make(map[string]chan struct{})
+		a.locks = make(map[string]*actorLock)
 	}
-	ch, ok := a.locks[name]
+	l, ok := a.locks[name]
 	if !ok {
-		ch = make(chan struct{}, 1)
-		a.locks[name] = ch
+		l = &actorLock{ch: make(chan struct{}, 1)}
+		a.locks[name] = l
 	}
+	l.waiters++
 	a.mu.Unlock()
+
 	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, nil
+	case l.ch <- struct{}{}:
+		a.mu.Lock()
+		l.waiters--
+		a.mu.Unlock()
+		return func() { a.release(name, l) }, nil
 	case <-ctx.Done():
+		a.mu.Lock()
+		l.waiters--
+		// A waiter that gives up is the last reference only when the slot
+		// is unheld; drop the dead entry instead of pinning it forever.
+		if l.waiters == 0 && len(l.ch) == 0 {
+			delete(a.locks, name)
+		}
+		a.mu.Unlock()
 		return nil, ctx.Err()
+	}
+}
+
+// release frees the slot and prunes the map entry when no waiter remains.
+func (a *actorLocks) release(name string, l *actorLock) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	<-l.ch
+	if l.waiters == 0 {
+		// No lock call is parked (or parking) on l: the next caller for
+		// this actor builds a fresh entry, so the map does not pin every
+		// entity the process has ever served.
+		delete(a.locks, name)
 	}
 }
 

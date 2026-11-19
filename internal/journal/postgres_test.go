@@ -291,7 +291,7 @@ func TestPostgresLatestRunByActor(t *testing.T) {
 	require.Equal(t, RunStatus("done"), got.Status)
 }
 
-func TestPostgresActorLastActiveAndTouch(t *testing.T) {
+func TestPostgresTouchActorUpsertsActivity(t *testing.T) {
 	url := os.Getenv("JOURNAL_POSTGRES_TEST_URL")
 	if url == "" {
 		t.Skip("JOURNAL_POSTGRES_TEST_URL not set")
@@ -299,22 +299,27 @@ func TestPostgresActorLastActiveAndTouch(t *testing.T) {
 	ctx := context.Background()
 	s := newTestPostgresStore(t, url)
 
-	last, err := s.ActorLastActive(ctx, "alice")
+	// No row: the actor is invisible to sweep cutoffs.
+	stale, err := s.StaleActors(ctx, time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
-	require.True(t, last.IsZero(), "absent actor reads as zero time")
+	require.NotContains(t, stale, "alice")
 
 	now := time.Now().UTC().Round(0)
 	require.NoError(t, s.TouchActor(ctx, "alice", now))
-	last, err = s.ActorLastActive(ctx, "alice")
+	stale, err = s.StaleActors(ctx, now.Add(30*time.Second))
 	require.NoError(t, err)
-	require.Equal(t, now, last)
+	require.Contains(t, stale, "alice")
 
-	// Touch is an upsert: a second call overwrites the timestamp.
-	later := now.Add(time.Minute)
+	// Touch is an upsert: a second call overwrites the timestamp, moving the
+	// activity past the earlier cutoff.
+	later := now.Add(2 * time.Minute)
 	require.NoError(t, s.TouchActor(ctx, "alice", later))
-	last, err = s.ActorLastActive(ctx, "alice")
+	stale, err = s.StaleActors(ctx, now.Add(30*time.Second))
 	require.NoError(t, err)
-	require.Equal(t, later, last)
+	require.NotContains(t, stale, "alice")
+	stale, err = s.StaleActors(ctx, later.Add(time.Minute))
+	require.NoError(t, err)
+	require.Contains(t, stale, "alice")
 }
 
 func TestPostgresStaleActorsAndDeleteActorActivity(t *testing.T) {
@@ -335,9 +340,6 @@ func TestPostgresStaleActorsAndDeleteActorActivity(t *testing.T) {
 	require.Equal(t, []string{"old"}, stale, "only actors strictly older than the cutoff are stale")
 
 	require.NoError(t, s.DeleteActorActivity(ctx, "old"))
-	last, err := s.ActorLastActive(ctx, "old")
-	require.NoError(t, err)
-	require.True(t, last.IsZero(), "deleted activity reads as zero")
 
 	// Deleting an absent row is a no-op.
 	require.NoError(t, s.DeleteActorActivity(ctx, "never-there"))
@@ -482,13 +484,13 @@ func TestPostgresWritesFailFastAfterLockLoss(t *testing.T) {
 	require.True(t, acquired)
 	require.NoError(t, s.CreateRun(ctx, mkRun("pg-lostlock", "claimed")))
 	require.NoError(t, s.TouchActor(ctx, "pg-lostlock-actor", time.Now().UTC()))
-	at, err := s.ActorLastActive(ctx, "pg-lostlock-actor")
+	stale, err := s.StaleActors(ctx, time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
-	require.False(t, at.IsZero(), "the revalidated TouchActor must have written the activity row")
+	require.Contains(t, stale, "pg-lostlock-actor", "the revalidated TouchActor must have written the activity row")
 	require.NoError(t, s.DeleteActorActivity(ctx, "pg-lostlock-actor"))
-	at, err = s.ActorLastActive(ctx, "pg-lostlock-actor")
+	stale, err = s.StaleActors(ctx, time.Now().UTC().Add(time.Hour))
 	require.NoError(t, err)
-	require.True(t, at.IsZero(), "the revalidated DeleteActorActivity must have removed the row")
+	require.NotContains(t, stale, "pg-lostlock-actor", "the revalidated DeleteActorActivity must have removed the row")
 }
 
 func TestPostgresEmptyInstanceIDDefaults(t *testing.T) {

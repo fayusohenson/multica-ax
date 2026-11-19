@@ -191,6 +191,21 @@ func isRevisionConflict(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Status == http.StatusConflict
 }
 
+// definitivelyRefused reports whether err is a definitive 4xx rejection from
+// Multica: the server saw the request and refused it, so a retry or replay
+// cannot succeed either. Request timeout and rate limiting stay transient.
+// Uploads use it to never replay an ambiguous write; the reconcile finalize
+// paths use it to recognize a completion the server already ended.
+func definitivelyRefused(err error) bool {
+	var apiErr *multicaclient.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.Status >= 400 && apiErr.Status < 500 &&
+		apiErr.Status != http.StatusRequestTimeout &&
+		apiErr.Status != http.StatusTooManyRequests
+}
+
 // Squad leader turn grammar, copied from the pinned upstream parser:
 // case-insensitive, leading whitespace allowed, Markdown emphasis tolerated
 // around labels and values.

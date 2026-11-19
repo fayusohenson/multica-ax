@@ -26,15 +26,6 @@ func TestComposePromptSquadCarriesLeaderBridgeNote(t *testing.T) {
 			t.Fatalf("squad prompt missing %q:\n%s", want, p)
 		}
 	}
-
-	// The bridge note is appended even to pre-composed prompts (R23).
-	pre := ComposePrompt(Task{Kind: "squad", Prompt: "precomposed"})
-	if !strings.HasPrefix(pre, "precomposed") {
-		t.Fatalf("precomposed squad prompt lost its content: %q", pre)
-	}
-	if !strings.Contains(pre, "OUTCOME: action | no_action | failed") {
-		t.Fatalf("precomposed squad prompt missing bridge note: %q", pre)
-	}
 }
 
 func TestComposePromptChatDoesNotListRawAttachmentNames(t *testing.T) {

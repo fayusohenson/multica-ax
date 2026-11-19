@@ -280,25 +280,6 @@ func runsByStatus(ctx context.Context, db *sql.DB, statuses []RunStatus, ph func
 // UPDATE clause is valid in both: Postgres keywords and EXCLUDED are
 // case-insensitive.
 
-// actorLastActive returns the last activity time for an actor, or the zero
-// time (and nil error) when the actor has no recorded activity.
-func actorLastActive(ctx context.Context, db *sql.DB, actorName string, ph func(i int) string) (time.Time, error) {
-	var raw string
-	err := db.QueryRowContext(ctx,
-		`SELECT last_active FROM actor_activity WHERE actor_name=`+ph(0), actorName).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, nil
-	}
-	if err != nil {
-		return time.Time{}, fmt.Errorf("journal: actor last active: %w", err)
-	}
-	t, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("journal: parse last_active: %w", err)
-	}
-	return t.UTC(), nil
-}
-
 // touchActor upserts the last-activity timestamp for an actor, atomically.
 func touchActor(ctx context.Context, db *sql.DB, actorName string, at time.Time, ph func(i int) string) error {
 	_, err := db.ExecContext(ctx, `
@@ -355,16 +336,37 @@ func pingStore(ctx context.Context, db *sql.DB) error {
 	return db.PingContext(ctx)
 }
 
+// currentTimestampLike is the SQL LIKE shape of a timestamp already stored in
+// the current fixed-width format: every underscore matches exactly one
+// character, so the pattern pins "date T time . nine fractional digits Z".
+// Legacy RFC3339Nano values (no fractional part, or fewer than nine digits)
+// do not match and are selected for rewriting.
+const currentTimestampLike = "____-__-__T__:__:__._________Z"
+
+// unmigratedRunTimestampsStmt and unmigratedActorTimestampsStmt select only
+// rows whose stored timestamps are NOT in the current format, so the
+// migration pass does not scan the (deliberately unbounded) runs table on
+// every open.
+var (
+	unmigratedRunTimestampsStmt = `SELECT id, deadline, updated_at FROM runs
+	WHERE deadline NOT LIKE '` + currentTimestampLike + `'
+	   OR updated_at NOT LIKE '` + currentTimestampLike + `'`
+
+	unmigratedActorTimestampsStmt = `SELECT actor_name, last_active FROM actor_activity
+	WHERE last_active NOT LIKE '` + currentTimestampLike + `'`
+)
+
 // migrateTimestampFormat rewrites timestamps stored in the legacy RFC3339Nano
 // timeStr format (its trailing-zero trimming broke lexicographic TEXT ordering
 // over deadline/updated_at/last_active) into the current fixed-width format.
-// Already-current rows re-format to themselves, so the pass is idempotent;
-// both backends call it at open.
+// The query filters to rows not already in the current format, so an
+// up-to-date database is not scanned at open. Already-current rows re-format
+// to themselves, so the pass is idempotent; both backends call it at open.
 func migrateTimestampFormat(ctx context.Context, db *sql.DB, ph func(i int) string) error {
 	// Rows are read fully before any UPDATE so the single-connection SQLite
 	// pool cannot deadlock on an open cursor.
 
-	rows, err := db.QueryContext(ctx, `SELECT id, deadline, updated_at FROM runs`)
+	rows, err := db.QueryContext(ctx, unmigratedRunTimestampsStmt)
 	if err != nil {
 		return fmt.Errorf("journal: migrate timestamp format: %w", err)
 	}
@@ -403,7 +405,7 @@ func migrateTimestampFormat(ctx context.Context, db *sql.DB, ph func(i int) stri
 		}
 	}
 
-	rows, err = db.QueryContext(ctx, `SELECT actor_name, last_active FROM actor_activity`)
+	rows, err = db.QueryContext(ctx, unmigratedActorTimestampsStmt)
 	if err != nil {
 		return fmt.Errorf("journal: migrate timestamp format: %w", err)
 	}
@@ -463,7 +465,6 @@ type Store interface {
 	// LatestRunByActor returns the most recently updated run for an actor name.
 	// ok is false when no run references that actor.
 	LatestRunByActor(ctx context.Context, actorName string) (r Run, ok bool, err error)
-	ActorLastActive(ctx context.Context, actorName string) (time.Time, error)
 	TouchActor(ctx context.Context, actorName string, at time.Time) error
 	// StaleActors returns the actor names whose recorded activity is strictly older than before, in deterministic order.
 	StaleActors(ctx context.Context, before time.Time) ([]string, error)
