@@ -49,6 +49,12 @@ FIXTURE_IMAGE_TAG="${FIXTURE_IMAGE_TAG:-it}"
 FIXTURE_IMAGE_DIGEST_FILE="${ROOT}/.state/.fixture-agent-image"
 OPENCODE_BASE_IMAGE="${OPENCODE_BASE_IMAGE:-ghcr.io/fayusohenson/multica-substrate-actor-base:dev}"
 OPENCODE_ACTOR_IMAGE="${OPENCODE_ACTOR_IMAGE:-ghcr.io/fayusohenson/multica-substrate-actor-opencode:dev}"
+# Optional published actor image (a release tag like 0.1.7 — no v prefix, the
+# way release images are tagged) that the real-OpenCode test image FROMs
+# instead of building the actor chain below. CI pins the latest release; the
+# local default (empty) builds the chain from this checkout so Dockerfile
+# edits are exercised before release.
+INTEGRATION_ACTOR_IMAGE_TAG="${INTEGRATION_ACTOR_IMAGE_TAG:-}"
 OPENCODE_REAL_REPO="${OPENCODE_REAL_REPO:-localhost:${REGISTRY_PORT}/multica-substrate-opencode-real}"
 OPENCODE_REAL_TAG="${OPENCODE_REAL_TAG:-it}"
 OPENCODE_REAL_DIGEST_FILE="${ROOT}/.state/.opencode-real-image"
@@ -340,11 +346,29 @@ fi
 printf '%s\n' "${fixture_digest}" >"${FIXTURE_IMAGE_DIGEST_FILE}"
 
 echo "Building the real-OpenCode integration image..."
-# The test image FROMs the production actor image, so build the actor chain
-# (base -> opencode) first, then the test image, then push and pin its digest.
-docker build -f "${ROOT}/images/base/Dockerfile" -t "${OPENCODE_BASE_IMAGE}" "${ROOT}/images/base" >/dev/null
-docker build -f "${ROOT}/images/opencode/Dockerfile" -t "${OPENCODE_ACTOR_IMAGE}" "${ROOT}/images/opencode" >/dev/null
-docker build -f "${ROOT}/images/opencode-real/Dockerfile" -t "${OPENCODE_REAL_REPO}:${OPENCODE_REAL_TAG}" "${ROOT}/images/opencode-real" >/dev/null
+# The test image FROMs the production actor image. With no pin it is built
+# from this checkout (base -> opencode -> opencode-real) so local Dockerfile
+# edits are exercised. When INTEGRATION_ACTOR_IMAGE_TAG names a published
+# release (CI pins the latest), the published actor image is used directly —
+# the same published-images shortcut INTEGRATION_SUBSTRATE_IMAGE_TAG takes
+# for the Substrate control plane — skipping the multi-minute chain rebuild.
+# A failed pull falls back to building the chain.
+actor_image="${OPENCODE_ACTOR_IMAGE}"
+if [[ -n "${INTEGRATION_ACTOR_IMAGE_TAG}" ]]; then
+  published="ghcr.io/fayusohenson/multica-substrate-actor-opencode:${INTEGRATION_ACTOR_IMAGE_TAG}"
+  if docker pull "${published}" >/dev/null 2>&1; then
+    actor_image="${published}"
+    echo "Using the published actor image ${published} for opencode-real."
+  else
+    echo "warning: could not pull ${published}; building the actor chain from the checkout" >&2
+  fi
+fi
+if [[ "${actor_image}" == "${OPENCODE_ACTOR_IMAGE}" ]]; then
+  docker build -f "${ROOT}/images/base/Dockerfile" -t "${OPENCODE_BASE_IMAGE}" "${ROOT}/images/base" >/dev/null
+  docker build -f "${ROOT}/images/opencode/Dockerfile" -t "${OPENCODE_ACTOR_IMAGE}" "${ROOT}/images/opencode" >/dev/null
+fi
+docker build -f "${ROOT}/images/opencode-real/Dockerfile" --build-arg ACTOR_IMAGE="${actor_image}" \
+  -t "${OPENCODE_REAL_REPO}:${OPENCODE_REAL_TAG}" "${ROOT}/images/opencode-real" >/dev/null
 docker push "${OPENCODE_REAL_REPO}:${OPENCODE_REAL_TAG}" >/dev/null
 
 opencode_real_digest="$(

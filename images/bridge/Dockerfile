@@ -1,27 +1,11 @@
-# Bases are digest-pinned so the build is reproducible and a trojaned base
-# cannot silently enter the supply chain. Update the digests deliberately, e.g.:
-#   docker buildx imagetools inspect golang:1.27-bookworm
-FROM golang:1.27-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
-
-ARG VERSION=dev
-ARG COMMIT=unknown
-
-WORKDIR /src
-ENV CGO_ENABLED=0
-
-# Dependencies first, so the module cache layer survives source edits.
-COPY go.mod go.sum ./
-RUN go mod download
-
-COPY cmd ./cmd
-COPY internal ./internal
-
-RUN go build -trimpath -buildvcs=false \
-      -ldflags "-s -w \
-        -X github.com/fayusohenson/multica-substrate/internal/version.Version=${VERSION} \
-        -X github.com/fayusohenson/multica-substrate/internal/version.Commit=${COMMIT}" \
-      -o /out/multica-substrate ./cmd/multica-substrate
-
+# The bridge binary is built once per arch by goreleaser (the release
+# workflow's binaries job) and staged into the build context as
+# multica-substrate-linux-<arch>. The image never compiles: one toolchain and
+# one set of ldflags produce both the tarball binaries and the image binary,
+# and the arm64 build is a native cross-compile instead of a whole toolchain
+# emulated under QEMU. Staging happens in .github/workflows/release.yml
+# (release tags) or .mise/tasks/image-bridge (local dev, host arch only).
+#
 # nonroot: the bridge runs as UID/GID 65532 by default (the chart and raw
 # manifests set matching podSecurityContext values and an initContainer chowns
 # the SQLite journal volume — see deploy/README.md, "Runtime user"). The
@@ -29,7 +13,11 @@ RUN go build -trimpath -buildvcs=false \
 # the digest governs. Never swap it for the root variant.
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
 
-COPY --from=build /out/multica-substrate /multica-substrate
+# BuildKit populates TARGETARCH from --platform (the host arch for a plain
+# local docker build). The chmod is explicit because the staged file's mode
+# is not guaranteed to survive an artifact upload/download.
+ARG TARGETARCH
+COPY --chmod=0755 multica-substrate-linux-${TARGETARCH} /multica-substrate
 COPY LICENSE /licenses/multica-substrate/LICENSE
 
 EXPOSE 8085

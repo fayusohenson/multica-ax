@@ -7,6 +7,12 @@ builds:
     binary: multica-substrate
     env:
       - CGO_ENABLED=0
+    # The bridge image copies these binaries instead of recompiling inside
+    # Docker, so the tarballs and the image carry identical binaries. Keep
+    # the flags the old in-Docker build used.
+    flags:
+      - -trimpath
+      - -buildvcs=false
     goos:
       - linux
     goarch:

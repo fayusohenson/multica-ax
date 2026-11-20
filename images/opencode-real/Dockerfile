@@ -9,8 +9,14 @@ WORKDIR /src
 COPY mock-model/main.go mock-model/go.mod ./
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /mock-model .
 
-# Requires images/opencode:dev (mise run image-actor builds it).
-FROM ghcr.io/fayusohenson/multica-substrate-actor-opencode:dev
+# The production actor image this test image extends. Default: the :dev image
+# `mise run image-actor` builds locally. CI overrides it with the published
+# release image via --build-arg ACTOR_IMAGE, pinned through
+# INTEGRATION_ACTOR_IMAGE_TAG in .github/workflows/ci.yml — the same
+# published-images shortcut INTEGRATION_SUBSTRATE_IMAGE_TAG takes for the
+# Substrate control plane.
+ARG ACTOR_IMAGE=ghcr.io/fayusohenson/multica-substrate-actor-opencode:dev
+FROM ${ACTOR_IMAGE}
 
 # The base ends in USER opencode; everything these copies place is owned by
 # opencode (execute/read bits are what matter, ownership keeps it unambiguous).

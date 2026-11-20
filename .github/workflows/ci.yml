@@ -40,6 +40,21 @@ jobs:
         with:
           install: true
           cache: true
+      # CI-only caches (the no-cache stance is a publishing-workflow rule):
+      # the Go module and build caches turn the vet/test/lint compile wall
+      # time into link-and-run on a warm cache. go.sum keys the entries and
+      # each build record carries the go version that made it, so a
+      # toolchain bump self-invalidates.
+      - name: restore the go caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/golangci-lint
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
       - name: vet, test, lint, tls guard
         run: |
           mise run vet
@@ -57,6 +72,17 @@ jobs:
         with:
           install: true
           cache: true
+      # CI-only cache: image-bridge compiles the linux binary with go before
+      # the Docker build, so keep its module and build caches warm too.
+      - name: restore the go caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build images
         run: "mise run image ::: image-bridge"
@@ -112,12 +138,35 @@ jobs:
       # One worker replica: the kind cluster is single-node, so replicas only
       # duplicate load on the runner. Locally the default (2) still applies.
       INTEGRATION_WORKER_REPLICAS: "1"
+      # The published actor image the real-OpenCode test image FROMs, instead
+      # of rebuilding the actor chain (base -> opencode) from this checkout
+      # (~3 min of pinned toolchain installs per run). The same
+      # published-images shortcut INTEGRATION_SUBSTRATE_IMAGE_TAG takes above;
+      # kind-up falls back to building the chain when the pull fails, so a
+      # stale or missing pin never skips the suite. Bump deliberately after
+      # each release (image tags carry no v prefix). The images job still
+      # assembles the checkout's Dockerfiles on every PR; unset this on a
+      # branch that changes images/base or images/opencode and needs its own
+      # build inside the cluster.
+      INTEGRATION_ACTOR_IMAGE_TAG: "0.1.7"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
         with:
           install: true
           cache: true
+      # CI-only caches: the race-enabled suite compile is a large chunk of
+      # the job; same key as the test job so the shared package builds (the
+      # race variants of internal/*) are reused here.
+      - name: restore the go caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
       - name: clone substrate at the pinned commit
         run: |
           git clone --filter=blob:none --no-checkout \

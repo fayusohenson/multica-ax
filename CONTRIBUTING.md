@@ -54,6 +54,14 @@ Set `INTEGRATION_SUBSTRATE_IMAGE_TAG=v1.0.0` to install the published release im
 instead of building Substrate from the checkout (CI does this, pinned to the same
 release `go.ate.dev/substrate` compiles against).
 
+Set `INTEGRATION_ACTOR_IMAGE_TAG=<published tag>` (no `v` prefix — image tags) to
+build the real-OpenCode test image FROM the published actor image instead of
+building the actor chain from the checkout (CI does this, pinned to the latest
+release; `kind-up` falls back to building the chain when the pull fails). The
+`images` CI job still builds the checkout's Dockerfiles; bump the pin after each
+release, or unset it on a branch that changes `images/base` or `images/opencode`
+and needs that change in the suite.
+
 What `kind-up` does:
 
 1. Creates a local registry (`kind-registry`, `localhost:5001`) and a kind cluster
@@ -79,6 +87,11 @@ What `kind-up` does:
    `multica-it-workers`) so actors can be scheduled.
 5. Builds `images/fixture-agent`, pushes it to the local registry, and writes its
    digest-pinned reference to `.state/.fixture-agent-image`.
+6. Prepares the production actor images: builds the chain from the checkout by
+   default, or FROMs the pinned published image when
+   `INTEGRATION_ACTOR_IMAGE_TAG` is set. Then builds `images/opencode-real`
+   (the actor image plus a mock model), pushes it to the local registry, and
+   writes its digest-pinned reference to `.state/.opencode-real-image`.
 
 The kubeconfig is written to `.state/.kubeconfig` unless `INTEGRATION_KUBECONFIG` is
 set. Files under `.state/` are gitignored.
@@ -86,7 +99,7 @@ set. Files under `.state/` are gitignored.
 Useful settings: `KIND_CLUSTER_NAME`, `INTEGRATION_KUBE_CONTEXT`, `INTEGRATION_ATESPACE`
 (default `multica-it`), `INTEGRATION_CREDENTIAL_NAMESPACE` (default `multica-system`),
 `INTEGRATION_WORKER_NAMESPACE` / `INTEGRATION_WORKER_POOL` / `INTEGRATION_WORKER_REPLICAS`,
-and `INTEGRATION_FIXTURE_IMAGE`. The egress test points at
+`INTEGRATION_ACTOR_IMAGE_TAG`, and `INTEGRATION_FIXTURE_IMAGE`. The egress test points at
 `INTEGRATION_EGRESS_URL` (default `https://httpbin.org/anything`); with the
 default, an unreachable upstream fails the CI job rather than skipping, so set
 a stable upstream when httpbin is unreliable for you.
@@ -115,6 +128,13 @@ the version and its semver aliases, and the Helm chart as an OCI artifact at
 `ghcr.io/fayusohenson/multica-substrate-chart` (version and appVersion stamped from the
 tag; install reference ends in `/multica-substrate` because Helm appends the chart name
 to the push path).
+
+The bridge image does not compile. The binaries job stages the goreleaser
+binaries (checksummed for the handoff) and the bridge job copies them into
+the distroless base, so the release tarballs and the image carry identical
+binaries — one toolchain, one set of ldflags, one version string — and the
+arm64 build needs no QEMU emulation. The actor images build from their
+Dockerfiles as before.
 
 ## Commits
 

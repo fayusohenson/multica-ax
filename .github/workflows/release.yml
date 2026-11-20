@@ -27,9 +27,82 @@ jobs:
         run: mise run release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: stage the binaries for the bridge image
+        # One compile per arch: the bridge job copies these binaries into
+        # the image instead of rebuilding in Docker (which ran the whole
+        # arm64 toolchain under QEMU and dominated the release wall time).
+        run: |
+          ctx="${RUNNER_TEMP}/bridge-binaries"
+          mkdir -p "${ctx}"
+          for arch in amd64 arm64; do
+            bin="$(find dist -type f -name multica-substrate -path "*_linux_${arch}*" -print -quit)"
+            if [ -z "${bin}" ]; then
+              echo "::error::no linux/${arch} binary found in goreleaser dist" >&2
+              exit 1
+            fi
+            cp "${bin}" "${ctx}/multica-substrate-linux-${arch}"
+          done
+          cp LICENSE "${ctx}/LICENSE"
+          (
+            cd "${ctx}"
+            sha256sum multica-substrate-linux-amd64 multica-substrate-linux-arm64 LICENSE >SHA256SUMS
+          )
+      - name: upload the staged binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bridge-binaries
+          path: ${{ runner.temp }}/bridge-binaries
+          if-no-files-found: error
+
+  bridge:
+    # Copies the staged goreleaser binaries into the distroless base. No
+    # QEMU: nothing executes during the image build, so arm64 needs no
+    # emulation.
+    name: bridge (ghcr)
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: bridge metadata
+        id: bridge-meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/fayusohenson/multica-substrate
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bridge-binaries
+          path: ${{ runner.temp }}/bridge-binaries
+      - name: verify the staged binaries
+        # Belt and braces on the same-run artifact handoff (the artifact
+        # store already validates digests): fail before pushing anything if
+        # the staging or transport mangled a file.
+        run: |
+          cd "${RUNNER_TEMP}/bridge-binaries"
+          sha256sum -c SHA256SUMS
+      - name: build and push the bridge
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/bridge-binaries
+          file: images/bridge/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.bridge-meta.outputs.tags }}
+          labels: ${{ steps.bridge-meta.outputs.labels }}
 
   images:
-    name: images (ghcr)
+    name: actor images (ghcr)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,29 +156,6 @@ jobs:
             ACTOR_BASE_IMAGE=ghcr.io/fayusohenson/multica-substrate-actor-base@${{ steps.base.outputs.digest }}
           tags: ${{ steps.actor-meta.outputs.tags }}
           labels: ${{ steps.actor-meta.outputs.labels }}
-      - name: bridge metadata
-        id: bridge-meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ghcr.io/fayusohenson/multica-substrate
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      - name: build and push the bridge
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: images/bridge/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          build-args: |
-            VERSION=${{ github.ref_name }}
-            COMMIT=${{ github.sha }}
-          tags: ${{ steps.bridge-meta.outputs.tags }}
-          labels: ${{ steps.bridge-meta.outputs.labels }}
 
   chart:
     name: chart (OCI)
