@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -384,6 +385,24 @@ func validateActorName(name string) error {
 		if c := name[i]; !isLowerAlnum(c) && c != '-' {
 			return fmt.Errorf("orchestrator: invalid actor name %q: only lowercase alphanumerics and '-' are allowed", name)
 		}
+	}
+	return nil
+}
+
+// validateRepoURL reports whether the claim's repository URL is an https URL.
+// The bootstrap prompt interpolates it into a shell clone command, and the
+// runtime's egress design is HTTPS-only (SSH git is unsupported by
+// construction), so an ssh:// or git@host:... remote is bad server data: it
+// must fail the claim before any durable write instead of surfacing as a
+// confusing mid-run failure inside the sandbox. An empty URL is valid
+// (repo-less chat and squad tasks never clone).
+func validateRepoURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("orchestrator: repository URL %q is not a valid https URL; this runtime clones over https only (SSH remotes are unsupported)", raw)
 	}
 	return nil
 }

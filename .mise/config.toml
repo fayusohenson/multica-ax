@@ -45,3 +45,8 @@ run = "go test -race -tags=integration ./test/integration -count=1 -v"
 [tasks.image]
 description = "Build all actor images"
 depends = ["image-actor"]
+
+[tasks.image-real]
+description = "Build the real-OpenCode integration test image from the dev actor image"
+depends = ["image-actor"]
+run = "docker build -f images/opencode-real/Dockerfile -t multica-substrate-opencode-real:dev images/opencode-real"

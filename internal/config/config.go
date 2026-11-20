@@ -723,6 +723,18 @@ func (c *Config) validate() error {
 				return fmt.Errorf("provider_profiles: profile %q host %q is in both allowed_hosts and blocked_hosts", name, allowed)
 			}
 		}
+		// A dotted model_provider becomes a literal egress rule hostname
+		// (Profile.ModelHost). Rule hostnames are bare, and the
+		// host-collision check above plus mcp_share_model_host compare
+		// against bare hosts — a value carrying a scheme, port or path
+		// would emit a rule that never matches gateway traffic
+		// (deny-by-default) while silently missing every comparison.
+		// Reject it at load instead of failing every run at the gateway.
+		if m := strings.ToLower(strings.TrimSpace(p.ModelProvider)); strings.Contains(m, ".") {
+			if u, err := url.Parse("https://" + m); err != nil || u.Hostname() != m || u.Port() != "" {
+				return fmt.Errorf("provider_profiles: profile %q model_provider %q must be a bare hostname (no scheme, port, or path) or a built-in provider family", name, p.ModelProvider)
+			}
+		}
 		if err := validateAgentConfig(name, p.AgentConfig); err != nil {
 			return err
 		}

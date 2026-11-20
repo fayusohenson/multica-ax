@@ -5,8 +5,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/fayusohenson/multica-substrate/internal/config"
 )
 
 func TestSanitizeSecretName(t *testing.T) {
@@ -123,11 +121,4 @@ func TestEgressHostFromURL(t *testing.T) {
 	for _, tc := range tests {
 		require.Equal(t, tc.want, EgressHostFromURL(tc.in), "EgressHostFromURL(%q)", tc.in)
 	}
-}
-
-func TestModelHost(t *testing.T) {
-	require.Equal(t, "api.anthropic.com", ModelHost(config.Profile{ModelProvider: "anthropic"}))
-	require.Equal(t, "custom.example.com", ModelHost(config.Profile{ModelProvider: "custom.example.com"}))
-	require.Empty(t, ModelHost(config.Profile{ModelProvider: "unknownvendor"}))
-	require.Empty(t, ModelHost(config.Profile{}))
 }

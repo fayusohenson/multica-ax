@@ -3,19 +3,24 @@
 # model and an entrypoint that starts both. OpenCode itself is the real v2.3.0
 # binary baked into the production image; only the model is mocked, because a
 # model is not what the suite exercises.
-FROM golang:1.27@sha256:ec47ea3725fea0cc88f6de94919aef19f40f12fc1ec0e2d1b3426dbf15ecca04 AS build
-
-WORKDIR /src
-COPY mock-model/main.go mock-model/go.mod ./
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /mock-model .
 
 # The production actor image this test image extends. Default: the :dev image
 # `mise run image-actor` builds locally. CI overrides it with the published
 # release image via --build-arg ACTOR_IMAGE, pinned through
 # INTEGRATION_ACTOR_IMAGE_TAG in .github/workflows/ci.yml — the same
 # published-images shortcut INTEGRATION_SUBSTRATE_IMAGE_TAG takes for the
-# Substrate control plane.
+# Substrate control plane. The ARG must sit BEFORE the first FROM: FROM lines
+# resolve only global (pre-first-FROM) args, and a stage-local ARG is
+# invisible to them (declaring it after the first FROM blanked ${ACTOR_IMAGE}
+# and cost a red main integration run once already).
 ARG ACTOR_IMAGE=ghcr.io/fayusohenson/multica-substrate-actor-opencode:dev
+
+FROM golang:1.27@sha256:ec47ea3725fea0cc88f6de94919aef19f40f12fc1ec0e2d1b3426dbf15ecca04 AS build
+
+WORKDIR /src
+COPY mock-model/main.go mock-model/go.mod ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /mock-model .
+
 FROM ${ACTOR_IMAGE}
 
 # The base ends in USER opencode; everything these copies place is owned by

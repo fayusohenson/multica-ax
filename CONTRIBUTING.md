@@ -56,11 +56,13 @@ release `go.ate.dev/substrate` compiles against).
 
 Set `INTEGRATION_ACTOR_IMAGE_TAG=<published tag>` (no `v` prefix — image tags) to
 build the real-OpenCode test image FROM the published actor image instead of
-building the actor chain from the checkout (CI does this, pinned to the latest
-release; `kind-up` falls back to building the chain when the pull fails). The
-`images` CI job still builds the checkout's Dockerfiles; bump the pin after each
-release, or unset it on a branch that changes `images/base` or `images/opencode`
-and needs that change in the suite.
+building the actor chain from the checkout. CI pins the latest release, but the
+pin drops automatically whenever `images/base` or `images/opencode` differ from
+the pinned release tag, so the suite always tests the checkout's actor chain when
+it has changed (`kind-up` also falls back to building the chain when the pull
+fails). The `images` CI job builds the checkout's Dockerfiles — including the
+test image — on every PR; bump the pin after each release to restore the
+shortcut.
 
 What `kind-up` does:
 

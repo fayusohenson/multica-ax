@@ -2488,3 +2488,49 @@ func TestValidateActorName(t *testing.T) {
 		require.Error(t, validateActorName(bad), bad)
 	}
 }
+
+// The bootstrap clone interpolates the repo URL into a shell command, and the
+// runtime's egress is https-only by construction: anything but an https URL
+// is bad server data, rejected before any durable write.
+func TestValidateRepoURL(t *testing.T) {
+	for _, ok := range []string{
+		"", // repo-less tasks (chat/squad) never clone
+		"https://github.com/acme/repo.git",
+		"https://example.com/acme/repo",
+	} {
+		require.NoError(t, validateRepoURL(ok), ok)
+	}
+	for _, bad := range []string{
+		"git@github.com:acme/repo.git",
+		"ssh://git@github.com/acme/repo.git",
+		"http://github.com/acme/repo.git",
+		"github.com/acme/repo.git", // scheme-less: the design rejects guesses
+		"not a url",
+	} {
+		require.Error(t, validateRepoURL(bad), bad)
+	}
+}
+
+// TestHandleTask_InvalidRepoURLFailsFast: a repository URL that cannot be
+// cloned over https fails the claim before any substrate call or journal
+// write, exactly like an invalid actor name.
+func TestHandleTask_InvalidRepoURLFailsFast(t *testing.T) {
+	for _, repoURL := range []string{"git@github.com:acme/repo.git", "http://github.com/acme/repo.git"} {
+		t.Run(repoURL, func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			sub := newRecSubstrate()
+			orch := h.orchestrator(sub)
+			task := issueTask()
+			task.RepoURL = repoURL
+
+			err := orch.HandleTask(context.Background(), task)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "not a valid https URL")
+			require.Empty(t, sub.callSnapshot(), "the claim must fail before any substrate call")
+			require.Zero(t, h.prov.sess.promptCount())
+
+			_, rerr := h.store.Run(context.Background(), task.RunID)
+			require.Error(t, rerr, "an invalid claim must not be journaled")
+		})
+	}
+}

@@ -252,7 +252,7 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 		if p.ModelProvider == "" {
 			continue
 		}
-		if substrate.ModelHost(p) == "" {
+		if p.ModelHost() == "" {
 			addErr("profile %q: model provider %q has no known host; cannot build the model egress rule", profileName, p.ModelProvider)
 			continue
 		}

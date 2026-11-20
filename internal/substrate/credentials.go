@@ -207,30 +207,13 @@ func (c *secretCredentials) DeleteSecret(ctx context.Context, ns, name string) e
 	return nil
 }
 
-// providerFamily normalizes a Profile.ModelProvider to its auth-header
-// family: "anthropic" for "anthropic"/"anthropic-…", "google" for
-// "google"/"gemini"/"google-…"/"gemini-…", and "" for anything else (literal
-// hosts, other providers, unknown values).
-func providerFamily(p config.Profile) string {
-	return p.ModelFamily()
-}
-
-// modelProviderHost maps a Profile.ModelProvider to its API hostname. A value
-// that contains a dot is treated as a literal hostname. Known provider families
-// accept both the bare name and a "<family>-..." variant (for example
-// "anthropic-beta" or "google-vertex"). An unknown value with no dot yields ""
-// (no model rule; documented behavior).
-func modelProviderHost(p config.Profile) string {
-	return p.ModelHost()
-}
-
 // ModelAuthHeader returns the egress credential header and value prefix for a
 // profile's model provider. Anthropic and Google authenticate with a dedicated
 // header and no prefix; every other provider uses "Authorization" + "Bearer ".
 // Explicit Profile.ModelAuthHeader/ModelAuthPrefix values win, so operators can
 // describe compatible endpoints without a code change.
 func ModelAuthHeader(p config.Profile) (header, prefix string) {
-	switch providerFamily(p) {
+	switch p.ModelFamily() {
 	case "anthropic":
 		header, prefix = "x-api-key", ""
 	case "google":
@@ -354,7 +337,7 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 		markSeen([]string{host})
 	}
 
-	if mh := modelProviderHost(p); mh != "" {
+	if mh := p.ModelHost(); mh != "" {
 		header, prefix := ModelAuthHeader(p)
 		rules = append(rules, EgressRule{
 			Hostnames:     []string{mh},
@@ -418,11 +401,11 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 			return
 		}
 		mcpSeen[host] = true
-		if p.MCPShareModelHost && host == modelProviderHost(p) {
+		if p.MCPShareModelHost && host == p.ModelHost() {
 			return // covered by the model provider's rule
 		}
 		if cred, ok := p.MCPAuth[host]; ok {
-			header, prefix := mcpAuthHeader(cred)
+			header, prefix := MCPAuthHeader(cred)
 			rules = append(rules, EgressRule{
 				Hostnames:     []string{host},
 				Header:        header,
@@ -480,14 +463,6 @@ func DefaultEgressRules(p config.Profile, multicaServerHost string, gitCreds map
 	}
 
 	return rules, warnings
-}
-
-// mcpAuthHeader returns the credential-replacement header and value prefix
-// for one MCPCredential. An empty Header defaults to "Authorization" with
-// the "Bearer " prefix; a set Header without Prefix sends the credential
-// value unprefixed.
-func mcpAuthHeader(cred config.MCPCredential) (header, prefix string) {
-	return MCPAuthHeader(cred)
 }
 
 // credentialURI renders the k8s.io provider credential URI. The path begins

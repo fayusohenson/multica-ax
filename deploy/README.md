@@ -84,7 +84,7 @@ and the header the egress gateway injects:
 | `anthropic` (or `anthropic-*`) | `api.anthropic.com` | `x-api-key` | *(none)* |
 | `google`, `gemini` (or `google-*`) | `generativelanguage.googleapis.com` | `x-goog-api-key` | *(none)* |
 | `openai`, `openrouter`, `mistral` (or `<family>-*`) | provider API host | `Authorization` | `Bearer ` |
-| a literal hostname (contains a dot) | that hostname | `Authorization` | `Bearer ` |
+| a bare hostname (contains a dot) | that hostname | `Authorization` | `Bearer ` |
 
 The model Secret (`multica-<profile>-model`, key `api-key`) always holds the raw
 provider key; the selected header/prefix is applied by the gateway. If a
@@ -94,7 +94,9 @@ compatible endpoint needs different values, set the optional profile fields
 `Bearer `. Work around it by setting `model_auth_header` to the provider's header
 and using a provider name whose default prefix is empty, or extend
 `substrate.ModelAuthHeader`. Unknown bare provider names produce a
-setup error/warning rather than a guessed host.
+setup error/warning rather than a guessed host. A literal hostname must be
+bare — no scheme, port or path: load rejects anything else, because the
+emitted egress rule would never match gateway traffic otherwise.
 
 ## Operator OpenCode config (`agent_config`)
 

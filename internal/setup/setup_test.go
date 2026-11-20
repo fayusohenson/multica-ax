@@ -400,7 +400,7 @@ func neededRefs(cfg config.Config) []substrate.CredentialRef {
 		for _, host := range p.GitHosts {
 			refs = append(refs, substrate.GitCredentialRef(cfg.Substrate.CredentialNamespace, name, host))
 		}
-		if p.ModelProvider != "" && substrate.ModelHost(p) != "" {
+		if p.ModelProvider != "" && p.ModelHost() != "" {
 			refs = append(refs, substrate.ModelCredentialRef(cfg.Substrate.CredentialNamespace, name))
 		}
 	}

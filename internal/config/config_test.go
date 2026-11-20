@@ -609,3 +609,45 @@ func TestLoadJournalBackendValidation(t *testing.T) {
 	require.Equal(t, "postgres", c.Journal.Backend)
 	require.Equal(t, "postgres://u:p@db/x", c.Journal.PostgresURL)
 }
+
+// A dotted model_provider becomes a literal egress rule hostname
+// (Profile.ModelHost), and the host-collision and mcp_share_model_host
+// comparisons treat rule hostnames as bare hosts — a scheme, port or path
+// must fail at load instead of emitting a rule that never matches gateway
+// traffic (deny-by-default) while silently missing every comparison.
+func TestLoadRejectsModelProviderNotBareHostname(t *testing.T) {
+	profiles := func(provider string) string {
+		return `{"provider_profiles":{"p":{"actor_template":"a","model":"m","model_provider":"` + provider + `"}},"default_profile":"p"}`
+	}
+	for _, provider := range []string{
+		"litellm.internal:8443",
+		"https://litellm.internal",
+		"litellm.internal/v1",
+		"user:pass@litellm.internal",
+		"litellm.internal extra",
+	} {
+		t.Run(provider, func(t *testing.T) {
+			_, err := Load(requiredEnv, []byte(profiles(provider)))
+			require.ErrorContains(t, err, "must be a bare hostname", provider)
+		})
+	}
+	// Bare hostnames (and IPv4 literals) keep loading; the family names are
+	// untouched by the check.
+	for _, provider := range []string{"litellm.internal", "Litellm.Internal", "10.1.2.3", "anthropic"} {
+		t.Run(provider, func(t *testing.T) {
+			_, err := Load(requiredEnv, []byte(profiles(provider)))
+			require.NoError(t, err, provider)
+		})
+	}
+}
+
+// TestProfileModelHost pins the provider → API hostname mapping the egress
+// rule and setup's placeholder derive from.
+func TestProfileModelHost(t *testing.T) {
+	require.Equal(t, "api.anthropic.com", Profile{ModelProvider: "anthropic"}.ModelHost())
+	require.Equal(t, "generativelanguage.googleapis.com", Profile{ModelProvider: "google"}.ModelHost())
+	require.Equal(t, "custom.example.com", Profile{ModelProvider: "custom.example.com"}.ModelHost())
+	require.Equal(t, "custom.example.com", Profile{ModelProvider: "  Custom.Example.COM  "}.ModelHost())
+	require.Empty(t, Profile{ModelProvider: "unknownvendor"}.ModelHost())
+	require.Empty(t, Profile{}.ModelHost())
+}

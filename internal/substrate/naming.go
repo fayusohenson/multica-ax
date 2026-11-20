@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-
-	"github.com/fayusohenson/multica-substrate/internal/config"
 )
 
 // PlaceholderSecretValue is written by `setup` for a credential Secret that has
@@ -74,11 +72,6 @@ func AgentCredentialRef(namespace, agentID, host string) CredentialRef {
 		Secret:    SanitizeSecretName(fmt.Sprintf("multica-agent-cred-%s-%s", agentID, host)),
 		Key:       "token",
 	}
-}
-
-// ModelHost exposes profile -> model-provider hostname mapping to setup.
-func ModelHost(p config.Profile) string {
-	return modelProviderHost(p)
 }
 
 // MCPCredentialRef names the per-profile MCP egress credential Secret:

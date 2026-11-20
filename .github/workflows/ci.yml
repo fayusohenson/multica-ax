@@ -64,7 +64,7 @@ jobs:
 
   images:
     # Built locally only; the release workflow does the pushes.
-    name: build actor and bridge images
+    name: build actor, bridge, and test images
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,7 +85,11 @@ jobs:
             go-${{ runner.os }}-
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build images
-        run: "mise run image ::: image-bridge"
+        # image-real depends on image-actor, so this covers the full actor
+        # chain plus the bridge image plus the integration test image. The
+        # test image matters here: kind-up builds it only on main, and its
+        # Dockerfile broke main once precisely because no PR-gate job built it.
+        run: "mise run image-real ::: image-bridge"
 
   deploy:
     name: helm, manifest, shell, and workflow checks
@@ -116,10 +120,12 @@ jobs:
           done
       - name: shell syntax and lint
         run: |
-          for script in .mise/tasks/kind-up .mise/tasks/kind-down; do
+          # Every task script, not just the cluster ones: nothing else
+          # syntax-checks image-bridge et al. before a red CI run.
+          for script in .mise/tasks/*; do
             bash -n "$script"
           done
-          shellcheck .mise/tasks/kind-up .mise/tasks/kind-down
+          shellcheck .mise/tasks/*
 
   integration:
     # ~15 min kind suite, so it stays out of the PR gate. It runs on merges
@@ -138,17 +144,6 @@ jobs:
       # One worker replica: the kind cluster is single-node, so replicas only
       # duplicate load on the runner. Locally the default (2) still applies.
       INTEGRATION_WORKER_REPLICAS: "1"
-      # The published actor image the real-OpenCode test image FROMs, instead
-      # of rebuilding the actor chain (base -> opencode) from this checkout
-      # (~3 min of pinned toolchain installs per run). The same
-      # published-images shortcut INTEGRATION_SUBSTRATE_IMAGE_TAG takes above;
-      # kind-up falls back to building the chain when the pull fails, so a
-      # stale or missing pin never skips the suite. Bump deliberately after
-      # each release (image tags carry no v prefix). The images job still
-      # assembles the checkout's Dockerfiles on every PR; unset this on a
-      # branch that changes images/base or images/opencode and needs its own
-      # build inside the cluster.
-      INTEGRATION_ACTOR_IMAGE_TAG: "0.1.7"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
@@ -185,7 +180,30 @@ jobs:
             /usr/lib/jvm /opt/microsoft /opt/google /usr/local/share/powershell
           docker image prune -af
           df -h /
+      - name: resolve the actor-image pin
+        id: actor-pin
+        # The real-OpenCode test image FROMs the published actor image
+        # (multica-substrate-actor-opencode:<tag>) instead of rebuilding the
+        # chain (base -> opencode) from this checkout — the same
+        # published-images shortcut INTEGRATION_SUBSTRATE_IMAGE_TAG takes for
+        # the Substrate control plane. The shortcut is valid only while the
+        # checkout's actor chain still matches the release tag: any change to
+        # images/base or images/opencode since v<tag> drops the pin so
+        # kind-up builds the chain from this checkout (the same fallback a
+        # failed pull takes). Bump the tag after each release to restore the
+        # shortcut. Image tags carry no v prefix; the git tag does.
+        run: |
+          tag="0.1.7"
+          git fetch --quiet --depth=1 origin "refs/tags/v${tag}:refs/tags/v${tag}" || true
+          if git cat-file -e "refs/tags/v${tag}" 2>/dev/null \
+            && ! git diff --quiet "refs/tags/v${tag}" HEAD -- images/base images/opencode; then
+            echo "::notice::actor images changed since v${tag}; the suite builds the actor chain from this checkout" >&2
+            tag=""
+          fi
+          echo "tag=${tag}" >>"$GITHUB_OUTPUT"
       - name: create cluster and install substrate
+        env:
+          INTEGRATION_ACTOR_IMAGE_TAG: ${{ steps.actor-pin.outputs.tag }}
         run: mise run kind-up
       - name: run integration suite
         run: |

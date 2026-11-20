@@ -501,6 +501,12 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	if err := validateActorName(actorName); err != nil {
 		return err
 	}
+	// The clone prompt interpolates the repository URL into a shell command,
+	// and egress is https-only by construction: the same reject-don't-sanitize
+	// rule applies (see validateRepoURL).
+	if err := validateRepoURL(task.RepoURL); err != nil {
+		return err
+	}
 	// Serialize per actor (see actorLocks): held until return, so journal
 	// writes for this actor cannot interleave either. The wait honors the run
 	// context, so a run whose deadline expires behind another run's turn
