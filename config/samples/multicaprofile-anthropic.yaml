@@ -1,0 +1,28 @@
+# The Anthropic toolchain, rendered as provider_profiles["anthropic-main"].
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaProfile
+metadata:
+  name: anthropic-main
+  namespace: multica-system
+spec:
+  model: anthropic/claude-sonnet-4
+  modelProvider: anthropic
+  # gitCredentials defaults to github.com + api.github.com when unset; each
+  # host's Secret defaults to multica-<profile>-git-<host>, key token.
+  networkProfile: Developer
+  allowedHosts:
+    - registry.npmjs.org
+  blockedHosts:
+    - telemetry.internal.example
+  mcpServers:
+    refs:
+      url: https://mcp.internal.example
+  # Same shape as gitCredentials and binding credentials.
+  mcpCredentials:
+    - host: mcp.internal.example
+      header: X-Api-Key
+      # Unset secretRef = the deterministic multica-<profile>-mcp-<host>
+      # Secret, key token.
+      secretRef:
+        name: mcp-internal-credential
+        key: key

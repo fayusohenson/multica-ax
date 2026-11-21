@@ -1,0 +1,61 @@
+# Install and upgrade the CRDs with the release. They are kept on uninstall.
+crds:
+  install: true
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/fayusohenson/multica-ax-operator
+  tag: latest
+  # Renders repository@digest and ignores tag. Pin production installs.
+  digest: ""
+  # Empty means IfNotPresent with a digest and Always with a tag.
+  pullPolicy: ""
+
+# Replicas above 1 are standbys; they need leaderElect.
+replicaCount: 1
+leaderElect: true
+# Empty watches all namespaces. The ClusterRole is cluster-wide either way.
+watchNamespace: ""
+# Defaults for MulticaRuntimeClasses that leave spec.bridge.image /
+# spec.tasks.image unset. taskImage must be digest-pinned.
+defaults:
+  bridgeImage: ""
+  taskImage: ""
+
+# "0" disables the metrics endpoint.
+metricsBindAddress: ":8080"
+healthProbeBindAddress: ":8081"
+
+serviceAccount:
+  create: true
+  # Defaults to the chart fullname.
+  name: ""
+  annotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []

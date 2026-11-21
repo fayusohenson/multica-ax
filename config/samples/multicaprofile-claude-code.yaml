@@ -1,0 +1,17 @@
+# The Claude Code harness on the Anthropic API; the image carries its agent server.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaProfile
+metadata:
+  name: claude-code
+  namespace: multica-system
+spec:
+  harness: ClaudeCode
+  taskImage: ghcr.io/fayusohenson/multica-ax-actor-claude-code@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  model: anthropic/claude-sonnet-4
+  modelProvider: anthropic
+  networkProfile: Developer
+  # Claude Code settings, passed as --settings every run.
+  agentConfig:
+    permissions:
+      deny:
+        - WebFetch

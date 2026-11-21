@@ -1,0 +1,57 @@
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "multica-ax-operator.serviceAccountName" . }}
+  labels:
+    {{- include "multica-ax-operator.labels" . | nindent 4 }}
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+---
+# templates/role.yaml is generated (mise run generate) with a fixed name, so
+# the chart supports one operator install per cluster.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "multica-ax-operator.fullname" . }}
+  labels:
+    {{- include "multica-ax-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: multica-ax-operator
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "multica-ax-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# Leader election: a Lease in the release namespace. Hand-maintained, since a
+# kubebuilder marker would make it cluster-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "multica-ax-operator.fullname" . }}-leader-election
+  labels:
+    {{- include "multica-ax-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "multica-ax-operator.fullname" . }}-leader-election
+  labels:
+    {{- include "multica-ax-operator.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "multica-ax-operator.fullname" . }}-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "multica-ax-operator.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}

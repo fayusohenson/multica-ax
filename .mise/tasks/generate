@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+#MISE description="Regenerate deepcopy code, CRDs, and the operator chart's RBAC and CRD templates"
+set -o errexit -o nounset -o pipefail
+cd "${MISE_PROJECT_ROOT:-.}"
+
+chart=deploy/helm/multica-ax-operator
+
+go tool controller-gen object paths=./api/...
+go tool controller-gen crd paths=./api/... output:crd:artifacts:config=config/crd/bases
+go tool controller-gen rbac:roleName=multica-ax-operator paths=./internal/controller/... \
+  output:rbac:artifacts:config="${chart}/templates"
+
+# Helm never upgrades CRDs shipped in crds/, so the chart renders them as
+# templates kept on uninstall.
+rm -rf "${chart}/crds" "${chart}/templates/crds"
+mkdir -p "${chart}/templates/crds"
+for crd in config/crd/bases/*.yaml; do
+  {
+    echo '{{- if .Values.crds.install }}'
+    sed 's|^  annotations:$|  annotations:\n    helm.sh/resource-policy: keep|' "${crd}"
+    echo '{{- end }}'
+  } >"${chart}/templates/crds/$(basename "${crd}")"
+done

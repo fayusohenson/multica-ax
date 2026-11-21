@@ -1,0 +1,637 @@
+package multicaclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/fayusohenson/multica-ax/internal/config"
+)
+
+const (
+	maxResponseBytes = 8 << 20
+	// maxDrainBytes bounds how much of an unread body is discarded before
+	// Close; closing an unread body drops the keep-alive connection.
+	maxDrainBytes = 1 << 20
+)
+
+type client struct {
+	base     string
+	token    string
+	wsID     string
+	name     string
+	provider string
+	hc       *http.Client
+
+	runtimeID string
+}
+
+// newHTTPClient returns a client that bounds every transport phase but sets
+// no Client.Timeout, which would kill the long-poll claim;
+// ResponseHeaderTimeout exceeds the server's claim hold.
+func newHTTPClient() *http.Client {
+	t := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 2 * time.Minute,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	return &http.Client{Transport: t, CheckRedirect: checkRedirect}
+}
+
+// checkRedirect applies the download URL guard to every redirect, so a
+// presigned https URL cannot redirect to plain http elsewhere.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("multica: too many redirects")
+	}
+	if req.URL.Scheme != "https" && (req.URL.Scheme != "http" || !config.LoopbackHost(req.URL.Hostname())) {
+		return errors.New("multica: insecure redirect")
+	}
+	return nil
+}
+
+// New returns a client for cfg.Multica; a nil hc selects a client with
+// transport timeouts and the redirect guard.
+func New(cfg config.Config, hc *http.Client) Client {
+	if hc == nil {
+		hc = newHTTPClient()
+	}
+	return &client{
+		base:     strings.TrimRight(cfg.Multica.ServerURL, "/"),
+		token:    cfg.Multica.Token,
+		wsID:     cfg.Multica.WorkspaceID,
+		name:     cfg.Multica.BridgeName,
+		provider: cfg.Multica.Provider,
+		hc:       hc,
+	}
+}
+
+// APIError is a non-2xx response. It carries the method, path and status but
+// never the body or absolute URL.
+type APIError struct {
+	Status int
+	Method string
+	Path   string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("multica: %s %s returned HTTP %d", e.Method, e.Path, e.Status)
+}
+
+func apiStatus(err error) int {
+	if ae, ok := errors.AsType[*APIError](err); ok {
+		return ae.Status
+	}
+	return 0
+}
+
+// IsNotFound reports whether err is an HTTP 404.
+func IsNotFound(err error) bool {
+	return apiStatus(err) == http.StatusNotFound
+}
+
+// IsAccessLost reports whether err is an HTTP 401, 403 or 404: the runtime's
+// credential or task is gone.
+func IsAccessLost(err error) bool {
+	switch apiStatus(err) {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		return true
+	}
+	return false
+}
+
+// newRequest builds an API request authenticated with token, or with the user
+// token when token is empty.
+func (c *client) newRequest(ctx context.Context, method, path, token string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	if err != nil {
+		return nil, errors.New("multica: build request failed")
+	}
+	if token == "" {
+		token = c.token
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	if c.wsID != "" {
+		req.Header.Set("X-Workspace-ID", c.wsID)
+	}
+	return req, nil
+}
+
+// send performs req and maps failures to errors that omit the URL and body:
+// ctx.Err(), or transportErr wrapping the cause for transport failures,
+// *APIError (reporting path) for non-2xx. The caller must drainClose the body
+// on success.
+func (c *client) send(req *http.Request, path, transportErr string) (*http.Response, error) {
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		// The *url.Error wrapper names the URL, which may carry a signed
+		// download token; its cause (dial, TLS, timeout) does not.
+		if uerr, ok := errors.AsType[*url.Error](err); ok {
+			err = uerr.Err
+		}
+		return nil, fmt.Errorf("%s: %w", transportErr, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		drainClose(resp.Body)
+		return nil, &APIError{Status: resp.StatusCode, Method: req.Method, Path: path}
+	}
+	return resp, nil
+}
+
+func drainClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainBytes))
+	_ = body.Close()
+}
+
+// do sends a JSON request and decodes the response into out when non-nil.
+func (c *client) do(ctx context.Context, method, path, token string, body, out any) error {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := c.newRequest(ctx, method, path, token, r)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.send(req, path, "multica: transport failed")
+	if err != nil {
+		return err
+	}
+	defer drainClose(resp.Body)
+	if out != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out); err != nil {
+			return errors.New("multica: invalid response")
+		}
+	}
+	return nil
+}
+
+// taskDo calls the daemon task surface, which uses the user token.
+func (c *client) taskDo(ctx context.Context, task Task, suffix string, body any) error {
+	return c.do(ctx, http.MethodPost, "/api/daemon/tasks/"+url.PathEscape(task.TaskID)+suffix, "", body, nil)
+}
+
+// taskScopedDo calls with the task token and refuses to fall back to the user
+// token.
+func (c *client) taskScopedDo(ctx context.Context, task Task, method, path string, body, out any) error {
+	if task.AuthToken == "" {
+		return ErrTaskCredentialRequired
+	}
+	return c.do(ctx, method, path, task.AuthToken, body, out)
+}
+
+func issuePath(task Task) string {
+	return "/api/issues/" + url.PathEscape(task.IssueID)
+}
+
+func (c *client) Register(ctx context.Context, req RegisterRequest) (string, error) {
+	daemonID := req.DaemonID
+	if daemonID == "" {
+		daemonID = DaemonID(req.WorkspaceID, c.name)
+	}
+	body := map[string]any{
+		"workspace_id": req.WorkspaceID,
+		"daemon_id":    daemonID,
+		"device_name":  req.DeviceName,
+		"runtimes": []map[string]string{{
+			"name":         c.name,
+			"type":         c.provider,
+			"status":       "online",
+			"runtime_mode": "cloud",
+		}},
+	}
+	var out struct {
+		Runtimes []struct {
+			ID       string `json:"id"`
+			Provider string `json:"provider"`
+		} `json:"runtimes"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/daemon/register", "", body, &out); err != nil {
+		return "", err
+	}
+	if len(out.Runtimes) != 1 || out.Runtimes[0].ID == "" || out.Runtimes[0].Provider != c.provider {
+		return "", errors.New("multica: invalid runtime registration response")
+	}
+	c.runtimeID = out.Runtimes[0].ID
+	return c.runtimeID, nil
+}
+
+// claim performs one claim poll. It returns (nil, nil) for an empty poll and
+// the parsed task alongside an errClaimRejected error.
+func (c *client) claim(ctx context.Context) (*Task, error) {
+	var raw json.RawMessage
+	if err := c.do(ctx, http.MethodPost, "/api/daemon/runtimes/"+url.PathEscape(c.runtimeID)+"/tasks/claim", "", map[string]any{}, &raw); err != nil {
+		return nil, err
+	}
+	t, err := parseClaim(raw)
+	if errors.Is(err, errClaimRejected) {
+		return &t, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	if t.TaskID == "" {
+		return nil, nil
+	}
+	return &t, c.validateClaimIdentity(t)
+}
+
+// validateClaimIdentity rejects a task routed to another runtime or workspace.
+func (c *client) validateClaimIdentity(t Task) error {
+	if t.RuntimeID != "" && c.runtimeID != "" && t.RuntimeID != c.runtimeID {
+		return fmt.Errorf("%w: runtime mismatch", errClaimRejected)
+	}
+	if t.WorkspaceID != "" && c.wsID != "" && t.WorkspaceID != c.wsID {
+		return fmt.Errorf("%w: workspace mismatch", errClaimRejected)
+	}
+	return nil
+}
+
+// ClaimLoop backs off exponentially only on claim errors; every successful
+// round-trip (empty poll, rejected claim, task) resets the backoff.
+func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context, task Task) error) error {
+	errBackoff := claimBackoff
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		task, err := c.claim(ctx)
+		wait := pollInterval
+		switch {
+		case errors.Is(err, errClaimRejected):
+			// Fail it so it is not stranded in dispatched.
+			if task.TaskID != "" {
+				_ = c.FailTask(ctx, *task, err.Error())
+			}
+			errBackoff = claimBackoff
+		case err != nil:
+			if IsAccessLost(err) {
+				return err
+			}
+			wait = errBackoff
+			errBackoff = min(errBackoff*2, maxBackoff)
+		case task == nil:
+			errBackoff = claimBackoff
+		default:
+			errBackoff = claimBackoff
+			if err := c.runTask(ctx, *task, handle); err != nil {
+				return err
+			}
+			continue
+		}
+		if !sleepCtx(ctx, wait) {
+			return ctx.Err()
+		}
+	}
+}
+
+// runTask acknowledges a claimed task and runs handle. It returns an error
+// only when runtime access is lost.
+func (c *client) runTask(ctx context.Context, task Task, handle func(ctx context.Context, task Task) error) error {
+	if err := c.StartTask(ctx, task); err != nil {
+		switch {
+		case IsNotFound(err):
+			// The task is already gone.
+		case IsAccessLost(err):
+			return err
+		default:
+			_ = c.FailTask(ctx, task, "start task: "+err.Error())
+		}
+		return nil
+	}
+	if err := handle(ctx, task); err != nil {
+		_ = c.FailTask(ctx, task, err.Error())
+	}
+	return nil
+}
+
+// sleepCtx waits for d and reports false if ctx ended first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (c *client) StartTask(ctx context.Context, task Task) error {
+	return c.taskDo(ctx, task, "/start", map[string]any{})
+}
+
+// TaskStatus returns the task's status; a deleted task surfaces as a 404
+// APIError.
+func (c *client) TaskStatus(ctx context.Context, taskID string) (string, error) {
+	var out struct {
+		Status string `json:"status"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/daemon/tasks/"+url.PathEscape(taskID)+"/status", "", nil, &out); err != nil {
+		return "", err
+	}
+	return out.Status, nil
+}
+
+func (c *client) PostTranscript(ctx context.Context, task Task, msg TranscriptMessage) error {
+	wire := map[string]any{
+		"type":            msg.Type,
+		"seq":             msg.Seq,
+		"idempotency_key": msg.IdempotencyKey,
+	}
+	for key, value := range map[string]string{"content": msg.Content, "tool": msg.Tool, "call_id": msg.CallID, "output": msg.Output} {
+		if value != "" {
+			wire[key] = value
+		}
+	}
+	if msg.Input != nil {
+		wire["input"] = msg.Input
+	}
+	if !msg.CreatedAt.IsZero() {
+		// Nanosecond precision keeps same-second messages in order.
+		wire["created_at"] = msg.CreatedAt.UTC().Format(time.RFC3339Nano)
+	}
+	return c.taskDo(ctx, task, "/messages", map[string]any{"messages": []map[string]any{wire}})
+}
+
+func (c *client) CompleteTask(ctx context.Context, task Task, output string) error {
+	return c.taskDo(ctx, task, "/complete", map[string]any{"output": output})
+}
+
+func (c *client) FailTask(ctx context.Context, task Task, errMsg string) error {
+	return c.taskDo(ctx, task, "/fail", map[string]any{"error": errMsg, "failure_reason": errMsg})
+}
+
+func (c *client) CancelAck(ctx context.Context, task Task) error {
+	return c.taskDo(ctx, task, "/cancel-ack", map[string]any{})
+}
+
+func (c *client) PostComment(ctx context.Context, task Task, body string) ([]TriggerOutcome, error) {
+	req := map[string]any{"content": body, "type": "comment"}
+	if task.TriggerCommentID != "" {
+		req["parent_id"] = task.TriggerCommentID
+	}
+	var out struct {
+		TriggerOutcomes []struct {
+			TargetType string `json:"target_type"`
+			TargetID   string `json:"target_id"`
+			Status     string `json:"status"`
+			ReasonCode string `json:"reason_code"`
+		} `json:"trigger_outcomes"`
+	}
+	if err := c.taskScopedDo(ctx, task, http.MethodPost, issuePath(task)+"/comments", req, &out); err != nil {
+		return nil, err
+	}
+	res := make([]TriggerOutcome, 0, len(out.TriggerOutcomes))
+	for _, o := range out.TriggerOutcomes {
+		res = append(res, TriggerOutcome(o))
+	}
+	return res, nil
+}
+
+func (c *client) RecordSquadEvaluation(ctx context.Context, task Task, eval Evaluation) error {
+	return c.taskScopedDo(ctx, task, http.MethodPost, issuePath(task)+"/squad-evaluated",
+		map[string]string{"outcome": eval.Outcome, "reason": eval.Reason}, nil)
+}
+
+func (c *client) SetIssueStatus(ctx context.Context, task Task, status, revisionMarker string) error {
+	rev, err := parseRevision(revisionMarker)
+	if err != nil {
+		return err
+	}
+	body := map[string]any{"status": status, "expected_revision": rev}
+	return c.taskScopedDo(ctx, task, http.MethodPut, issuePath(task), body, nil)
+}
+
+func (c *client) HydrateIssue(ctx context.Context, task Task) (Task, error) {
+	var iss struct {
+		Title       string               `json:"title"`
+		Status      string               `json:"status"`
+		Revision    int64                `json:"revision"`
+		Attachments []attachmentResponse `json:"attachments"`
+	}
+	if err := c.taskScopedDo(ctx, task, http.MethodGet, issuePath(task), nil, &iss); err != nil {
+		return task, err
+	}
+	if iss.Revision > 0 {
+		task.IssueRevision = strconv.FormatInt(iss.Revision, 10)
+	}
+	if iss.Title != "" {
+		task.IssueTitle = iss.Title
+	}
+	if iss.Status != "" {
+		task.IssueStatus = iss.Status
+	}
+	task.Attachments = make([]AttachmentRef, 0, len(iss.Attachments))
+	for _, a := range iss.Attachments {
+		task.Attachments = append(task.Attachments, a.ref())
+	}
+	return task, nil
+}
+
+type attachmentResponse struct {
+	ID          string `json:"id"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+	DownloadURL string `json:"download_url"`
+}
+
+func (a attachmentResponse) ref() AttachmentRef {
+	return AttachmentRef{
+		ID:          a.ID,
+		Filename:    a.Filename,
+		ContentType: a.ContentType,
+		SizeBytes:   a.SizeBytes,
+		DownloadURL: a.DownloadURL,
+	}
+}
+
+func (c *client) GetAttachment(ctx context.Context, task Task, id string) (AttachmentRef, error) {
+	var out attachmentResponse
+	if err := c.taskScopedDo(ctx, task, http.MethodGet, "/api/attachments/"+url.PathEscape(id), nil, &out); err != nil {
+		return AttachmentRef{}, err
+	}
+	return out.ref(), nil
+}
+
+// FetchAttachment rejects a declared size above the cap before downloading;
+// an unknown size is resolved first and the body is capped regardless.
+func (c *client) FetchAttachment(ctx context.Context, task Task, ref AttachmentRef) ([]byte, error) {
+	if task.AuthToken == "" {
+		return nil, ErrTaskCredentialRequired
+	}
+	if ref.DownloadURL == "" || ref.SizeBytes <= 0 {
+		resolved, err := c.GetAttachment(ctx, task, ref.ID)
+		if err != nil {
+			return nil, err
+		}
+		if ref.DownloadURL == "" {
+			ref = resolved
+		} else {
+			ref.SizeBytes = resolved.SizeBytes
+		}
+	}
+	if ref.SizeBytes > maxAttachmentBytes {
+		return nil, ErrAttachmentOversize
+	}
+	return c.download(ctx, task.AuthToken, ref)
+}
+
+// download fetches attachment bytes. A site-relative URL is served by this API
+// and carries the credential; an absolute URL is presigned and must not be
+// plain http, except to loopback.
+func (c *client) download(ctx context.Context, token string, ref AttachmentRef) ([]byte, error) {
+	target := ref.DownloadURL
+	relative := strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//")
+	if relative {
+		target = c.base + target
+	} else {
+		u, err := url.Parse(target)
+		if err != nil {
+			return nil, errors.New("multica: invalid download URL")
+		}
+		if u.Scheme == "http" && !config.LoopbackHost(u.Hostname()) {
+			return nil, errors.New("multica: insecure download URL")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, errors.New("multica: invalid download URL")
+	}
+	if relative {
+		req.Header.Set("Authorization", "Bearer "+token)
+		if c.wsID != "" {
+			req.Header.Set("X-Workspace-ID", c.wsID)
+		}
+	}
+	// The error reports the attachment path, never the (presigned) URL.
+	resp, err := c.send(req, "/api/attachments/"+ref.ID, "multica: download transport failed")
+	if err != nil {
+		return nil, err
+	}
+	defer drainClose(resp.Body)
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAttachmentBytes+1))
+	if err != nil {
+		return nil, errors.New("multica: attachment read failed")
+	}
+	if len(data) > maxAttachmentBytes {
+		return nil, ErrAttachmentOversize
+	}
+	return data, nil
+}
+
+// HeartbeatAck is the subset of the heartbeat response the runtime acts on.
+type HeartbeatAck struct {
+	// PendingModelList is a model-catalog request to answer via
+	// ReportModelList; the server times it out 30s after creation.
+	PendingModelList *struct {
+		ID string `json:"id"`
+	} `json:"pending_model_list"`
+	// RuntimeGone reports that the server has deleted the runtime.
+	RuntimeGone bool `json:"runtime_gone"`
+}
+
+func (c *client) Heartbeat(ctx context.Context) (HeartbeatAck, error) {
+	if c.runtimeID == "" {
+		return HeartbeatAck{}, errors.New("multica: not registered")
+	}
+	var ack HeartbeatAck
+	err := c.do(ctx, http.MethodPost, "/api/daemon/heartbeat", "", map[string]any{"runtime_id": c.runtimeID}, &ack)
+	return ack, err
+}
+
+func (c *client) RuntimeID() string { return c.runtimeID }
+
+func (c *client) WorkspaceReadable(ctx context.Context) error {
+	return c.do(ctx, http.MethodGet, "/api/working-agents", "", nil, nil)
+}
+
+func (c *client) UploadAttachment(ctx context.Context, task Task, name string, data []byte) (string, error) {
+	if task.AuthToken == "" {
+		return "", ErrTaskCredentialRequired
+	}
+	name = sanitizeUploadName(name)
+
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	part, err := w.CreateFormFile("file", name)
+	if err == nil {
+		_, err = part.Write(data)
+	}
+	if err == nil {
+		err = w.WriteField("name", name)
+	}
+	if err == nil {
+		err = w.WriteField("task_id", task.TaskID)
+	}
+	if err == nil {
+		err = w.Close()
+	}
+	if err != nil {
+		return "", errors.New("multica: build upload request failed")
+	}
+
+	const path = "/api/upload-file"
+	req, err := c.newRequest(ctx, http.MethodPost, path, task.AuthToken, &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	resp, err := c.send(req, path, "multica: upload transport failed")
+	if err != nil {
+		return "", err
+	}
+	defer drainClose(resp.Body)
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&out); err != nil {
+		return "", errors.New("multica: invalid upload response")
+	}
+	if strings.TrimSpace(out.ID) == "" {
+		return "", errors.New("multica: upload response missing attachment id")
+	}
+	return out.ID, nil
+}
+
+// sanitizeUploadName strips control characters (notably CR/LF), which would
+// break the multipart part header.
+func sanitizeUploadName(name string) string {
+	name = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, name))
+	if name == "" {
+		return "attachment"
+	}
+	return name
+}

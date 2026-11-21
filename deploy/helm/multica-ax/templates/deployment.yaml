@@ -1,0 +1,143 @@
+{{- if gt (int .Values.replicaCount) 1 -}}
+{{- fail "replicaCount > 1 is not supported: the bridge is single-instance (the journal advisory lock is not a sharding mechanism)" -}}
+{{- end -}}
+{{- $sqlite := eq .Values.journal.backend "sqlite" -}}
+{{- $journalMount := "" -}}
+{{- if $sqlite -}}
+{{- $journalMount = dir .Values.journal.path -}}
+{{- if not (and (hasPrefix "/" .Values.journal.path) (ne $journalMount "/")) -}}
+{{- fail "journal.path must be an absolute path in a dedicated directory below the container root (e.g. /var/lib/multica-ax/journal.db)" -}}
+{{- end -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "multica-ax.fullname" . }}
+  labels:
+    {{- include "multica-ax.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "multica-ax.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "multica-ax.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Key names only: a hash of the values would be an offline-crackable artifact.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.env.create }}
+        checksum/secret-keys: {{ .Values.env.values | keys | sortAlpha | join "," | sha256sum }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "multica-ax.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: bridge
+          image: {{ include "multica-ax.image" . | quote }}
+          imagePullPolicy: {{ include "multica-ax.imagePullPolicy" . }}
+          args: ["--config", "/etc/multica-ax/config.json"]
+          envFrom:
+            - secretRef:
+                name: {{ include "multica-ax.envSecretName" . }}
+          {{- if .Values.routerTLS.enabled }}
+          env:
+            - name: ATENET_ROUTER_CA_FILE
+              value: /var/run/atenet-router/ca.crt
+            - name: ATENET_ROUTER_CLIENT_CERT_FILE
+              value: /var/run/atenet-router/credential-bundle.pem
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8085
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+            initialDelaySeconds: 30
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/multica-ax
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            {{- if $sqlite }}
+            - name: journal
+              mountPath: {{ $journalMount | quote }}
+            {{- end }}
+            {{- if .Values.routerTLS.enabled }}
+            - name: atenet-router-tls
+              mountPath: /var/run/atenet-router
+              readOnly: true
+            {{- end }}
+      {{- if $sqlite }}
+      # The journal directory must be owned by 65532; fsGroup only sets the group.
+      initContainers:
+        - name: journal-ownership
+          image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          command: ["chown", "-R", "65532:65532", {{ $journalMount | quote }}]
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: journal
+              mountPath: {{ $journalMount | quote }}
+      {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "multica-ax.fullname" . }}-config
+        - name: tmp
+          emptyDir: {}
+        {{- if $sqlite }}
+        - name: journal
+          persistentVolumeClaim:
+            claimName: {{ include "multica-ax.fullname" . }}-journal
+        {{- end }}
+        {{- if .Values.routerTLS.enabled }}
+        - name: atenet-router-tls
+          projected:
+            sources:
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: ca.crt
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+        {{- end }}

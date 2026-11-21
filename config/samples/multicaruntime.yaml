@@ -1,0 +1,22 @@
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaRuntime
+metadata:
+  name: workspace-ws-demo-1
+  namespace: multica-system
+spec:
+  runtimeClassName: standard
+  serverURL: https://multica.example.com
+  # Secrets from token-secret.yaml. Keys default to "token" and "password";
+  # without spec.workspaceID the token Secret's workspaceID key is used.
+  tokenSecretRef:
+    name: workspace-token
+  agentServerPasswordSecretRef:
+    name: workspace-server-password
+  # Adopts the matching bindings and the profiles they name ({} adopts every
+  # binding in the namespace; unset adopts none).
+  agentBindingSelector:
+    matchLabels:
+      multica-ax.dev/adopt: "yes"
+  # Agents without a binding run with this profile.
+  defaultProfileRef:
+    name: anthropic-main

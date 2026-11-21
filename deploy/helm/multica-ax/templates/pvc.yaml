@@ -1,0 +1,17 @@
+{{- if eq .Values.journal.backend "sqlite" }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "multica-ax.fullname" . }}-journal
+  labels:
+    {{- include "multica-ax.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.journal.persistence.accessModes | nindent 4 }}
+  {{- if .Values.journal.persistence.storageClassName }}
+  storageClassName: {{ .Values.journal.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.journal.persistence.size }}
+{{- end }}

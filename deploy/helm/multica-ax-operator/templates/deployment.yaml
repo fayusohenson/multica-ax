@@ -1,0 +1,92 @@
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElect) -}}
+{{- fail "replicaCount > 1 needs leaderElect" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "multica-ax-operator.fullname" . }}
+  labels:
+    {{- include "multica-ax-operator.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    # Without leader election, an old and a new manager must not overlap.
+    type: {{ if .Values.leaderElect }}RollingUpdate{{ else }}Recreate{{ end }}
+  selector:
+    matchLabels:
+      {{- include "multica-ax-operator.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "multica-ax-operator.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "multica-ax-operator.serviceAccountName" . }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: manager
+          image: {{ include "multica-ax-operator.image" . | quote }}
+          {{- $pullPolicy := .Values.image.pullPolicy -}}
+          {{- if not $pullPolicy -}}
+          {{- if .Values.image.digest -}}
+          {{- $pullPolicy = "IfNotPresent" -}}
+          {{- else -}}
+          {{- $pullPolicy = "Always" -}}
+          {{- end -}}
+          {{- end }}
+          imagePullPolicy: {{ $pullPolicy }}
+          args:
+            - --metrics-bind-address={{ .Values.metricsBindAddress }}
+            - --health-probe-bind-address={{ .Values.healthProbeBindAddress }}
+            - --leader-elect={{ .Values.leaderElect }}
+            {{- if .Values.watchNamespace }}
+            - --watch-namespace={{ .Values.watchNamespace }}
+            {{- end }}
+            {{- if .Values.defaults.bridgeImage }}
+            - --bridge-image={{ .Values.defaults.bridgeImage }}
+            {{- end }}
+            {{- if .Values.defaults.taskImage }}
+            - --default-task-image={{ .Values.defaults.taskImage }}
+            {{- end }}
+          ports:
+            {{- if ne .Values.metricsBindAddress "0" }}
+            - name: metrics
+              containerPort: {{ trimPrefix ":" .Values.metricsBindAddress }}
+              protocol: TCP
+            {{- end }}
+            - name: health
+              containerPort: {{ trimPrefix ":" .Values.healthProbeBindAddress }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 30
+            failureThreshold: 3
+            initialDelaySeconds: 30
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

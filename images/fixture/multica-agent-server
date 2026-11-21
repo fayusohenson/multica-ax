@@ -1,0 +1,6 @@
+#!/bin/sh
+# The bridge sets MULTICA_AGENT_HARNESS from the profile; this image only
+# carries the fixture harness. UID 1000 has no home here, so the state dir
+# (default ~/.multica-agent-server) is set explicitly.
+exec /usr/local/bin/multica-agent-server-bin --harness fixture \
+  --state-dir /workspace/.multica-agent-server

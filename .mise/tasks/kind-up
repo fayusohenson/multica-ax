@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+#MISE description="Create the integration kind cluster and install Substrate + AX"
+# Creates a kind cluster with a local registry, installs Substrate and AX, and
+# pushes the images test/integration runs. The cluster and registry setup is
+# ported from Substrate's hack/create-kind-cluster.sh (Apache-2.0).
+set -o errexit -o nounset -o pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# ate-setup reads KIND_CLUSTER_NAME to pick the cluster it loads images into.
+export KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-multica-it}"
+CTX="kind-${KIND_CLUSTER_NAME}"
+KIND_NODE_IMAGE="${KIND_NODE_IMAGE:-kindest/node:v1.37.0}"
+REGISTRY_NAME="${KIND_REGISTRY_NAME:-kind-registry}"
+REGISTRY_PORT="${KIND_REGISTRY_PORT:-5001}"
+ATESPACE="${INTEGRATION_ATESPACE:-multica-it}"
+CREDENTIAL_NS="${INTEGRATION_CREDENTIAL_NAMESPACE:-multica-system}"
+WORKER_NS="${INTEGRATION_WORKER_NAMESPACE:-multica-it-workers}"
+WORKER_POOL="${INTEGRATION_WORKER_POOL:-multica-it}"
+WORKER_REPLICAS="${INTEGRATION_WORKER_REPLICAS:-2}"
+# Pinned commits: SUBSTRATE_REF (v1.0.0) must match go.ate.dev/substrate and
+# AX_REF github.com/google/ax in go.mod. A checkout at SUBSTRATE_SRC or AX_SRC
+# is used as is.
+SUBSTRATE_REF="${SUBSTRATE_REF:-b34fbee742906494b5eb4f1f36987176bf8770a4}"
+SUBSTRATE_SRC="${SUBSTRATE_SRC:-${ROOT}/.state/src/substrate}"
+# A release tag installs the published Substrate images instead of building them.
+SUBSTRATE_IMAGE_TAG="${INTEGRATION_SUBSTRATE_IMAGE_TAG:-}"
+SUBSTRATE_IMAGE_REPO="${SUBSTRATE_IMAGE_REPO:-ghcr.io/agent-substrate/substrate}"
+AX_REF="${AX_REF:-de7de9052233b67da83bf1df282ccd6b6f9dc356}"
+AX_SRC="${AX_SRC:-${ROOT}/.state/src/ax}"
+AX_IMAGE_REPO="${AX_IMAGE_REPO:-localhost:${REGISTRY_PORT}/ax}"
+AX_CLI="${ROOT}/.state/bin/ax"
+KUBECONFIG_PATH="${INTEGRATION_KUBECONFIG:-${ROOT}/.state/.kubeconfig}"
+FIXTURE_IMAGE="${FIXTURE_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-fixture}:${FIXTURE_IMAGE_TAG:-it}"
+ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE:-ghcr.io/fayusohenson/multica-ax-actor-base:dev}"
+OPENCODE_ACTOR_IMAGE="${OPENCODE_ACTOR_IMAGE:-ghcr.io/fayusohenson/multica-ax-actor-opencode:dev}"
+OPENCODE_MOCK_MODEL_IMAGE="${OPENCODE_MOCK_MODEL_REPO:-localhost:${REGISTRY_PORT}/multica-ax-opencode-mock-model}:${OPENCODE_MOCK_MODEL_TAG:-it}"
+CLAUDE_CODE_IMAGE="${CLAUDE_CODE_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-claude-code}:${CLAUDE_CODE_IMAGE_TAG:-it}"
+CODEX_IMAGE="${CODEX_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-codex}:${CODEX_IMAGE_TAG:-it}"
+# Workers the operator renders run as multica-ax-<runtime>; add them here.
+INGRESS_SPIFFE_IDS="${INTEGRATION_INGRESS_SPIFFE_IDS:-spiffe://cluster.local/ns/${CREDENTIAL_NS}/sa/multica-ax,spiffe://cluster.local/ns/ate-system/sa/atenet-client}"
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+k() { kubectl --context="${CTX}" "$@"; }
+registry_running() { [[ "$(docker inspect -f '{{.State.Running}}' "${REGISTRY_NAME}" 2>/dev/null || true)" == "true" ]]; }
+# push_digest pushes an image and prints its digest-pinned reference.
+push_digest() {
+  docker push "$1" >/dev/null
+  local ref
+  ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$1" | grep '@sha256:' | head -n 1 || true)"
+  [[ -n "${ref}" ]] || die "could not determine the pushed digest of $1"
+  echo "${ref}"
+}
+
+for tool in docker kind kubectl go; do
+  command -v "${tool}" >/dev/null 2>&1 || die "${tool} is required but was not found on PATH"
+done
+docker info >/dev/null 2>&1 || die "Docker is not reachable; start Docker and re-run"
+# PodCertificateRequest and the chart's clusterTrustBundle projection need 1.37+.
+if [[ "${KIND_NODE_IMAGE}" =~ ^kindest/node:v1\.([0-9]+)\. ]] && ((BASH_REMATCH[1] < 37)); then
+  die "KIND_NODE_IMAGE=${KIND_NODE_IMAGE} is too old; Kubernetes v1.37+ is required"
+fi
+# checkout DIR URL REF clones URL at REF into DIR unless DIR exists, and
+# warns when an existing checkout is elsewhere.
+checkout() {
+  if [[ ! -d "$1" ]]; then
+    git clone --filter=blob:none --no-checkout "$2" "$1"
+    git -C "$1" fetch --depth 1 origin "$3"
+    git -C "$1" checkout "$3"
+  fi
+  local head
+  head="$(git -C "$1" rev-parse HEAD 2>/dev/null || true)"
+  if [[ -n "${head}" && "${head}" != "$3" ]]; then
+    echo "warning: $1 is at ${head}, not the pinned $3" >&2
+  fi
+}
+
+checkout "${SUBSTRATE_SRC}" https://github.com/agent-substrate/substrate.git "${SUBSTRATE_REF}"
+[[ -d "${SUBSTRATE_SRC}/cmd/ate-setup" ]] || die "${SUBSTRATE_SRC} is not a Substrate checkout"
+
+mkdir -p "${ROOT}/.state/bin"
+export KUBECONFIG="${KUBECONFIG_PATH}"
+
+echo "Setting up local registry ${REGISTRY_NAME} on port ${REGISTRY_PORT}..."
+if registry_running; then
+  # Capture first: `docker port | grep -q` can SIGPIPE docker under pipefail.
+  ports="$(docker port "${REGISTRY_NAME}" 2>/dev/null || true)"
+  grep -qE "[:.]${REGISTRY_PORT}$" <<<"${ports}" || docker rm -f "${REGISTRY_NAME}" >/dev/null
+fi
+if ! registry_running; then
+  docker run -d --restart=always -p "127.0.0.1:${REGISTRY_PORT}:5000" \
+    --network bridge --name "${REGISTRY_NAME}" registry:3 >/dev/null
+fi
+
+echo "Creating kind cluster ${KIND_CLUSTER_NAME} (${KIND_NODE_IMAGE})..."
+kind_config="${ROOT}/.state/.kind-config.yaml"
+cat >"${kind_config}" <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+featureGates:
+  ClusterTrustBundle: true
+  ClusterTrustBundleProjection: true
+  PodCertificateRequest: true
+runtimeConfig:
+  "certificates.k8s.io/v1beta1": "true"
+networking:
+  ipFamily: ipv4
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  serializeImagePulls: false
+  maxParallelImagePulls: 4
+EOF
+kind delete cluster --name "${KIND_CLUSTER_NAME}" >/dev/null 2>&1 || true
+kind create cluster --name "${KIND_CLUSTER_NAME}" --image "${KIND_NODE_IMAGE}" \
+  --config "${kind_config}" --kubeconfig "${KUBECONFIG_PATH}" --wait 180s ||
+  die "kind create failed; check Docker resources (4 CPUs, 8 GiB, cgroup v2) and retry with --retain to inspect the kubelet journal"
+
+registry_dir="/etc/containerd/certs.d/localhost:${REGISTRY_PORT}"
+for node in $(kind get nodes --name "${KIND_CLUSTER_NAME}"); do
+  # Substrate's loopback pod-to-pod networking needs proxy ARP/NDP.
+  docker exec "${node}" sysctl net.ipv4.conf.all.proxy_arp=1 >/dev/null
+  docker exec "${node}" sysctl -e net.ipv6.conf.all.proxy_ndp=1 >/dev/null
+  docker exec "${node}" mkdir -p "${registry_dir}"
+  printf '[host."http://%s:5000"]\n' "${REGISTRY_NAME}" |
+    docker exec -i "${node}" cp /dev/stdin "${registry_dir}/hosts.toml"
+done
+if [[ "$(docker inspect -f '{{json .NetworkSettings.Networks.kind}}' "${REGISTRY_NAME}")" == "null" ]]; then
+  docker network connect kind "${REGISTRY_NAME}"
+fi
+
+echo "Creating namespaces and the credential-provider policy..."
+for ns in ate-system "${CREDENTIAL_NS}" "${WORKER_NS}"; do
+  k create namespace "${ns}" --dry-run=client -o yaml | k apply -f - >/dev/null
+done
+k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: local-registry-hosting
+  namespace: kube-public
+data:
+  localRegistryHosting.v1: |
+    host: "localhost:${REGISTRY_PORT}"
+    help: "https://kind.sigs.k8s.io/docs/user/local-registry/"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: k8s-credential-provider-namespace-policy
+  namespace: ate-system
+data:
+  namespace-policy.yaml: |
+    policies:
+    - atespace: ${ATESPACE}
+      allowedNamespaces:
+      - ${CREDENTIAL_NS}
+EOF
+
+echo "Installing Substrate..."
+ate_setup_args=()
+if [[ -n "${SUBSTRATE_IMAGE_TAG}" ]]; then
+  ate_setup_args+=(--image-repo="${SUBSTRATE_IMAGE_REPO}" --image-tag="${SUBSTRATE_IMAGE_TAG}")
+fi
+# gVisor only: the suite never runs microVM actors, and the microVM class
+# costs a guest-asset download on every install.
+(
+  cd "${SUBSTRATE_SRC}"
+  NO_DEV_ENV=true ATE_INSTALL_KIND=true go run ./cmd/ate-setup deploy ate-system \
+    --context="${CTX}" --kubeconfig="${KUBECONFIG_PATH}" \
+    --sandbox-classes=gvisor \
+    --credential-provider='{"name":"k8s.io"}' \
+    --ingress-allowed-spiffe-ids="${INGRESS_SPIFFE_IDS}" \
+    ${ate_setup_args[@]+"${ate_setup_args[@]}"}
+)
+
+if [[ -n "${SUBSTRATE_IMAGE_TAG}" ]]; then
+  worker_image="${SUBSTRATE_IMAGE_REPO}/ateworker-gvisor:${SUBSTRATE_IMAGE_TAG}"
+else
+  echo "Building and pushing the worker images..."
+  worker_image="$(cd "${SUBSTRATE_SRC}" && NO_DEV_ENV=true ATE_INSTALL_KIND=true go run ./cmd/ate-setup publish worker-images |
+    sed -n 's/^ateworker-gvisor: //p' | tail -n 1)"
+  [[ -n "${worker_image}" ]] || die "could not determine the pushed ateworker-gvisor image"
+fi
+
+# AX schedules tasks on any WorkerPool with a matching sandbox class; without
+# one every resume fails with ResourceExhausted.
+echo "Creating the gVisor WorkerPool ${WORKER_POOL}..."
+k -n "${WORKER_NS}" apply -f - >/dev/null <<EOF
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: ${WORKER_POOL}
+  labels:
+    workload: ${WORKER_POOL}
+spec:
+  replicas: ${WORKER_REPLICAS}
+  workerImage: ${worker_image}
+  sandboxClasses:
+  - name: gvisor
+  template:
+    resources:
+      limits:
+        cpu: "1"
+        memory: 2Gi
+      requests:
+        cpu: 250m
+        memory: 2Gi
+EOF
+# ate-controller creates the Deployment asynchronously.
+for _ in $(seq 1 60); do
+  k -n "${WORKER_NS}" get deployment "${WORKER_POOL}" >/dev/null 2>&1 && break
+  sleep 2
+done
+if ! k -n "${WORKER_NS}" rollout status "deployment/${WORKER_POOL}" --timeout=300s; then
+  k -n ate-system logs deployment/ate-controller --tail=20 >&2 || true
+  k -n "${WORKER_NS}" get pods -o wide >&2 || true
+  k -n "${WORKER_NS}" events --sort-by=.lastTimestamp >&2 || true
+  die "worker pool rollout failed"
+fi
+
+echo "Preparing the google/ax checkout at ${AX_SRC}..."
+checkout "${AX_SRC}" https://github.com/google/ax.git "${AX_REF}"
+[[ -d "${AX_SRC}/cmd/ax" ]] || die "${AX_SRC} is not a google/ax checkout"
+
+echo "Building the ax CLI and the ax-server/ax-task-runner images..."
+(cd "${AX_SRC}" && GOTOOLCHAIN=auto go build -trimpath -o "${AX_CLI}" ./cmd/ax)
+(cd "${AX_SRC}" && AX_IMAGE_REPO="${AX_IMAGE_REPO}" IMAGE_ARCH="${IMAGE_ARCH:-$(go env GOARCH)}" make images)
+ax_server_digest="$(cat "${AX_SRC}/bin/ax-server.digest")"
+ax_task_digest="$(cat "${AX_SRC}/bin/ax-task-runner.digest")"
+[[ -n "${ax_server_digest}" && -n "${ax_task_digest}" ]] || die "could not read the ax image digests"
+
+echo "Installing AX..."
+"${AX_CLI}" --context "${CTX}" install \
+  --server-image "${AX_IMAGE_REPO}/ax-server@${ax_server_digest}" \
+  --default-task-image "${AX_IMAGE_REPO}/ax-task-runner@${ax_task_digest}"
+
+echo "Building the fixture image..."
+docker build -f "${ROOT}/images/fixture/Dockerfile" -t "${FIXTURE_IMAGE}" "${ROOT}"
+fixture_ref="$(push_digest "${FIXTURE_IMAGE}")"
+echo "${fixture_ref}" >"${ROOT}/.state/.fixture-agent-image"
+
+echo "Building the actor images and the opencode-mock-model image..."
+docker build -t "${ACTOR_BASE_IMAGE}" "${ROOT}/images/base" >/dev/null
+docker build -f "${ROOT}/images/opencode/Dockerfile" --build-arg ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE}" \
+  -t "${OPENCODE_ACTOR_IMAGE}" "${ROOT}" >/dev/null
+docker build -f "${ROOT}/images/opencode-mock-model/Dockerfile" --build-arg ACTOR_IMAGE="${OPENCODE_ACTOR_IMAGE}" \
+  -t "${OPENCODE_MOCK_MODEL_IMAGE}" "${ROOT}" >/dev/null
+opencode_mock_model_ref="$(push_digest "${OPENCODE_MOCK_MODEL_IMAGE}")"
+echo "${opencode_mock_model_ref}" >"${ROOT}/.state/.opencode-mock-model-image"
+docker build -f "${ROOT}/images/claude-code/Dockerfile" --build-arg ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE}" \
+  -t "${CLAUDE_CODE_IMAGE}" "${ROOT}" >/dev/null
+claude_code_ref="$(push_digest "${CLAUDE_CODE_IMAGE}")"
+echo "${claude_code_ref}" >"${ROOT}/.state/.claude-code-image"
+docker build -f "${ROOT}/images/codex/Dockerfile" --build-arg ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE}" \
+  -t "${CODEX_IMAGE}" "${ROOT}" >/dev/null
+codex_ref="$(push_digest "${CODEX_IMAGE}")"
+echo "${codex_ref}" >"${ROOT}/.state/.codex-image"
+
+cat <<EOF
+
+kind cluster ready: ${CTX}
+kubeconfig:          ${KUBECONFIG_PATH}
+fixture image:       ${fixture_ref}
+opencode-mock-model image: ${opencode_mock_model_ref}
+claude-code image:   ${claude_code_ref}
+codex image:         ${codex_ref}
+
+Run the suite with:
+
+  KUBECONFIG=${KUBECONFIG_PATH} mise run integration
+EOF

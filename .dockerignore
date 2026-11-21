@@ -1,0 +1,20 @@
+# Allowlist for the images that build from the repo root (the actor images,
+# fixture, opencode-mock-model).
+*
+!go.mod
+!go.sum
+!cmd
+cmd/*
+!cmd/ax-task-runner
+!cmd/multica-agent-server
+!internal
+internal/*
+!internal/agentapi
+!internal/agentserver
+!images
+images/*
+!images/opencode
+!images/claude-code
+!images/codex
+!images/fixture
+!images/opencode-mock-model

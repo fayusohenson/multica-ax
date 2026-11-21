@@ -1,0 +1,272 @@
+//go:build integration
+
+package integration
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	v1alpha1 "github.com/google/ax/pkg/apis/v1alpha1"
+
+	"github.com/fayusohenson/multica-ax/internal/agentserver/fixture"
+	"github.com/fayusohenson/multica-ax/internal/ax"
+	"github.com/fayusohenson/multica-ax/internal/journal"
+	"github.com/fayusohenson/multica-ax/internal/kube"
+	"github.com/fayusohenson/multica-ax/internal/orchestrator"
+	"github.com/fayusohenson/multica-ax/internal/provider"
+	"github.com/fayusohenson/multica-ax/internal/provider/agentclient"
+)
+
+// crashGate wraps the journal and ax client of a bridge that is about to
+// crash. After Crash, journal writes fail and task suspends are dropped, so the
+// run keeps exactly the durable state it had at the crash point.
+type crashGate struct {
+	journal.Store
+	ax.Client
+	gate atomic.Bool
+}
+
+func (g *crashGate) Crash() { g.gate.Store(true) }
+
+func (g *crashGate) CreateRun(ctx context.Context, r journal.Run) error {
+	if g.gate.Load() {
+		return errors.New("crashed process cannot write the journal")
+	}
+	return g.Store.CreateRun(ctx, r)
+}
+
+func (g *crashGate) UpdateRun(ctx context.Context, id string, fn func(r *journal.Run) error) error {
+	if g.gate.Load() {
+		return errors.New("crashed process cannot write the journal")
+	}
+	return g.Store.UpdateRun(ctx, id, fn)
+}
+
+func (g *crashGate) SuspendTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error) {
+	if g.gate.Load() {
+		return nil, nil
+	}
+	return g.Client.SuspendTask(ctx, atespace, name)
+}
+
+// turnHold lets the first durable event (the assistant reply) through and
+// holds every later event until Release, so the run parks at cursor 1. After
+// Release it is a pass-through, so the recovery pass can use the same
+// provider.
+type turnHold struct {
+	release chan struct{}
+	once    sync.Once
+}
+
+func newTurnHold() *turnHold { return &turnHold{release: make(chan struct{})} }
+
+func (h *turnHold) Release() { h.once.Do(func() { close(h.release) }) }
+
+func (h *turnHold) wrap(p provider.Provider) provider.Provider {
+	return &holdProvider{Provider: p, hold: h}
+}
+
+type holdProvider struct {
+	provider.Provider
+	hold *turnHold
+}
+
+func (p *holdProvider) Start(ctx context.Context, opts provider.SessionOpts) (provider.Session, error) {
+	sess, err := p.Provider.Start(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &holdSession{Session: sess, hold: p.hold}, nil
+}
+
+func (p *holdProvider) Attach(ctx context.Context, sessionID string) (provider.Session, error) {
+	sess, err := p.Provider.Attach(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &holdSession{Session: sess, hold: p.hold}, nil
+}
+
+type holdSession struct {
+	provider.Session
+	hold *turnHold
+}
+
+func (s *holdSession) Events(ctx context.Context, sinceID string) (<-chan provider.Event, error) {
+	inner, err := s.Session.Events(ctx, sinceID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan provider.Event)
+	go func() {
+		defer close(out)
+		for ev := range inner {
+			if seq, err := strconv.ParseInt(ev.ID, 10, 64); err == nil && seq > 1 {
+				select {
+				case <-s.hold.release:
+				case <-ctx.Done():
+					return
+				}
+			}
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+// TestCrashRecoveryReportsAtMostOnce crashes a streaming run, reconciles it
+// from a fresh orchestrator over the same journal, and checks that the reply
+// is completed and transcribed exactly once and never reported failed.
+func TestCrashRecoveryReportsAtMostOnce(t *testing.T) {
+	rf := startRun(t, fixtureTaskImage, "fixture", fixtureProfile(), "crash")
+	m := rf.multicaServer
+
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 5*time.Minute)
+	t.Cleanup(cancelRun)
+
+	hold := newTurnHold()
+	defer hold.Release()
+	providerFor := func(profile, taskName string) (provider.Provider, error) {
+		p, err := rf.providerFor(profile, taskName)
+		if err != nil {
+			return nil, err
+		}
+		return hold.wrap(p), nil
+	}
+	newOrchestrator := func(store journal.Store, client ax.Client) *orchestrator.Orchestrator {
+		return orchestrator.New(orchestrator.Deps{
+			Store:       store,
+			Multica:     rf.multica,
+			AX:          client,
+			Credentials: kube.NewK8sCredentials(rf.cluster.client),
+			ProviderFor: providerFor,
+			Cfg:         rf.cfg,
+		})
+	}
+
+	gate := &crashGate{Store: rf.store, Client: rf.ax}
+	orch := newOrchestrator(gate, gate)
+	if err := rf.multica.StartTask(runCtx, rf.task); err != nil {
+		t.Fatalf("StartTask: %v (multica calls: %s)", err, m.summary())
+	}
+	done := make(chan error, 1)
+	go func() { done <- orch.HandleTask(runCtx, rf.task) }()
+
+	// Crash point: streaming at cursor 1. The cursor advances only after the
+	// reply's transcript post succeeds.
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		run, err := rf.store.Run(runCtx, rf.task.RunID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("read run: %v", err)
+		}
+		if err == nil && run.Status == "streaming" && run.EventCursor == "1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run never reached streaming at cursor 1: status=%q cursor=%q (multica calls: %s)",
+				run.Status, run.EventCursor, m.summary())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if got := m.callsFor("complete"); got != 0 {
+		t.Fatalf("/complete calls before the crash = %d, want 0", got)
+	}
+
+	gate.Crash()
+	cancelRun()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("HandleTask returned nil after cancellation; the crash point was not reached")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("HandleTask did not return after cancellation")
+	}
+
+	run, err := rf.store.Run(context.Background(), rf.task.RunID)
+	if err != nil {
+		t.Fatalf("read run after crash: %v", err)
+	}
+	if run.Status != "streaming" || run.EventCursor != "1" {
+		t.Fatalf("run after crash: status=%q cursor=%q, want streaming/1 (multica calls: %s)",
+			run.Status, run.EventCursor, m.summary())
+	}
+
+	probeEventReplay(t, rf)
+	hold.Release()
+
+	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancelReconcile()
+	if err := newOrchestrator(rf.store, rf.ax).Reconcile(reconcileCtx); err != nil {
+		t.Fatalf("Reconcile: %v (multica calls: %s)", err, m.summary())
+	}
+
+	run, err = rf.store.Run(reconcileCtx, rf.task.RunID)
+	if err != nil {
+		t.Fatalf("read run after reconcile: %v", err)
+	}
+	if run.Status != "done" {
+		t.Fatalf("run status after reconcile = %q, want done (multica calls: %s)", run.Status, m.summary())
+	}
+	if got := m.callsFor("complete"); got != 1 {
+		t.Fatalf("/complete calls = %d, want 1 (multica calls: %s)", got, m.summary())
+	}
+	if out := m.completeOutput(); !strings.Contains(out, fixture.Reply) {
+		t.Fatalf("completion output = %q, want the fixture reply", out)
+	}
+	// The reply was transcribed before the crash and its event stays in the
+	// durable log, so one reply transcript proves recovery did not repost it.
+	if got := m.transcriptCount(fixture.Reply); got != 1 {
+		t.Fatalf("reply transcript count = %d, want 1 (multica calls: %s)", got, m.summary())
+	}
+	if got := m.callsFor("fail"); got != 0 {
+		t.Fatalf("FailTask calls = %d, want 0 (a recovered run must not be reported failed)", got)
+	}
+	waitForState(reconcileCtx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, "SUSPENDED", 60*time.Second)
+}
+
+// probeEventReplay checks that the agent server's durable log replays the
+// committed reply to a late subscriber, which is what lets recovery resume
+// from the journaled cursor.
+func probeEventReplay(t *testing.T, rf *runFixture) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sessionID := rf.run(t).ProviderSessionID
+	if sessionID == "" {
+		t.Fatal("no provider session ID journaled")
+	}
+	prov := agentclient.New("fixture", rf.cluster.actorClient(t, rf.taskName, fixturePassword))
+	sess, err := prov.Attach(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("attach for the replay probe: %v", err)
+	}
+	defer func() { _ = sess.Close(ctx) }()
+	events, err := sess.Events(ctx, "")
+	if err != nil {
+		t.Fatalf("open the event stream: %v", err)
+	}
+	select {
+	case ev, ok := <-events:
+		if !ok {
+			t.Fatalf("event stream ended without the committed reply: %v", ctx.Err())
+		}
+		if ev.ID != "1" || ev.Kind != provider.EventMessagePart || !strings.Contains(ev.Text, fixture.Reply) {
+			t.Fatalf("first replayed event = %+v, want event 1 with the fixture reply", ev)
+		}
+	case <-ctx.Done():
+		t.Fatalf("event replay probe timed out: %v", ctx.Err())
+	}
+}

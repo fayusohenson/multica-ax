@@ -1,0 +1,36 @@
+{{- if not .Values.config -}}
+{{- fail "config is required and must be a map" -}}
+{{- end -}}
+{{- if not .Values.config.ax -}}
+{{- fail "config.ax is required and must be a map" -}}
+{{- end -}}
+{{- with .Values.config.multica -}}
+{{- if hasKey . "token" -}}
+{{- fail "config.multica.token is not allowed: the daemon token belongs in the env Secret (MULTICA_TOKEN)" -}}
+{{- end -}}
+{{- end -}}
+{{- with .Values.config.journal -}}
+{{- if hasKey . "postgres_url" -}}
+{{- fail "config.journal.postgres_url is not allowed: the DSN belongs in the env Secret (JOURNAL_POSTGRES_URL)" -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "multica-ax.fullname" . }}-config
+  labels:
+    {{- include "multica-ax.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {{- $cfg := deepCopy .Values.config -}}
+    {{- $_ := set $cfg "journal" (dict "backend" .Values.journal.backend "path" .Values.journal.path) -}}
+    {{- $creds := deepCopy (get $cfg "credentials" | default dict) -}}
+    {{- $_ := set $creds "namespace" (include "multica-ax.credentialNamespace" .) -}}
+    {{- if .Values.credentials.providerNamespace -}}
+    {{- $_ := set $creds "provider_namespace" .Values.credentials.providerNamespace -}}
+    {{- end -}}
+    {{- if .Values.credentials.providerDeployment -}}
+    {{- $_ := set $creds "provider_deployment" .Values.credentials.providerDeployment -}}
+    {{- end -}}
+    {{- $_ := set $cfg "credentials" $creds -}}
+    {{- toJson $cfg | nindent 4 }}

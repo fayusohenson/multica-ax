@@ -1,0 +1,387 @@
+{{- if .Values.crds.install }}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: multicaruntimes.multica-ax.dev
+spec:
+  group: multica-ax.dev
+  names:
+    categories:
+    - multica
+    kind: MulticaRuntime
+    listKind: MulticaRuntimeList
+    plural: multicaruntimes
+    shortNames:
+    - mrt
+    singular: multicaruntime
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.runtimeID
+      name: RuntimeID
+      type: string
+    - jsonPath: .status.workspaceID
+      name: WorkspaceID
+      type: string
+    - jsonPath: .spec.runtimeClassName
+      name: Class
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].reason
+      name: Reason
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          MulticaRuntime binds one Multica workspace to AX: the operator renders a
+          single worker Deployment for it from its MulticaRuntimeClass and the
+          MulticaAgentBindings and MulticaProfiles it adopts.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              MulticaRuntimeSpec is the desired state of one workspace binding. The
+              install settings come from the MulticaRuntimeClass it names.
+            properties:
+              agentBindingSelector:
+                description: |-
+                  AgentBindingSelector adopts the MulticaAgentBindings in this namespace
+                  whose labels match. Standard label-selector semantics: unset adopts
+                  none, {} adopts every binding in the namespace. The profiles the
+                  adopted bindings name are adopted with them.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              agentServerPasswordSecretRef:
+                description: |-
+                  AgentServerPasswordSecretRef selects the Secret holding the agent
+                  server Basic-auth password (MULTICA_AGENT_SERVER_PASSWORD); key
+                  defaults to "password". It is visible inside every task, so it must
+                  not equal the token; the same value is rejected.
+                properties:
+                  key:
+                    description: Key of the Secret to read. The default depends on
+                      the referencing field.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  name:
+                    description: Name of the Secret.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                required:
+                - name
+                type: object
+              atespace:
+                description: |-
+                  Atespace is the AX atespace for tasks and gateways (AX_ATESPACE).
+                  Unset: derived from the workspace ID.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+              bridgeName:
+                description: |-
+                  BridgeName is the runtime display name the bridge registers as
+                  (MULTICA_BRIDGE_NAME). Default "Multica AX". It is part of the
+                  runtime's identity: changing it registers a new runtime.
+                minLength: 1
+                type: string
+              defaultProfileRef:
+                description: |-
+                  DefaultProfileRef names the MulticaProfile agents without a binding
+                  run with (default_profile). It is adopted with the bindings' profiles.
+                  Required unless the adopted bindings all name the same profile.
+                properties:
+                  name:
+                    description: Name of the object.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              maxConcurrency:
+                description: |-
+                  MaxConcurrency caps the worker's claimed-task pool (MAX_CONCURRENCY).
+                  Default 3.
+                format: int32
+                minimum: 1
+                type: integer
+              provider:
+                description: |-
+                  Provider is the runtime identity (MULTICA_PROVIDER). Default
+                  "multica_ax". Changing it registers a new runtime; rebind its agents.
+                pattern: ^\S+$
+                type: string
+              runtimeClassName:
+                description: |-
+                  RuntimeClassName names the cluster-scoped MulticaRuntimeClass whose
+                  install settings (AX, atenet, tasks, worker image, journal) the worker
+                  uses.
+                maxLength: 253
+                minLength: 1
+                type: string
+              runtimeIDConfigMap:
+                description: |-
+                  RuntimeIDConfigMap publishes status.runtimeID in a ConfigMap, so other
+                  controllers can reference it.
+                properties:
+                  name:
+                    description: Name of the ConfigMap.
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  template:
+                    description: |-
+                      Template is metadata stamped on the ConfigMap, e.g. annotations for a
+                      namespace-mirroring tool.
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        description: Annotations to stamp.
+                        type: object
+                      labels:
+                        additionalProperties:
+                          type: string
+                        description: Labels to stamp.
+                        type: object
+                        x-kubernetes-validations:
+                        - message: labels must not use the multica-ax.dev/ prefix
+                            or the app.kubernetes.io name, instance, and managed-by
+                            labels the operator sets
+                          rule: self.all(k, !k.startsWith('multica-ax.dev/') && !(k
+                            in ['app.kubernetes.io/name', 'app.kubernetes.io/instance',
+                            'app.kubernetes.io/managed-by']))
+                    type: object
+                required:
+                - name
+                type: object
+              serverURL:
+                description: |-
+                  ServerURL is the Multica instance's public HTTPS URL, with a publicly
+                  trusted certificate (MULTICA_SERVER_URL). http is accepted only on
+                  loopback, for local development.
+                minLength: 1
+                pattern: ^https?://[^\s]+$
+                type: string
+              tokenSecretRef:
+                description: |-
+                  TokenSecretRef selects the Multica user token (MULTICA_TOKEN); key
+                  defaults to "token". Any tool may write the Secret; it may also hold
+                  the workspace ID under "workspaceID".
+                properties:
+                  key:
+                    description: Key of the Secret to read. The default depends on
+                      the referencing field.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  name:
+                    description: Name of the Secret.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                required:
+                - name
+                type: object
+              visibility:
+                default: Workspace
+                description: |-
+                  Visibility is who may bind agents to the runtime: any workspace member
+                  (Workspace) or only the token's account (Private).
+                enum:
+                - Workspace
+                - Private
+                type: string
+              workspaceID:
+                description: |-
+                  WorkspaceID is the Multica workspace this binding serves
+                  (MULTICA_WORKSPACE_ID). One MulticaRuntime per workspace. Unset: read
+                  from the tokenSecretRef Secret's "workspaceID" key. The resolved ID is
+                  recorded in status.workspaceID and must not change afterwards.
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: workspaceID is immutable (it keys the worker's runtime
+                    identity)
+                  rule: self == oldSelf
+            required:
+            - agentServerPasswordSecretRef
+            - runtimeClassName
+            - serverURL
+            - tokenSecretRef
+            type: object
+          status:
+            description: MulticaRuntimeStatus reports the rendered worker.
+            properties:
+              conditions:
+                description: |-
+                  Conditions holds the Ready condition. Ready is True once the worker
+                  Deployment is available and the worker's runtime is registered with
+                  the declared visibility.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation the status
+                  reflects.
+                format: int64
+                type: integer
+              runtimeID:
+                description: RuntimeID is the Multica runtime the worker registered,
+                  once it has.
+                type: string
+              workerDeployment:
+                description: WorkerDeployment points at the worker Deployment this
+                  controller owns.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              workspaceID:
+                description: |-
+                  WorkspaceID is the workspace the runtime serves, from spec.workspaceID
+                  or the token Secret. Once recorded, a different value is rejected as
+                  InvalidSpec: it keys the worker's runtime identity.
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

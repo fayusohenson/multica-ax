@@ -1,0 +1,132 @@
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/fayusohenson/multica-ax
+  tag: latest
+  # sha256:<64 hex>; renders repository@digest and ignores tag. Pin this in production.
+  digest: ""
+  # Empty: IfNotPresent for a digest, Always for a tag.
+  pullPolicy: ""
+
+# The bridge is single-instance on both journal backends; values > 1 fail to render.
+replicaCount: 1
+
+# About twice the bridge's 10-minute shutdown drain cap.
+terminationGracePeriodSeconds: 1200
+
+serviceAccount:
+  create: true
+  # Defaults to the chart fullname.
+  name: ""
+  annotations: {}
+
+# The image is distroless nonroot (65532). See deploy/README.md, "Runtime user".
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+# The root filesystem is read-only; /tmp and the journal are volumes.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+service:
+  type: ClusterIP
+  port: 8085
+
+# Restricts ingress to the http port (/metrics is unauthenticated).
+networkPolicy:
+  enabled: false
+  # Source pod labels, e.g. app.kubernetes.io/name: prometheus. Empty allows every pod in the namespace.
+  fromLabels: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+journal:
+  # sqlite or postgres (DSN from JOURNAL_POSTGRES_URL in the env Secret; no PVC).
+  backend: sqlite
+  path: /var/lib/multica-ax/journal.db
+  persistence:
+    size: 5Gi
+    # Empty uses the cluster default StorageClass.
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+
+# The env Secret holds MULTICA_TOKEN, MULTICA_AGENT_SERVER_PASSWORD and, for Postgres, JOURNAL_POSTGRES_URL.
+env:
+  # Name of an existing Secret (default <fullname>-env).
+  existingSecret: ""
+  # Render the Secret from env.values. Prefer an externally managed Secret.
+  create: false
+  values: {}
+
+credentials:
+  # Namespace of the Secrets the bridge references. Defaults to the release namespace.
+  namespace: ""
+  # Namespace and Deployment of Substrate's k8s.io credential provider.
+  providerNamespace: ate-system
+  providerDeployment: k8s-credential-provider
+
+# Projects a router client certificate and CA into /var/run/atenet-router.
+routerTLS:
+  enabled: true
+
+# Rendered as config.json. journal.* and credentials.* are filled from the values above.
+config:
+  multica:
+    server_url: ""
+    # Required; empty fails config load so a default install cannot register into the wrong workspace.
+    workspace_id: ""
+    bridge_name: Multica AX
+    # Size the WorkerPool for roughly max_concurrency x the task resources.
+    max_concurrency: 3
+  ax:
+    # ax-server gRPC endpoint (host:port).
+    server_endpoint: ""
+    # Created by ax-server on the first task.
+    atespace: ""
+    task_ttl: 168h
+    run_deadline: 1h
+    # Digest-pinned task image for profiles without their own task_image; required by setup.
+    task_image: ""
+    task_memory_mb: 2048
+    task_cpu_millis: 2000
+  atenet:
+    # The router's CONNECT-TLS listener (default port 8444).
+    router_endpoint: ""
+  provider_profiles:
+    opencode-default:
+      # Agent CLI: opencode (default), claude-code (anthropic or an Anthropic-compatible
+      # gateway) or codex (openai or an OpenAI-compatible gateway, bearer auth only).
+      # harness: opencode
+      # Digest-pinned image carrying the harness's agent server; overrides ax.task_image.
+      # task_image: ghcr.io/fayusohenson/multica-ax-actor-claude-code@sha256:...
+      # "provider/id"; harnesses other than opencode use the id.
+      model: anthropic/claude-sonnet-4-5
+      model_provider: anthropic
+      git_hosts:
+        - github.com
+        - api.github.com
+      # Harness-native config applied every run: top-level OpenCode config keys
+      # or --settings (claude-code); not supported by codex.
+      # agent_config:
+      #   websearch: false
+      # All profile options: deploy/README.md#profiles
+  agent_bindings: {}
+  default_profile: opencode-default
