@@ -1,0 +1,28 @@
+# An OpenAI-compatible gateway with a custom auth header and a raw egress rule.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaProfile
+metadata:
+  name: openai-gateway
+  namespace: multica-system
+spec:
+  model: openai/gpt-5.2
+  modelProvider: gw.internal.example
+  modelAuthHeader: X-Gateway-Key
+  networkProfile: Locked
+  gitCredentials:
+    - host: github.com
+    - host: api.github.com
+    # A self-hosted forge with its own token header and Secret.
+    - host: git.internal.example
+      header: X-Git-Token
+      prefix: "Token "
+      secretRef:
+        name: internal-forge-pat
+  agentConfig:
+    theme: dark
+  extraGatewayRules:
+    - https:
+        hostnames:
+          - db.internal.example
+        ports:
+          numbers: [5432]

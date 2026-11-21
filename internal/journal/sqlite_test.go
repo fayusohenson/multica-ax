@@ -1,0 +1,415 @@
+package journal
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func newTestStore(t *testing.T) *SQLiteStore {
+	t.Helper()
+	s, err := NewSQLite(filepath.Join(t.TempDir(), "journal.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func mkRun(id string, status RunStatus) Run {
+	return Run{
+		ID:          id,
+		TaskID:      "task-" + id,
+		Kind:        "chat",
+		WorkspaceID: "ws",
+		AgentID:     "agent",
+		Profile:     "p",
+		Fingerprint: "fp",
+		ActorName:   "alice",
+		Status:      status,
+		Payload:     json.RawMessage(`{}`),
+		Deadline:    time.Now().UTC().Add(time.Hour),
+	}
+}
+
+func TestSQLitePathWithURIReservedCharacters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal ?#%db.db")
+	s, err := NewSQLite(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	ctx := context.Background()
+	require.NoError(t, s.CreateRun(ctx, mkRun("run-uri", "claimed")))
+	got, err := s.Run(ctx, "run-uri")
+	require.NoError(t, err)
+	require.Equal(t, "task-run-uri", got.TaskID)
+
+	_, err = os.Stat(path)
+	require.NoError(t, err, "the database file must exist at the literal path")
+}
+
+func TestRunFieldsRoundTrip(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	r := mkRun("run-1", "claimed")
+	r.ProviderSessionID = "sess-1"
+	r.EventCursor = "7"
+	r.FinalText = "first line\nsecond line"
+	r.CrashRetries = 1
+	r.PendingSubmit = &PendingSubmit{PendingID: "pending-1", ProviderMsgID: "prov-msg-1", Text: "hello", SentAt: time.Now().UTC()}
+	require.NoError(t, s.CreateRun(ctx, r))
+
+	got, err := s.Run(ctx, "run-1")
+	require.NoError(t, err)
+	require.Equal(t, RunStatus("claimed"), got.Status)
+	require.Equal(t, "sess-1", got.ProviderSessionID)
+	require.False(t, got.BootstrapDone)
+	require.Equal(t, "7", got.EventCursor)
+	require.Equal(t, "first line\nsecond line", got.FinalText)
+	require.Equal(t, 1, got.CrashRetries)
+	require.Equal(t, *r.PendingSubmit, *got.PendingSubmit)
+	require.NotZero(t, got.UpdatedAt)
+	before := got.UpdatedAt
+
+	time.Sleep(time.Millisecond)
+	require.NoError(t, s.UpdateRun(ctx, "run-1", func(r *Run) error {
+		r.Status = "submitting"
+		r.ProviderSessionID = "sess-2"
+		r.BootstrapDone = true
+		r.FinalText = "updated"
+		r.CrashRetries++
+		r.PendingSubmit.ProviderMsgID = "prov-msg-2"
+		return nil
+	}))
+
+	byStatus, err := s.RunsByStatus(ctx, "submitting")
+	require.NoError(t, err)
+	require.Len(t, byStatus, 1)
+	got = byStatus[0]
+	require.Equal(t, "sess-2", got.ProviderSessionID)
+	require.True(t, got.BootstrapDone)
+	require.Equal(t, "7", got.EventCursor)
+	require.Equal(t, "updated", got.FinalText)
+	require.Equal(t, 2, got.CrashRetries)
+	require.Equal(t, "prov-msg-2", got.PendingSubmit.ProviderMsgID)
+	require.True(t, got.UpdatedAt.After(before), "UpdateRun bumps UpdatedAt")
+}
+
+func TestRunsPersistSanitizedPayload(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const leaky = `{"note":"keep","github_token":"leak"}`
+
+	created := mkRun("run-create", "claimed")
+	created.Payload = json.RawMessage(leaky)
+	require.NoError(t, s.CreateRun(ctx, created))
+
+	require.NoError(t, s.CreateRun(ctx, mkRun("run-update", "claimed")))
+	require.NoError(t, s.UpdateRun(ctx, "run-update", func(r *Run) error {
+		r.Payload = json.RawMessage(leaky)
+		return nil
+	}))
+
+	for _, id := range []string{"run-create", "run-update"} {
+		got, err := s.Run(ctx, id)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"note":"keep"}`, string(got.Payload), id)
+	}
+}
+
+func TestRunStatementsCoverAllColumns(t *testing.T) {
+	stmts := []runStatements{sqliteStmts, pgStmts}
+	for _, st := range stmts {
+		for _, stmt := range []string{st.insert, st.update, st.selectByID, st.latestByActor} {
+			for _, col := range runColumns {
+				require.Contains(t, stmt, col, "statement %q missing column %q", stmt, col)
+			}
+		}
+	}
+	for _, col := range runColumns {
+		require.Contains(t, sqliteSchema, col)
+		require.Contains(t, postgresSchema, col)
+	}
+	require.Contains(t, sqliteSchema, "payload BLOB NOT NULL")
+	require.Contains(t, postgresSchema, "payload BYTEA NOT NULL")
+	require.True(t, strings.HasSuffix(pgStmts.update, "WHERE id=$19"), pgStmts.update)
+}
+
+func TestLatestRunByActor(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	got, ok, err := s.LatestRunByActor(ctx, "nobody")
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Equal(t, Run{}, got)
+
+	base := time.Now().UTC()
+	older := mkRun("run-older", "claimed")
+	older.ActorName = "actor-latest"
+	older.UpdatedAt = base
+	newer := mkRun("run-newer", "done")
+	newer.ActorName = "actor-latest"
+	newer.UpdatedAt = base.Add(time.Minute)
+	other := mkRun("run-other", "claimed")
+	other.ActorName = "actor-other"
+	other.UpdatedAt = base.Add(2 * time.Minute)
+	for _, r := range []Run{other, older, newer} {
+		require.NoError(t, s.CreateRun(ctx, r))
+	}
+
+	got, ok, err = s.LatestRunByActor(ctx, "actor-latest")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "run-newer", got.ID)
+	require.Equal(t, RunStatus("done"), got.Status)
+}
+
+func TestActorActivity(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cutoff := now.Add(-7 * 24 * time.Hour)
+
+	require.NoError(t, s.TouchActor(ctx, "old", now.Add(-8*24*time.Hour)))
+	require.NoError(t, s.TouchActor(ctx, "edge", cutoff))
+	require.NoError(t, s.TouchActor(ctx, "live", now.Add(-time.Minute)))
+
+	stale, err := s.StaleActors(ctx, cutoff)
+	require.NoError(t, err)
+	require.Equal(t, []string{"old"}, stale, "only actors strictly older than the cutoff are stale")
+
+	// TouchActor upserts.
+	require.NoError(t, s.TouchActor(ctx, "old", now))
+	stale, err = s.StaleActors(ctx, cutoff)
+	require.NoError(t, err)
+	require.Empty(t, stale)
+	stale, err = s.StaleActors(ctx, now.Add(time.Second))
+	require.NoError(t, err)
+	require.Equal(t, []string{"edge", "live", "old"}, stale)
+
+	require.NoError(t, s.DeleteActorActivity(ctx, "old"))
+	require.NoError(t, s.DeleteActorActivity(ctx, "never-there"))
+	stale, err = s.StaleActors(ctx, now.Add(time.Second))
+	require.NoError(t, err)
+	require.Equal(t, []string{"edge", "live"}, stale)
+}
+
+func TestUpdateRunAtomicOnFnError(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, s.CreateRun(ctx, mkRun("run-1", "claimed")))
+
+	sentinel := os.ErrPermission
+	err := s.UpdateRun(ctx, "run-1", func(r *Run) error {
+		r.Status = "submitting"
+		return sentinel
+	})
+	require.Equal(t, sentinel, err, "must return exactly fn's error")
+
+	got, err := s.Run(ctx, "run-1")
+	require.NoError(t, err)
+	require.Equal(t, RunStatus("claimed"), got.Status)
+
+	err = s.UpdateRun(ctx, "missing", func(*Run) error { return nil })
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	_, err = s.Run(ctx, "missing")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+}
+
+func TestCreateRunDuplicateIDFails(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	r := mkRun("run-dup", "claimed")
+	require.NoError(t, s.CreateRun(ctx, r))
+	r.Status = "done"
+	require.Error(t, s.CreateRun(ctx, r))
+
+	got, err := s.Run(ctx, "run-dup")
+	require.NoError(t, err)
+	require.Equal(t, RunStatus("claimed"), got.Status, "original row must be untouched")
+}
+
+func TestRunsByStatus(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	base := time.Now().UTC().Add(-time.Hour)
+	for i, r := range []Run{mkRun("done-2", "done"), mkRun("claimed-1", "claimed"), mkRun("done-1", "done")} {
+		r.UpdatedAt = base.Add(time.Duration(i) * time.Minute)
+		require.NoError(t, s.CreateRun(ctx, r))
+	}
+	ids := func(runs []Run) []string {
+		out := make([]string, len(runs))
+		for i, r := range runs {
+			out[i] = r.ID
+		}
+		return out
+	}
+
+	done, err := s.RunsByStatus(ctx, "done")
+	require.NoError(t, err)
+	require.Equal(t, []string{"done-2", "done-1"}, ids(done), "ordered by updated_at")
+
+	multi, err := s.RunsByStatus(ctx, "done", "claimed")
+	require.NoError(t, err)
+	require.Equal(t, []string{"done-2", "claimed-1", "done-1"}, ids(multi))
+
+	none, err := s.RunsByStatus(ctx, "failed")
+	require.NoError(t, err)
+	require.Empty(t, none)
+
+	empty, err := s.RunsByStatus(ctx)
+	require.NoError(t, err)
+	require.Empty(t, empty)
+}
+
+func TestSanitizePayload(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{`{"a":1,"github_token":"x","nested":{"api_key":"secretval","ok":2}}`, `{"a":1,"nested":{"ok":2}}`},
+		{`{"items":[{"password":"pw","keep":"v"},{"token":"t"}]}`, `{"items":[{"keep":"v"},{}]}`},
+		{`{"API-KEY":"a","apiKey":"b","credential":"c","accessToken":"d","summary":"s"}`, `{"summary":"s"}`},
+		{`{not json`, `{}`},
+		{`{"token":"s3cr3t","keep":1`, `{}`},
+	}
+	for _, tt := range tests {
+		require.JSONEq(t, tt.want, string(SanitizePayload(json.RawMessage(tt.in))), tt.in)
+	}
+}
+
+func TestFileLockRejectsSecondProcess(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	s1, err := NewSQLite(path)
+	require.NoError(t, err)
+	defer func() { _ = s1.Close() }()
+
+	_, err = NewSQLite(path)
+	require.ErrorContains(t, err, "journal: journal directory is locked by another process")
+	require.ErrorContains(t, err, "(holder pid ")
+	holder, err := os.ReadFile(path + ".lock")
+	require.NoError(t, err)
+	require.Regexp(t, `^pid \d+$`, strings.TrimSpace(string(holder)))
+}
+
+func TestFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "journal.db")
+	s, err := NewSQLite(path)
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+
+	fi, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0600), fi.Mode().Perm())
+
+	di, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0700), di.Mode().Perm())
+}
+
+func TestSQLiteSchemaVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	s, err := NewSQLite(path)
+	require.NoError(t, err)
+	var v int
+	require.NoError(t, s.db.QueryRow(`PRAGMA user_version`).Scan(&v))
+	require.Equal(t, schemaVersion, v)
+	_, err = s.db.Exec(`PRAGMA user_version = 2`)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+
+	_, err = NewSQLite(path)
+	require.ErrorContains(t, err, "schema version 2 is newer")
+}
+
+func TestConcurrentUpdateRunSerialize(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	const n = 20
+	for i := range n {
+		require.NoError(t, s.CreateRun(ctx, mkRun(fmt.Sprintf("run-%02d", i), "claimed")))
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, n)
+	for i := range n {
+		wg.Go(func() {
+			errCh <- s.UpdateRun(ctx, fmt.Sprintf("run-%02d", i), func(r *Run) error {
+				r.Status = "submitting"
+				r.IssueRevision = fmt.Sprintf("rev-%d", i)
+				return nil
+			})
+		})
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err, "no concurrent writer may fail with SQLITE_BUSY")
+	}
+
+	for i := range n {
+		got, err := s.Run(ctx, fmt.Sprintf("run-%02d", i))
+		require.NoError(t, err)
+		require.Equal(t, RunStatus("submitting"), got.Status)
+		require.Equal(t, fmt.Sprintf("rev-%d", i), got.IssueRevision)
+	}
+}
+
+func TestSQLitePing(t *testing.T) {
+	s := newTestStore(t)
+	require.NoError(t, s.Ping(context.Background()))
+	require.NoError(t, s.Close())
+	require.Error(t, s.Ping(context.Background()), "a closed store cannot be ready")
+}
+
+// Stored timestamps must sort chronologically as TEXT; RFC3339Nano would put
+// ".1Z" after ".12Z".
+func TestLatestRunByActorSubMillisecondOrder(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	base := time.Now().UTC().Truncate(time.Second)
+	older := mkRun("run-ts-older", "claimed")
+	older.ActorName = "actor-ts"
+	older.UpdatedAt = base.Add(100 * time.Millisecond)
+	newer := mkRun("run-ts-newer", "claimed")
+	newer.ActorName = "actor-ts"
+	newer.UpdatedAt = base.Add(120 * time.Millisecond)
+	require.NoError(t, s.CreateRun(ctx, older))
+	require.NoError(t, s.CreateRun(ctx, newer))
+
+	got, ok, err := s.LatestRunByActor(ctx, "actor-ts")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "run-ts-newer", got.ID)
+}
+
+func TestMalformedTimestampReturnsError(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, s.CreateRun(ctx, mkRun("run-corrupt", "claimed")))
+
+	valid := timeStr(time.Now())
+	for _, tc := range []struct{ deadline, updatedAt, want string }{
+		{"not-a-timestamp", valid, "journal: parse deadline"},
+		{"2026-01-02T03:04:05Z", valid, "journal: parse deadline"},
+		{valid, "garbage", "journal: parse updated_at"},
+	} {
+		_, err := s.db.Exec(`UPDATE runs SET deadline=?, updated_at=? WHERE id='run-corrupt'`, tc.deadline, tc.updatedAt)
+		require.NoError(t, err)
+		_, err = s.Run(ctx, "run-corrupt")
+		require.ErrorContains(t, err, tc.want)
+		_, err = s.RunsByStatus(ctx, "claimed")
+		require.ErrorContains(t, err, tc.want)
+	}
+}

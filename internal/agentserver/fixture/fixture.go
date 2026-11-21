@@ -1,0 +1,194 @@
+// Package fixture is a scripted agentserver.Harness for the kind integration
+// suite; it never calls a model. Every turn answers with Reply, except an
+// EgressPrefix prompt, which makes one outbound request from inside the
+// sandbox so the suite can exercise the egress gateway. Configure records the
+// RunConfig at ConfigFile so the suite can assert what the bridge sent.
+package fixture
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentserver"
+)
+
+const (
+	// Reply is the assistant text of every ordinary turn.
+	Reply = "fixture agent completed the task"
+	// ConfigFile is where Configure records the RunConfig, relative to the
+	// session workdir.
+	ConfigFile = ".multica-fixture/config.json"
+	// EgressPrefix starts a prompt whose remainder is an EgressRequest. The
+	// turn's reply is the JSON-encoded EgressResult.
+	EgressPrefix = "fixture:egress "
+
+	defaultEgressHeader = "X-Egress-Test"
+	// egressPlaceholder is the header value the gateway must replace.
+	egressPlaceholder = "fixture-placeholder"
+	egressTimeout     = 20 * time.Second
+	maxBodyBytes      = 1 << 20
+	trustBundle       = "/run/ate/egress-trust-bundle/trust-bundle.pem"
+)
+
+// EgressRequest asks for one GET to URL with Header set to a placeholder.
+type EgressRequest struct {
+	URL    string `json:"url"`
+	Header string `json:"header,omitempty"`
+	// Needle, when set, is searched for in the environment and the workdir;
+	// EgressResult.Leaked reports whether it was found.
+	Needle string `json:"needle,omitempty"`
+}
+
+// EgressResult is the outcome of an EgressRequest. Error is set instead of
+// the other fields when the request could not be made.
+type EgressResult struct {
+	Status  int                 `json:"status,omitempty"`
+	Body    string              `json:"body,omitempty"`
+	Headers map[string][]string `json:"headers,omitempty"`
+	Leaked  bool                `json:"leaked,omitempty"`
+	Error   string              `json:"error,omitempty"`
+}
+
+// Harness is the fixture harness.
+type Harness struct {
+	// StateDir is the agent server's state directory. The leak scan skips it:
+	// it holds the persisted prompts, and an egress prompt carries the needle.
+	StateDir string
+	// HTTPClient makes egress requests; nil trusts the system roots plus the
+	// egress gateway's CA.
+	HTTPClient *http.Client
+}
+
+var _ agentserver.Harness = Harness{}
+
+// Configure implements agentserver.Harness.
+func (Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunConfig) error {
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(workdir, ConfigFile)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("fixture: %w", err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("fixture: %w", err)
+	}
+	return nil
+}
+
+// Run implements agentserver.Harness.
+func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi.Event)) (string, error) {
+	text := Reply
+	if raw, ok := strings.CutPrefix(t.Prompt, EgressPrefix); ok {
+		var req EgressRequest
+		if err := json.Unmarshal([]byte(raw), &req); err != nil {
+			return "", fmt.Errorf("fixture: decode egress request: %w", err)
+		}
+		encoded, err := json.Marshal(h.egress(ctx, t.Workdir, req))
+		if err != nil {
+			return "", err
+		}
+		text = string(encoded)
+	}
+	emit(agentapi.Event{Kind: agentapi.EventMessagePart, Text: text})
+	return "", nil
+}
+
+func (h Harness) egress(ctx context.Context, workdir string, in EgressRequest) EgressResult {
+	if in.URL == "" {
+		return EgressResult{Error: "url is required"}
+	}
+	hc := h.HTTPClient
+	if hc == nil {
+		var err error
+		if hc, err = egressClient(); err != nil {
+			return EgressResult{Error: err.Error()}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, egressTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, in.URL, nil)
+	if err != nil {
+		return EgressResult{Error: "invalid url"}
+	}
+	header := in.Header
+	if header == "" {
+		header = defaultEgressHeader
+	}
+	req.Header.Set(header, egressPlaceholder)
+	resp, err := hc.Do(req)
+	if err != nil {
+		return EgressResult{Error: err.Error()}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	return EgressResult{
+		Status:  resp.StatusCode,
+		Body:    string(body),
+		Headers: resp.Header,
+		Leaked:  in.Needle != "" && h.seenByActor(workdir, in.Needle),
+	}
+}
+
+// egressClient trusts the system roots plus the mounted egress gateway CA.
+func egressClient() (*http.Client, error) {
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		roots = x509.NewCertPool()
+	}
+	if pemBytes, err := os.ReadFile(trustBundle); err == nil && !roots.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("trust bundle %s contains no certificates", trustBundle)
+	}
+	return &http.Client{
+		Timeout: egressTimeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+		},
+	}, nil
+}
+
+// seenByActor reports whether needle appears in the environment or in a
+// regular file under workdir outside StateDir.
+func (h Harness) seenByActor(workdir, needle string) bool {
+	for _, kv := range os.Environ() {
+		if strings.Contains(kv, needle) {
+			return true
+		}
+	}
+	skip := ""
+	if h.StateDir != "" {
+		skip = filepath.Clean(h.StateDir)
+	}
+	errFound := errors.New("found")
+	err := filepath.WalkDir(workdir, func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return nil
+		case d.IsDir() && filepath.Clean(path) == skip:
+			return filepath.SkipDir
+		case !d.Type().IsRegular():
+			return nil
+		}
+		if info, err := d.Info(); err != nil || info.Size() > maxBodyBytes {
+			return nil
+		}
+		if content, err := os.ReadFile(path); err == nil && strings.Contains(string(content), needle) {
+			return errFound
+		}
+		return nil
+	})
+	return errors.Is(err, errFound)
+}

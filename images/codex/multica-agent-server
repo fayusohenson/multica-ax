@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /entrypoint.sh /usr/local/bin/multica-agent-server-bin --harness codex

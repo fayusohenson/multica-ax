@@ -1,0 +1,47 @@
+version: 2
+
+project_name: multica-ax
+
+# The release workflow copies these linux binaries into the images, so the
+# archives and the images ship identical builds.
+builds:
+  - id: multica-ax
+    main: ./cmd/multica-ax
+    binary: multica-ax
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+      - -buildvcs=false
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+      - -X github.com/fayusohenson/multica-ax/internal/version.Version={{ .Version }}
+      - -X github.com/fayusohenson/multica-ax/internal/version.Commit={{ .FullCommit }}
+  - id: multica-ax-operator
+    main: ./cmd/multica-ax-operator
+    binary: multica-ax-operator
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+      - -buildvcs=false
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+
+# The operator ships only as an image.
+archives:
+  - id: multica-ax
+    ids:
+      - multica-ax

@@ -1,0 +1,29 @@
+# The install settings every MulticaRuntime naming this class shares:
+# cluster-scoped, like a GatewayClass or StorageClass.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaRuntimeClass
+metadata:
+  name: standard
+spec:
+  ax:
+    serverEndpoint: ax-server.ate-system:443
+  atenet:
+    routerEndpoint: https://router.atenet.example:443
+  tasks:
+    # Unset falls back to the manager's --default-task-image. AX accepts only
+    # digest-pinned images. A profile's taskImage overrides it.
+    image: ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    resources:
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    runDeadline: 2h
+  # Omit for SQLite on an emptyDir. For Postgres, every runtime namespace
+  # holds the DSN Secret (key "url"):
+  #   journal:
+  #     type: Postgres
+  #     postgres:
+  #       urlSecretRef:
+  #         name: journal-dsn
+  journal:
+    type: SQLite

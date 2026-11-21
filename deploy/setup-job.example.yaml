@@ -1,0 +1,63 @@
+# Example only. Runs `setup --check` (no writes, no registration) with the
+# bridge's ServiceAccount, env Secret and ConfigMap. The names match a Helm
+# release named multica-ax in multica-system. For real provisioning, drop
+# --check, use the bridge's image digest, and delete any previous Job first
+# (a Job's pod template is immutable).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: multica-ax-setup
+  namespace: multica-system
+  labels:
+    # Not the bridge's name label, so selectors for the bridge never match setup pods.
+    app.kubernetes.io/name: multica-ax-setup
+    app.kubernetes.io/component: setup
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: multica-ax-setup
+        app.kubernetes.io/component: setup
+    spec:
+      serviceAccountName: multica-ax
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: setup
+          image: ghcr.io/fayusohenson/multica-ax@sha256:<digest>
+          imagePullPolicy: IfNotPresent
+          args:
+            - setup
+            - --config
+            - /etc/multica-ax/config.json
+            - --check
+          envFrom:
+            - secretRef:
+                name: multica-ax-env
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/multica-ax
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: multica-ax-config

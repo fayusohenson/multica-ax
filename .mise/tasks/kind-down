@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+#MISE description="Delete the integration kind cluster and registry"
+set -o errexit -o nounset -o pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-multica-it}"
+REGISTRY_NAME="${KIND_REGISTRY_NAME:-kind-registry}"
+
+if command -v kind >/dev/null 2>&1; then
+  kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
+else
+  echo "warning: kind is not on PATH; skipping cluster deletion" >&2
+fi
+if command -v docker >/dev/null 2>&1 && docker inspect "${REGISTRY_NAME}" >/dev/null 2>&1; then
+  docker rm -f "${REGISTRY_NAME}" >/dev/null
+fi
+
+rm -rf "${ROOT}/.state/bin" "${ROOT}/.state/.kind-config.yaml" "${ROOT}/.state/.kubeconfig" \
+  "${ROOT}/.state/.fixture-agent-image" "${ROOT}/.state/.opencode-mock-model-image" \
+  "${ROOT}/.state/.claude-code-image" "${ROOT}/.state/.codex-image"

@@ -1,0 +1,68 @@
+{{- $credNs := include "multica-ax.credentialNamespace" . -}}
+# The bridge writes Secrets only in the credential namespace. No list: it only
+# touches Secrets whose names it derives.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "multica-ax.fullname" . }}
+  namespace: {{ $credNs }}
+  labels:
+    {{- include "multica-ax.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "multica-ax.fullname" . }}
+  namespace: {{ $credNs }}
+  labels:
+    {{- include "multica-ax.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "multica-ax.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "multica-ax.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# setup patches the credential provider's namespace policy and restarts the
+# provider. RBAC cannot scope create to a resourceName.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "multica-ax.fullname" . }}-credential-provider-policy
+  namespace: {{ .Values.credentials.providerNamespace }}
+  labels:
+    {{- include "multica-ax.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["k8s-credential-provider-namespace-policy"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: [{{ .Values.credentials.providerDeployment | default "k8s-credential-provider" | quote }}]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "multica-ax.fullname" . }}-credential-provider-policy
+  namespace: {{ .Values.credentials.providerNamespace }}
+  labels:
+    {{- include "multica-ax.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "multica-ax.fullname" . }}-credential-provider-policy
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "multica-ax.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}

@@ -1,0 +1,32 @@
+version: "2"
+
+linters:
+  enable:
+    - depguard
+    - errorlint
+    - godot
+    - modernize
+    - perfsprint
+    - revive
+  settings:
+    depguard:
+      rules:
+        no-upstream-internals:
+          deny:
+            - pkg: github.com/multica-ai
+              desc: talk to Multica through internal/multicaclient
+            - pkg: github.com/agent-substrate/substrate
+              desc: import only the released go.ate.dev/substrate stubs
+    godot:
+      scope: declarations
+  exclusions:
+    rules:
+      # embedlit suggests eliding embedded struct types, which the compiler rejects.
+      - text: "embedded field type can be removed"
+        linters:
+          - modernize
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

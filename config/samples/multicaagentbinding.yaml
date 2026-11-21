@@ -1,0 +1,45 @@
+# Agent bindings: map a Multica agent to a profile. A runtime that adopts a
+# binding (by label here) adopts its profile too.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAgentBinding
+metadata:
+  name: bind-agent-1
+  namespace: multica-system
+  labels:
+    multica-ax.dev/adopt: "yes"
+spec:
+  agentID: agent-1
+  profileRef:
+    name: openai-gateway
+  # Agent-scoped egress credentials: apply only to runs of this agent. The
+  # Secret defaults to multica-agent-cred-<agentID>-<host>, key token; set
+  # secretRef to override it.
+  credentials:
+    - host: api.internal.example
+      header: X-Api-Token
+      prefix: "Token "
+---
+# The agent ID may instead come from a ConfigMap or Secret key that another
+# tool writes; the binding waits until the key holds a value.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAgentBinding
+metadata:
+  name: bind-reviewer
+  namespace: multica-system
+  labels:
+    multica-ax.dev/adopt: "yes"
+spec:
+  agentIDFrom:
+    configMapKeyRef:
+      name: reviewer-agent
+      # key defaults to agentID
+  profileRef:
+    name: claude-code
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reviewer-agent
+  namespace: multica-system
+data:
+  agentID: agent-reviewer

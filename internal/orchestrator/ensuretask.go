@@ -1,0 +1,478 @@
+package orchestrator
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"maps"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fayusohenson/multica-ax/internal/ax"
+	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/journal"
+	"github.com/fayusohenson/multica-ax/internal/kube"
+	"github.com/fayusohenson/multica-ax/internal/multicaclient"
+	"github.com/fayusohenson/multica-ax/internal/provider"
+	v1 "github.com/google/ax/pkg/apis/v1alpha1"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+// isHandledTaskState reports whether the ensure state machine acts on state;
+// every other state is transitional and waited out.
+func isHandledTaskState(state v1.TaskState) bool {
+	return state == v1.TaskState_TASK_STATE_SUSPENDED || state == v1.TaskState_TASK_STATE_WORKING ||
+		isExecutionTerminalTaskState(state)
+}
+
+// isExecutionTerminalTaskState reports whether a task cannot be resumed.
+// AX has no revert, so such a task is deleted and recreated.
+func isExecutionTerminalTaskState(state v1.TaskState) bool {
+	switch state {
+	case v1.TaskState_TASK_STATE_COMPLETED, v1.TaskState_TASK_STATE_CANCELLED, v1.TaskState_TASK_STATE_FAILED:
+		return true
+	}
+	return false
+}
+
+// isCrashedTask reports whether AX reports the task's sandbox as crashed.
+func isCrashedTask(t *v1.Task) bool {
+	return t.GetStatus().GetState() == v1.TaskState_TASK_STATE_FAILED &&
+		t.GetStatus().GetStatusDetail().GetReason() == v1.TaskStatusReason_TASK_STATUS_REASON_SANDBOX_CRASHED
+}
+
+// taskNameFor derives the deterministic AX task name and the entity ID it is
+// named after. Issue and chat tasks are named after their long-lived entity so
+// follow-ups resume them; squad tasks are per run. Invalid server data is
+// rejected, never sanitized, because the name is the continuity key.
+func taskNameFor(task multicaclient.Task) (string, string, error) {
+	entityType := task.Kind
+	entityID := task.TaskID
+	switch task.Kind {
+	case journal.RunKindChat:
+		if task.ChatSessionID != "" {
+			entityID = task.ChatSessionID
+		}
+	case journal.RunKindSquad:
+	default:
+		entityType = journal.RunKindIssue
+		if task.IssueID != "" {
+			entityID = task.IssueID
+		}
+	}
+	name, err := ax.TaskName(entityType, entityID)
+	if err != nil {
+		return "", "", fmt.Errorf("orchestrator: invalid task name for entity %s/%q: %w", entityType, entityID, err)
+	}
+	return name, entityID, nil
+}
+
+// ensureTask makes the run's task (r.ActorName) and provider session ready.
+// fresh reports whether the workspace needs a bootstrap: the task was
+// (re)created, or the run could not re-attach a journaled session and started
+// a new one, which leaves the workspace's provenance unknown.
+//
+// Store methods must never be called inside an UpdateRun callback: the sqlite
+// journal uses a single-connection pool, so a nested call would deadlock.
+func (o *Orchestrator) ensureTask(ctx context.Context, r *journal.Run, task multicaclient.Task, p config.Profile, shape taskShape, rules []*ateapipb.EgressRule, currentFP string) (provider.Session, bool, error) {
+	taskName := r.ActorName
+	fresh, err := o.ensureAXTask(ctx, taskName, r, task, shape, rules, currentFP)
+	if err != nil {
+		return nil, false, err
+	}
+
+	prov, err := o.providerFor(r.Profile, taskName)
+	if err != nil {
+		return nil, false, fmt.Errorf("orchestrator: provider for profile %q: %w", r.Profile, err)
+	}
+	opts := sessionOpts(p, task.AgentModel)
+
+	var sess provider.Session
+	if !fresh && r.ProviderSessionID != "" {
+		sess, err = o.attachWithRetry(ctx, prov, r.ProviderSessionID)
+		if err != nil && !errors.Is(err, provider.ErrSessionGone) {
+			return nil, false, fmt.Errorf("orchestrator: attach provider session: %w", err)
+		}
+	}
+	if sess == nil {
+		if fresh {
+			sess, err = o.startOnNewTask(ctx, prov, opts, taskName)
+		} else {
+			sess, err = o.startWithRetry(ctx, prov, opts)
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("orchestrator: start provider session: %w", err)
+		}
+		fresh = true
+	}
+
+	providerSessionID := sess.SessionID()
+	if err := o.store.UpdateRun(ctx, r.ID, func(rr *journal.Run) error {
+		rr.Fingerprint = currentFP
+		rr.ProviderSessionID = providerSessionID
+		return nil
+	}); err != nil {
+		return nil, false, fmt.Errorf("orchestrator: persist task state: %w", err)
+	}
+	r.Fingerprint = currentFP
+	r.ProviderSessionID = providerSessionID
+
+	if err := o.store.TouchActor(ctx, taskName, time.Now().UTC()); err != nil {
+		return nil, false, fmt.Errorf("orchestrator: touch task activity: %w", err)
+	}
+	return sess, fresh, nil
+}
+
+// ensureAXTask reconciles the AX task's lifecycle state and reports whether
+// the caller must treat the workspace as fresh.
+func (o *Orchestrator) ensureAXTask(ctx context.Context, taskName string, r *journal.Run, task multicaclient.Task, shape taskShape, rules []*ateapipb.EgressRule, currentFP string) (bool, error) {
+	t, err := o.ax.GetTask(ctx, o.axAtespace(), taskName)
+	if errors.Is(err, ax.ErrNotFound) {
+		return true, o.createAndResumeTask(ctx, taskName, task, shape, rules)
+	}
+	if err != nil {
+		return false, fmt.Errorf("orchestrator: task %q state: %w", taskName, err)
+	}
+
+	// Transitional states are normal (finalize suspends asynchronously, a new
+	// task is QUEUED while provisioning): wait them out within the run deadline.
+	for !isHandledTaskState(t.GetStatus().GetState()) {
+		if !sleepCtx(ctx, o.taskSettleInterval) {
+			return false, fmt.Errorf("orchestrator: task %q is in state %q and did not settle before the run deadline: %w",
+				taskName, t.GetStatus().GetState(), ctx.Err())
+		}
+		if t, err = o.ax.GetTask(ctx, o.axAtespace(), taskName); err != nil {
+			return false, fmt.Errorf("orchestrator: task %q state while waiting to settle: %w", taskName, err)
+		}
+	}
+
+	state := t.GetStatus().GetState()
+	switch {
+	case r.Kind == journal.RunKindSquad:
+		// Squad tasks are per run and never resume prior state.
+	case state == v1.TaskState_TASK_STATE_SUSPENDED || state == v1.TaskState_TASK_STATE_WORKING:
+		// A task bakes in its whole runtime shape (the fingerprint, including
+		// the gateway rules), so any drift means it must be replaced.
+		if r.Fingerprint == "" || r.Fingerprint != currentFP {
+			break
+		}
+		if err := o.resumeWithRetry(ctx, taskName); err != nil {
+			return false, fmt.Errorf("orchestrator: resume task %q: %w", taskName, err)
+		}
+		return false, nil
+	case isExecutionTerminalTaskState(state):
+	default:
+		return false, fmt.Errorf("orchestrator: task %q is in unexpected state %q", taskName, state)
+	}
+	if err := o.deleteTaskAndGateway(ctx, taskName); err != nil {
+		return false, err
+	}
+	return true, o.createAndResumeTask(ctx, taskName, task, shape, rules)
+}
+
+func (o *Orchestrator) axAtespace() string { return o.cfg.AX.Atespace }
+
+// resumeExhaustedAttempts bounds retries while the worker pool is temporarily
+// full or ax-server is briefly unavailable.
+const resumeExhaustedAttempts = 5
+
+// resumeWithRetry resumes a task, waiting out transient pool saturation and
+// ax-server unavailability.
+func (o *Orchestrator) resumeWithRetry(ctx context.Context, taskName string) error {
+	var lastErr error
+	for attempt := range resumeExhaustedAttempts {
+		if attempt > 0 && !sleepCtx(ctx, o.taskSettleInterval) {
+			return lastErr
+		}
+		start := time.Now()
+		_, lastErr = o.ax.ResumeTask(ctx, o.axAtespace(), taskName)
+		o.metrics.ObserveActorResume(time.Since(start).Seconds())
+		if lastErr == nil || !ax.IsTransient(lastErr) {
+			return lastErr
+		}
+		o.logger.Warn("task resume failed transiently; retrying",
+			"task", taskName, "attempt", attempt+1, "error", lastErr)
+	}
+	return lastErr
+}
+
+// deleteTaskAndGateway deletes a task and its per-task gateway and forgets the
+// gateway memo entry. Neither AX delete is idempotent, so NotFound is success.
+// The task goes first so an interrupted teardown leaves at worst an orphaned
+// gateway, never a task bound to a missing one.
+func (o *Orchestrator) deleteTaskAndGateway(ctx context.Context, taskName string) error {
+	if err := o.ax.DeleteTask(ctx, o.axAtespace(), taskName); err != nil && !errors.Is(err, ax.ErrNotFound) {
+		return fmt.Errorf("orchestrator: delete stale task %q: %w", taskName, err)
+	}
+	if err := o.ax.DeleteGateway(ctx, o.axAtespace(), taskName); err != nil && !errors.Is(err, ax.ErrNotFound) {
+		return fmt.Errorf("orchestrator: delete stale task %q gateway: %w", taskName, err)
+	}
+	o.gatewaysMu.Lock()
+	delete(o.gatewaysEnsured, taskName)
+	o.gatewaysMu.Unlock()
+	return nil
+}
+
+// createAndResumeTask ensures the task's gateway (AX rejects binding a missing
+// one), creates the task and resumes it.
+func (o *Orchestrator) createAndResumeTask(ctx context.Context, taskName string, task multicaclient.Task, shape taskShape, rules []*ateapipb.EgressRule) error {
+	gwName, err := o.ensureGateway(ctx, taskName, rules)
+	if err != nil {
+		return err
+	}
+	if !config.ValidDigest(shape.Image) {
+		return fmt.Errorf("orchestrator: create task %q: image %q must be pinned by a sha256 digest (…@sha256:<64 hex chars>)", taskName, shape.Image)
+	}
+	t := o.buildTaskSpec(taskName, task, shape, gwName)
+	if err := ax.ValidateTaskSpec(t); err != nil {
+		return fmt.Errorf("orchestrator: validate task %q: %w", taskName, err)
+	}
+	if _, err := o.ax.CreateTask(ctx, t); err != nil {
+		return fmt.Errorf("orchestrator: create task %q: %w", taskName, err)
+	}
+	if err := o.resumeWithRetry(ctx, taskName); err != nil {
+		return fmt.Errorf("orchestrator: resume new task %q: %w", taskName, err)
+	}
+	return nil
+}
+
+// taskShape is what a created task bakes in from its profile.
+type taskShape struct {
+	Image string
+	Env   map[string]string
+}
+
+// taskShapeFor projects the profile's image and task env from the live config.
+// The warnings describe profiles that could not contribute to the env.
+func taskShapeFor(live config.Config, profileName string) (taskShape, []string, error) {
+	env, warnings, err := kube.ActorTaskEnv(live, profileName)
+	if err != nil {
+		return taskShape{}, nil, fmt.Errorf("orchestrator: project task env: %w", err)
+	}
+	return taskShape{Image: live.TaskImageFor(live.Profiles[profileName]), Env: env}, warnings, nil
+}
+
+// buildTaskSpec constructs the Task the bridge creates. spec.env is exactly
+// the projected task env (the image bakes the agent-server port), and
+// spec.sessionId is the Multica entity ID so AX's session identity matches.
+func (o *Orchestrator) buildTaskSpec(taskName string, task multicaclient.Task, shape taskShape, gwName string) *v1.Task {
+	_, entityID, _ := taskNameFor(task)
+	envVars := make([]*v1.EnvVar, 0, len(shape.Env))
+	for _, k := range slices.Sorted(maps.Keys(shape.Env)) {
+		envVars = append(envVars, &v1.EnvVar{Name: k, Value: shape.Env[k]})
+	}
+	return &v1.Task{
+		Metadata: &v1.ObjectMeta{Atespace: o.axAtespace(), Name: taskName},
+		Spec: &v1.TaskSpec{
+			Profile: &v1.Profile{
+				Image: shape.Image,
+				Resources: &v1.ResourcesSpec{Limits: &v1.ResourceList{
+					Cpu:    fmt.Sprintf("%dm", o.cfg.AX.TaskCPUMillis),
+					Memory: fmt.Sprintf("%dMi", o.cfg.AX.TaskMemoryMB),
+				}},
+			},
+			Commands:  []string{"/usr/local/bin/multica-agent-server"},
+			Env:       envVars,
+			SessionId: entityID,
+			Gateway:   &v1.GatewayRef{Name: gwName},
+		},
+	}
+}
+
+// ensureGateway idempotently provisions the task's gateway with exactly the
+// derived rules. The gateway is named after its task so the task is its only
+// writer. Get then Create or Update, retrying the two races: a Create losing
+// to a concurrent creator, and an Update losing to a concurrent delete.
+// Successful ensures are memoized per process by rules hash.
+func (o *Orchestrator) ensureGateway(ctx context.Context, taskName string, rules []*ateapipb.EgressRule) (string, error) {
+	if err := ax.ValidateTaskName(taskName); err != nil {
+		return "", fmt.Errorf("orchestrator: invalid gateway name %q: %w", taskName, err)
+	}
+
+	hash := rulesHash(rules)
+	o.gatewaysMu.Lock()
+	seen, ok := o.gatewaysEnsured[taskName]
+	o.gatewaysMu.Unlock()
+	if ok && seen == hash {
+		return taskName, nil
+	}
+
+	gw := &v1.Gateway{
+		Metadata: &v1.ObjectMeta{Atespace: o.axAtespace(), Name: taskName},
+		Spec:     &v1.GatewaySpec{Egress: rules},
+	}
+	for range 3 {
+		existing, err := o.ax.GetGateway(ctx, o.axAtespace(), taskName)
+		switch {
+		case errors.Is(err, ax.ErrNotFound):
+			_, err := o.ax.CreateGateway(ctx, gw)
+			if errors.Is(err, ax.ErrAlreadyExists) {
+				continue
+			}
+			if err != nil {
+				return "", fmt.Errorf("orchestrator: create gateway %q: %w", taskName, err)
+			}
+		case err != nil:
+			return "", fmt.Errorf("orchestrator: get gateway %q: %w", taskName, err)
+		case !gatewayRulesEqual(existing.GetSpec().GetEgress(), rules):
+			_, err := o.ax.UpdateGateway(ctx, gw)
+			if errors.Is(err, ax.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return "", fmt.Errorf("orchestrator: update gateway %q: %w", taskName, err)
+			}
+		}
+		o.gatewaysMu.Lock()
+		if o.gatewaysEnsured == nil {
+			o.gatewaysEnsured = map[string]string{}
+		}
+		o.gatewaysEnsured[taskName] = hash
+		o.gatewaysMu.Unlock()
+		return taskName, nil
+	}
+	return "", fmt.Errorf("orchestrator: ensure gateway %q: create/update race did not settle", taskName)
+}
+
+// gatewayRulesEqual reports whether two rule sets are identical, order
+// included: the derivation emits a deterministic order.
+func gatewayRulesEqual(a, b []*ateapipb.EgressRule) bool {
+	return slices.EqualFunc(a, b, func(x, y *ateapipb.EgressRule) bool { return proto.Equal(x, y) })
+}
+
+// rulesHash hashes the deterministic wire encoding of every rule, so two rule
+// sets hash equal iff they are proto-equal in the same order.
+func rulesHash(rules []*ateapipb.EgressRule) string {
+	h := sha256.New()
+	for _, rule := range rules {
+		buf, err := proto.MarshalOptions{Deterministic: true}.Marshal(rule)
+		if err != nil {
+			// Unreachable for a plain data proto; stay deterministic anyway.
+			buf = fmt.Appendf(nil, "%+v", rule)
+		}
+		writeField(h, buf)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// writeField writes one length-prefixed field into h.
+func writeField(h hash.Hash, b []byte) {
+	_, _ = h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(b))))
+	_, _ = h.Write(b)
+}
+
+// deriveGatewayRules resolves the credential references and derives the
+// task gateway's egress rules. A git credential that is missing or still the
+// setup placeholder yields a pass-through rule; any other credential read
+// failure fails the claim.
+func (o *Orchestrator) deriveGatewayRules(ctx context.Context, taskName, profileName string, p config.Profile, binding config.Binding, agentID string) ([]*ateapipb.EgressRule, error) {
+	ns := o.cfg.Credentials.Namespace
+	gitCreds := make(map[string]ax.SecretRef, len(p.GitHosts))
+	for _, host := range p.GitHosts {
+		if strings.TrimSpace(host) == "" {
+			continue
+		}
+		auth := p.GitAuth[host]
+		ref := kube.GitCredentialRef(ns, profileName, host).Override(auth.SecretName, auth.SecretKey)
+		value, err := o.credentials.GetSecret(ctx, ref.Namespace, ref.Secret, ref.Key)
+		switch {
+		case err == nil && value != "" && value != kube.PlaceholderSecretValue:
+			gitCreds[host] = ax.SecretRef(ref)
+		case err == nil, errors.Is(err, kube.ErrNotFound), errors.Is(err, kube.ErrSecretKeyMissing):
+			o.logger.Warn("no usable git credential for host; pass-through egress rule (public clones stay anonymous)",
+				"task", taskName, "profile", profileName, "host", host)
+		default:
+			return nil, fmt.Errorf("orchestrator: check git credential for task %q host %q: %w", taskName, host, err)
+		}
+	}
+
+	// A repeated binding host keeps its last declaration.
+	agentCreds := make(map[string]ax.AgentCredential, len(binding.Credentials))
+	for _, cred := range binding.Credentials {
+		host := strings.ToLower(strings.TrimSpace(cred.Host))
+		if host == "" {
+			continue
+		}
+		agentCreds[host] = ax.AgentCredential{
+			Header: cred.Header,
+			Prefix: cred.Prefix,
+			Secret: ax.SecretRef(kube.AgentCredentialRef(ns, agentID, host).Override(cred.SecretName, cred.SecretKey)),
+		}
+	}
+
+	mcpCreds := make(map[string]ax.SecretRef, len(p.MCPAuth))
+	for host, cred := range p.MCPAuth {
+		mcpCreds[host] = ax.SecretRef(kube.MCPCredentialRef(ns, profileName, host).Override(cred.SecretName, cred.SecretKey))
+	}
+
+	rules, err := ax.DeriveGatewayRules(ax.RulesInput{
+		Profile:             p,
+		MulticaHost:         o.multicaEgressHost,
+		MulticaPort:         o.multicaEgressPort,
+		AgentCredentials:    agentCreds,
+		GitCredentials:      gitCreds,
+		ModelCredential:     ax.SecretRef(kube.ModelCredentialRef(ns, profileName)),
+		TaskTokenCredential: ax.SecretRef(kube.TaskTokenCredentialRef(ns, taskName)),
+		MCPCredentials:      mcpCreds,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("orchestrator: derive gateway rules for task %q (profile %q): %w", taskName, profileName, err)
+	}
+	return rules, nil
+}
+
+// runFingerprint hashes everything a created task bakes in and cannot change:
+// the profile and repo plus the image, resource limits, the full task env and
+// the derived gateway rules. A change to any of them replaces the task.
+func runFingerprint(profileName string, p config.Profile, cfg config.Config, shape taskShape, rules []*ateapipb.EgressRule, repo string) string {
+	profileJSON, err := json.Marshal(p)
+	if err != nil {
+		profileJSON = []byte("{}")
+	}
+	base := sha256.New()
+	for _, field := range [][]byte{[]byte(profileName), profileJSON, []byte(repo)} {
+		writeField(base, field)
+	}
+	h := sha256.New()
+	writeField(h, []byte(shape.Image))
+	writeField(h, fmt.Appendf(nil, "%d|%d", cfg.AX.TaskMemoryMB, cfg.AX.TaskCPUMillis))
+	for _, k := range slices.Sorted(maps.Keys(shape.Env)) {
+		writeField(h, []byte(k))
+		writeField(h, []byte(shape.Env[k]))
+	}
+	writeField(h, []byte(rulesHash(rules)))
+	return hex.EncodeToString(base.Sum(nil)) + "-" + hex.EncodeToString(h.Sum(nil))
+}
+
+// validateRepoURL rejects a non-https repository URL before any durable write:
+// the URL is interpolated into the clone command and the egress design is
+// HTTPS-only. Userinfo is rejected because the URL is journaled and sent to
+// the agent; git credentials come from egress rules. An empty URL is valid
+// (repo-less chat and squad tasks).
+func validateRepoURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("orchestrator: repository URL is not a valid https URL; this runtime clones over https only (SSH remotes are unsupported)")
+	}
+	// A token often sits in the username, which u.Redacted keeps.
+	userinfo := u.User != nil
+	u.User = nil
+	if u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("orchestrator: repository URL %q is not a valid https URL; this runtime clones over https only (SSH remotes are unsupported)", u)
+	}
+	if userinfo {
+		return fmt.Errorf("orchestrator: repository URL %q carries credentials; configure git credentials in the profile instead", u)
+	}
+	return nil
+}

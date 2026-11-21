@@ -1,0 +1,411 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: multicaprofiles.multica-ax.dev
+spec:
+  group: multica-ax.dev
+  names:
+    categories:
+    - multica
+    kind: MulticaProfile
+    listKind: MulticaProfileList
+    plural: multicaprofiles
+    shortNames:
+    - mprof
+    singular: multicaprofile
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.harness
+      name: Harness
+      type: string
+    - jsonPath: .spec.model
+      name: Model
+      type: string
+    - jsonPath: .spec.modelProvider
+      name: Provider
+      type: string
+    - jsonPath: .status.runtimes
+      name: Runtimes
+      priority: 1
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].reason
+      name: Reason
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          MulticaProfile is a reusable model, toolchain and egress configuration,
+          adopted through a runtime's defaultProfileRef or its adopted bindings. It
+          holds no secrets; credentials live in Secrets referenced by name.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              MulticaProfileSpec is a worker provider profile, rendered into the worker
+              config under provider_profiles.<name>.
+            properties:
+              agentConfig:
+                description: |-
+                  AgentConfig is a harness-native config fragment applied every run
+                  (agent_config): top-level OpenCode config keys ("mcp" and "skills" are
+                  rejected), or --settings for Claude Code. Codex does not support it.
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              agents:
+                description: |-
+                  Agents restricts this profile to the named OpenCode agents (agents).
+                  Empty means every OpenCode agent. OpenCode harness only.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              allowedHosts:
+                description: |-
+                  AllowedHosts adds pass-through hosts on top of the preset
+                  (allowed_hosts). They never shadow a credentialed rule.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              blockedHosts:
+                description: |-
+                  BlockedHosts carves hosts out of the preset and out of allowedHosts
+                  (blocked_hosts). It never suppresses a credentialed rule and must not
+                  overlap allowedHosts.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              extraGatewayRules:
+                description: |-
+                  ExtraGatewayRules are raw egress rules (extra_gateway_rules), each one
+                  substrate.ateapi.v1.EgressRule object (a Gateway's spec.egress entry).
+                  Rules that collide with a credentialed host are rejected.
+                items:
+                  x-kubernetes-preserve-unknown-fields: true
+                type: array
+              gitCredentials:
+                description: |-
+                  GitCredentials are the git hosts runs reach with credentials
+                  (git_hosts); unset means github.com and api.github.com, empty means
+                  none. The Secret defaults to multica-<profile>-git-<host>, key "token",
+                  holding base64("<username>:<pat>"); without it the host is anonymous.
+                items:
+                  description: |-
+                    HostCredential is one egress credential the gateway injects on requests
+                    to a host. Git, MCP and agent-binding credentials all use this shape.
+                  properties:
+                    header:
+                      description: |-
+                        Header the gateway replaces on requests to the host. Default
+                        "Authorization".
+                      minLength: 1
+                      type: string
+                    host:
+                      description: Host is the hostname the credential applies to.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    prefix:
+                      description: |-
+                        Prefix written before the credential value. With the default header it
+                        defaults to "Bearer " ("Basic " for git); with a custom header it
+                        defaults to none.
+                      type: string
+                    secretRef:
+                      description: |-
+                        SecretRef overrides the credential Secret, which defaults to the
+                        deterministic name the referencing field documents. The key defaults
+                        to "token". The Secret lives in the credential namespace.
+                      properties:
+                        key:
+                          description: Key of the Secret to read. The default depends
+                            on the referencing field.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        name:
+                          description: Name of the Secret.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                  required:
+                  - host
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - host
+                x-kubernetes-list-type: map
+              harness:
+                default: OpenCode
+                description: |-
+                  Harness selects the agent CLI the profile's tasks run (harness).
+                  Claude Code needs an Anthropic or Anthropic-compatible modelProvider;
+                  Codex needs an OpenAI or OpenAI-compatible one with bearer auth and no
+                  agentConfig.
+                enum:
+                - OpenCode
+                - ClaudeCode
+                - Codex
+                type: string
+              mcpCredentials:
+                description: |-
+                  MCPCredentials declares gateway-injected credentials for MCP hosts
+                  (mcp_auth). The Secret defaults to multica-<profile>-mcp-<host>, key
+                  "token".
+                items:
+                  description: |-
+                    HostCredential is one egress credential the gateway injects on requests
+                    to a host. Git, MCP and agent-binding credentials all use this shape.
+                  properties:
+                    header:
+                      description: |-
+                        Header the gateway replaces on requests to the host. Default
+                        "Authorization".
+                      minLength: 1
+                      type: string
+                    host:
+                      description: Host is the hostname the credential applies to.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    prefix:
+                      description: |-
+                        Prefix written before the credential value. With the default header it
+                        defaults to "Bearer " ("Basic " for git); with a custom header it
+                        defaults to none.
+                      type: string
+                    secretRef:
+                      description: |-
+                        SecretRef overrides the credential Secret, which defaults to the
+                        deterministic name the referencing field documents. The key defaults
+                        to "token". The Secret lives in the credential namespace.
+                      properties:
+                        key:
+                          description: Key of the Secret to read. The default depends
+                            on the referencing field.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        name:
+                          description: Name of the Secret.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                  required:
+                  - host
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - host
+                x-kubernetes-list-type: map
+              mcpHosts:
+                description: |-
+                  MCPHosts allowlists remote MCP server hosts agents may configure
+                  (mcp_hosts); each host gets a pass-through egress rule per actor.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              mcpLocal:
+                description: |-
+                  MCPLocal opts in to agent-configured local (command) MCP servers
+                  running in the actor sandbox (mcp_local). Off by default: a local
+                  server executes arbitrary commands.
+                type: boolean
+              mcpServers:
+                additionalProperties:
+                  description: MCPServerSpec is one operator-owned remote MCP server.
+                  properties:
+                    url:
+                      description: URL of the MCP server. https only.
+                      minLength: 1
+                      pattern: ^https://[^\s]+$
+                      type: string
+                  required:
+                  - url
+                  type: object
+                description: |-
+                  MCPServers declares operator-owned remote MCP servers for this profile
+                  (mcp_servers). Keys are server names; each host is implicitly
+                  allowlisted. On a name collision with an agent-configured server the
+                  operator entry wins.
+                type: object
+                x-kubernetes-map-type: granular
+              mcpShareModelHost:
+                description: |-
+                  MCPShareModelHost routes MCP traffic to the model provider's host over
+                  the model provider's egress rule (mcp_share_model_host).
+                type: boolean
+              model:
+                description: |-
+                  Model is the model reference every run of this profile uses, e.g.
+                  "anthropic/claude-sonnet-4" ("provider/model[#variant]"). Harnesses
+                  other than OpenCode use the part after the slash.
+                minLength: 1
+                type: string
+              modelAuthHeader:
+                description: |-
+                  ModelAuthHeader overrides the egress credential header for the model
+                  provider (model_auth_header). Empty means the provider default
+                  ("Authorization"; Anthropic "x-api-key", Google "x-goog-api-key").
+                minLength: 1
+                type: string
+              modelAuthPrefix:
+                description: |-
+                  ModelAuthPrefix overrides the credential value prefix
+                  (model_auth_prefix). Empty means "Bearer " (no prefix for the
+                  dedicated-header providers).
+                type: string
+              modelProvider:
+                description: |-
+                  ModelProvider selects the model egress rule (model_provider): a
+                  provider family ("anthropic", "google", "openai", "openrouter",
+                  "mistral", or "<family>-..." variants) or a bare gateway hostname. The
+                  model key lives in Secret multica-<profile>-model, key "api-key".
+                minLength: 1
+                type: string
+              networkProfile:
+                default: Developer
+                description: |-
+                  NetworkProfile is the allow-only pass-through egress preset
+                  (network_profile): Developer (package registries, OS repositories,
+                  GitHub content and mise's version host) or Locked (credential rules
+                  only).
+                enum:
+                - Developer
+                - Locked
+                type: string
+              taskImage:
+                description: |-
+                  TaskImage overrides the class's task image for this profile
+                  (task_image). It must carry the harness's agent server. AX accepts
+                  only digest-pinned references (repository@sha256:<64 lowercase hex>);
+                  the operator reports anything else as InvalidSpec.
+                minLength: 1
+                type: string
+            required:
+            - model
+            type: object
+          status:
+            description: MulticaProfileStatus reports whether the profile is usable
+              and who uses it.
+            properties:
+              conditions:
+                description: |-
+                  Conditions holds the Ready condition: False with InvalidSpec when the
+                  worker's config loader rejects the profile on its own. Checks that
+                  depend on a runtime (e.g. host collisions with its Multica server) are
+                  reported on the MulticaRuntime.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation the status
+                  reflects.
+                format: int64
+                type: integer
+              runtimes:
+                description: |-
+                  Runtimes are the MulticaRuntimes that adopt this profile, as their
+                  defaultProfileRef or through an adopted binding.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

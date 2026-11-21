@@ -1,0 +1,9 @@
+apiVersion: v2
+name: multica-ax
+description: A Multica cloud runtime on AX and Agent Substrate (bridge Deployment, journal, RBAC)
+type: application
+version: 0.1.0
+appVersion: dev
+# The default router mTLS projection (PodCertificateRequest, ClusterTrustBundle)
+# needs Kubernetes 1.37+.
+kubeVersion: ">=1.37.0-0"

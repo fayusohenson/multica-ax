@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+#MISE description="Fail on weakened TLS in source"
+set -o errexit -o nounset -o pipefail
+cd "${MISE_PROJECT_ROOT:-.}"
+
+# internal/ax/dial.go holds the only sanctioned plaintext gRPC path (loopback
+# ax-server). Plain http to the Multica server is limited by
+# config.CheckServerURL, not by this guard.
+hits=$(
+  find cmd internal test -name '*.go' ! -name '*_test.go' -print0 |
+    xargs -0 grep -nH -E 'InsecureSkipVerify|insecure\.NewCredentials' |
+    grep -Ev ':[0-9]+:[[:space:]]*//' |
+    grep -v '^internal/ax/dial\.go:' || true
+)
+if [ -n "$hits" ]; then
+  echo "weakened TLS found:" >&2
+  echo "$hits" >&2
+  exit 1
+fi

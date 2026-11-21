@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+#MISE description="Build the operator image for the host architecture"
+# Like image-bridge: the image copies a prebuilt binary.
+set -o errexit -o nounset -o pipefail
+cd "${MISE_PROJECT_ROOT:-.}"
+
+arch="$(go env GOARCH)"
+mkdir -p .state
+ctx="$(mktemp -d .state/operator-image-ctx.XXXXXXXX)"
+trap 'rm -rf "${ctx}"' EXIT
+
+CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -buildvcs=false -ldflags "-s -w" \
+  -o "${ctx}/multica-ax-operator-linux-${arch}" ./cmd/multica-ax-operator
+cp LICENSE "${ctx}/LICENSE"
+docker build -f images/operator/Dockerfile -t ghcr.io/fayusohenson/multica-ax-operator:dev "${ctx}"

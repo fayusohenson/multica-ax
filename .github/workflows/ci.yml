@@ -1,0 +1,225 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: vet, test, lint
+    runs-on: ubuntu-latest
+    services:
+      # The journal PostgreSQL backend tests need a server. They skip when
+      # JOURNAL_POSTGRES_TEST_URL is unset, so local runs stay green.
+      postgres:
+        image: postgres:17@sha256:0d938e975177bef9f1f61f3f9dbcf2e0aa0a139568f66d3415ed8892eb97f6ac
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      JOURNAL_POSTGRES_TEST_URL: postgres://postgres:test@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      # Go caches are CI-only; publishing workflows run uncached.
+      - name: restore the go caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+            ~/.cache/golangci-lint
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+      - name: vet, test, lint, tls guard
+        run: |
+          mise run vet
+          mise run test
+          mise run lint
+          mise run tls-guard
+      - name: generated files are up to date
+        run: |
+          mise run generate
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
+
+  images:
+    # Built locally only; the release workflow does the pushes.
+    name: build actor, bridge, and test images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      - name: restore the go caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: build images
+        # Every actor image (image-opencode-mock-model covers base and opencode), the
+        # integration test images, and the bridge and operator. The test
+        # images matter here: kind-up builds them only on main, and a test
+        # Dockerfile broke main once precisely because no PR-gate job built it.
+        run: >-
+          mise run image-opencode-mock-model ::: image-claude-code ::: image-codex
+          ::: image-fixture ::: image-bridge ::: image-operator
+
+  deploy:
+    name: helm, manifest, shell, and workflow checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      - name: workflow lint
+        run: mise run actionlint
+      - name: helm lint
+        run: |
+          helm lint deploy/helm/multica-ax
+          helm lint deploy/helm/multica-ax-operator
+      - name: helm render (router tls on and off)
+        run: |
+          helm template multica-ax deploy/helm/multica-ax \
+            --namespace multica-system >/tmp/render-tls.yaml
+          helm template multica-ax deploy/helm/multica-ax \
+            --namespace multica-system --set routerTLS.enabled=false >/tmp/render-plain.yaml
+          helm template multica-ax-operator deploy/helm/multica-ax-operator \
+            --namespace multica-system >/tmp/render-operator.yaml
+      - name: schema validation
+        run: |
+          for manifest in /tmp/render-tls.yaml /tmp/render-plain.yaml /tmp/render-operator.yaml; do
+            docker run --rm -i ghcr.io/yannh/kubeconform@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e \
+              -strict -summary -ignore-missing-schemas - <"$manifest"
+          done
+      - name: shell syntax and lint
+        run: |
+          # Every task script and every script the images ship (the
+          # entrypoint and the agent-server wrappers); nothing else checks
+          # them before a red CI run or a broken actor.
+          scripts=(.mise/tasks/* images/base/entrypoint.sh images/*/multica-agent-server)
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+          done
+          shellcheck "${scripts[@]}"
+
+  changes:
+    # Fails open: only a verified no-change diff skips the suite.
+    name: integration changes
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: detect integration-relevant changes
+        id: detect
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          before="${{ github.event.before }}"
+          if [ -z "${before}" ] || [ "${before}" = "0000000000000000000000000000000000000000" ]; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git fetch --quiet --depth=1 origin "${before}"; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git diff --quiet "${before}" HEAD -- \
+            cmd internal test go.mod go.sum images .mise .github/workflows/ci.yml; then
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          fi
+
+  integration:
+    # ~15 min, so it stays off PRs; the changes gate picks the main pushes.
+    # No teardown: the ephemeral runner takes the cluster with it.
+    name: integration (kind)
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    env:
+      # Pull the published Substrate images for kind-up's SUBSTRATE_REF
+      # instead of building them.
+      INTEGRATION_SUBSTRATE_IMAGE_TAG: v1.0.0
+      # One worker replica: the kind cluster is single-node, so replicas only
+      # duplicate load on the runner. Locally the default (2) still applies.
+      INTEGRATION_WORKER_REPLICAS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+        with:
+          install: true
+          cache: true
+      - name: restore the go caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+      - name: free runner disk
+        # The kind suite loads the actor images (a ~1.6 GB shared base plus
+        # each harness), the fixture and the Substrate router/worker images on
+        # a ~14 GB runner root. The preinstalled
+        # toolchains and images crowd it out; reclaim them first.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/lib/jvm /opt/microsoft /opt/google /usr/local/share/powershell
+          docker image prune -af
+          df -h /
+      - name: create cluster and install substrate
+        run: mise run kind-up
+      - name: run integration suite
+        run: |
+          KUBECONFIG="$PWD/.state/.kubeconfig" go test -race -tags=integration \
+            ./test/integration -count=1 -v -json | tee "$RUNNER_TEMP/integration.json"
+      - name: fail on skipped tests
+        run: |
+          # A skip means the suite passed without testing (unreachable cluster,
+          # missing image digest, ...). Fail loudly and name the tests instead.
+          # TestRealModel* are opt-in (INTEGRATION_REAL_MODELS=1 plus API keys).
+          skips="$(jq -r 'select(.Action == "skip" and .Test and (.Test | test("^TestRealModel") | not)) | .Test' \
+            "$RUNNER_TEMP/integration.json" | sort -u)"
+          if [ -n "$skips" ]; then
+            echo "::error::integration tests skipped instead of running:"
+            echo "$skips"
+            exit 1
+          fi

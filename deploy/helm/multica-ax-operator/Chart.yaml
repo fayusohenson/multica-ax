@@ -1,0 +1,9 @@
+apiVersion: v2
+name: multica-ax-operator
+description: "Operator for multica-ax workers: MulticaRuntime CRDs and controller"
+type: application
+version: 0.1.0
+appVersion: dev
+# Workers' default router mTLS projection (PodCertificateRequest,
+# ClusterTrustBundle) needs Kubernetes 1.37+.
+kubeVersion: ">=1.37.0-0"
