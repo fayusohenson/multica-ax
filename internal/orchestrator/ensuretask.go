@@ -180,28 +180,29 @@ func (o *Orchestrator) ensureAXTask(ctx context.Context, taskName string, r *jou
 
 func (o *Orchestrator) axAtespace() string { return o.cfg.AX.Atespace }
 
-// resumeExhaustedAttempts bounds retries while the worker pool is temporarily
-// full or ax-server is briefly unavailable.
-const resumeExhaustedAttempts = 5
+// maxResumeBackoff caps the wait between resume retries.
+const maxResumeBackoff = 16 * time.Second
 
-// resumeWithRetry resumes a task, waiting out transient pool saturation and
-// ax-server unavailability.
+// resumeWithRetry resumes a task, waiting out a full worker pool or a briefly
+// unavailable ax-server for up to resumeRetryBudget, backing off from
+// taskSettleInterval.
 func (o *Orchestrator) resumeWithRetry(ctx context.Context, taskName string) error {
-	var lastErr error
-	for attempt := range resumeExhaustedAttempts {
-		if attempt > 0 && !sleepCtx(ctx, o.taskSettleInterval) {
-			return lastErr
-		}
+	deadline := time.Now().Add(o.resumeRetryBudget)
+	wait := o.taskSettleInterval
+	for attempt := 1; ; attempt++ {
 		start := time.Now()
-		_, lastErr = o.ax.ResumeTask(ctx, o.axAtespace(), taskName)
+		_, err := o.ax.ResumeTask(ctx, o.axAtespace(), taskName)
 		o.metrics.ObserveActorResume(time.Since(start).Seconds())
-		if lastErr == nil || !ax.IsTransient(lastErr) {
-			return lastErr
+		if err == nil || !ax.IsTransient(err) || time.Now().Add(wait).After(deadline) {
+			return err
 		}
 		o.logger.Warn("task resume failed transiently; retrying",
-			"task", taskName, "attempt", attempt+1, "error", lastErr)
+			"task", taskName, "attempt", attempt, "error", err)
+		if !sleepCtx(ctx, wait) {
+			return err
+		}
+		wait = min(2*wait, maxResumeBackoff)
 	}
-	return lastErr
 }
 
 // deleteTaskAndGateway deletes a task and its per-task gateway and forgets the

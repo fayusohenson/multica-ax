@@ -171,9 +171,7 @@ func fixtureProfile() config.Profile {
 // customize, when set, adjusts the config before the orchestrator is built.
 func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profileName string, profile config.Profile, suffix string, customize ...func(*config.Config)) *runFixture {
 	t.Helper()
-	// A fresh task name per run: Substrate's egress gateway caches actor
-	// tokens by name for ~200s, so a recreated name would claim with the
-	// previous actor's token and stall.
+	// A fresh task name per run keeps reruns of the suite apart.
 	suffix += "-" + randomSuffix(t)[:6]
 	c := newCluster(t)
 	img := imageFor(t, c)
@@ -375,6 +373,43 @@ func TestEndToEndRun(t *testing.T) {
 	}
 	if !jsonEqual(got.Settings, profile.AgentConfig) {
 		t.Fatalf("recorded settings = %s, want the profile's agent_config %s", got.Settings, profile.AgentConfig)
+	}
+}
+
+// TestRecreatedTaskStartsPromptly changes the task spec between two runs of
+// one issue, so the second deletes the task and creates it again under the
+// same name. AX before v0.4.0-rc.1 stalled such a task for ~200s.
+func TestRecreatedTaskStartsPromptly(t *testing.T) {
+	rf := startRun(t, fixtureTaskImage, "fixture", fixtureProfile(), "recreate")
+	if err := rf.handle(t); err != nil {
+		t.Fatalf("first HandleTask: %v (multica calls: %s)", err, rf.multicaServer.summary())
+	}
+	waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, "SUSPENDED", 60*time.Second)
+
+	cfg := rf.cfg
+	cfg.AX.TaskCPUMillis += 100
+	orch := orchestrator.New(orchestrator.Deps{
+		Store:       rf.store,
+		Multica:     rf.multica,
+		AX:          rf.ax,
+		Credentials: kube.NewK8sCredentials(rf.cluster.client),
+		ProviderFor: rf.providerFor,
+		Cfg:         cfg,
+	})
+	task := rf.task
+	task.RunID, task.TaskID = task.RunID+"-2", task.TaskID+"-2"
+	if err := rf.multica.StartTask(rf.ctx, task); err != nil {
+		t.Fatalf("StartTask: %v", err)
+	}
+	start := time.Now()
+	if err := orch.HandleTask(rf.ctx, task); err != nil {
+		t.Fatalf("second HandleTask: %v (multica calls: %s)", err, rf.multicaServer.summary())
+	}
+	if run, err := rf.store.Run(rf.ctx, task.RunID); err != nil || run.Status != "done" {
+		t.Fatalf("second run status = %q (err %v), want done", run.Status, err)
+	}
+	if took := time.Since(start); took > 2*time.Minute {
+		t.Fatalf("recreated task took %s, want well under the old ~200s stall", took)
 	}
 }
 

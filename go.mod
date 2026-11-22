@@ -5,7 +5,7 @@ go 1.27.1
 toolchain go1.27.3
 
 require (
-	github.com/google/ax v0.3.2-0.20261120071514-de7de9052233
+	github.com/google/ax v0.4.0-rc.1
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/oklog/ulid/v2 v2.1.2
 	github.com/prometheus/client_golang v1.25.0

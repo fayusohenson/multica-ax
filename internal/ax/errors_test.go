@@ -45,6 +45,8 @@ func TestClassify(t *testing.T) {
 func TestIsTransient(t *testing.T) {
 	require.True(t, IsTransient(status.Error(codes.ResourceExhausted, "pool full")))
 	require.True(t, IsTransient(status.Error(codes.Unavailable, "down")))
+	require.True(t, IsTransient(status.Error(codes.Internal, "resuming task on substrate: rpc error: code = ResourceExhausted desc = worker is full")))
+	require.False(t, IsTransient(status.Error(codes.Internal, "saving task: disk full")))
 	require.False(t, IsTransient(status.Error(codes.FailedPrecondition, "bad")))
 	require.False(t, IsTransient(errors.New("boom")))
 	require.False(t, IsTransient(nil))

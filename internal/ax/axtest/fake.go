@@ -63,8 +63,9 @@ func (f *FakeClient) CallsOf(name string) int {
 	return f.calls[name]
 }
 
-// SetPoolExhausted makes the next n eligible ResumeTask calls fail with a gRPC
-// ResourceExhausted error, leaving task state unchanged.
+// SetPoolExhausted makes the next n eligible ResumeTask calls fail as
+// ax-server reports a full pool: Internal, wrapping Substrate's
+// ResourceExhausted. Task state is left unchanged.
 func (f *FakeClient) SetPoolExhausted(n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -235,7 +236,7 @@ func (f *FakeClient) prepareResume(atespace, name string) (*fakeTask, time.Durat
 	}
 	if f.poolExhaustedNext > 0 {
 		f.poolExhaustedNext--
-		return nil, 0, status.Errorf(codes.ResourceExhausted, "worker pool is full: no room for task %q", name)
+		return nil, 0, status.Errorf(codes.Internal, "resuming task on substrate: rpc error: code = ResourceExhausted desc = worker is full: no room for task %q", name)
 	}
 	return t, f.ResumeLatency, nil
 }

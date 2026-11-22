@@ -68,10 +68,10 @@ const (
 
 	defaultAttachAttempts = 3
 	defaultAttachBackoff  = time.Second
-	// defaultNewTaskStartWindow outlasts Substrate's egress gateway caching
-	// actor JWTs by actor name (~200s): a task recreated under its old name
-	// cannot claim its run until its predecessor's token expires.
-	defaultNewTaskStartWindow = 4 * time.Minute
+	// defaultNewTaskStartWindow covers the agent server booting on a new task.
+	defaultNewTaskStartWindow = time.Minute
+	// defaultResumeRetryBudget bounds waiting for room in a full worker pool.
+	defaultResumeRetryBudget = time.Minute
 	// defaultRecoveredTurnWait bounds the WaitIdle probe that decides whether a
 	// recovered turn already settled or is still running.
 	defaultRecoveredTurnWait = 5 * time.Second
@@ -160,6 +160,7 @@ type Orchestrator struct {
 	taskStatusInterval  time.Duration
 	ttlInterval         time.Duration
 	taskSettleInterval  time.Duration
+	resumeRetryBudget   time.Duration
 	attachAttempts      int
 	attachBackoff       time.Duration
 	newTaskStartWindow  time.Duration
@@ -270,6 +271,7 @@ func New(d Deps) *Orchestrator {
 		taskStatusInterval:  defaultStatusPollInterval,
 		ttlInterval:         defaultTTLInterval,
 		taskSettleInterval:  defaultTaskSettleInterval,
+		resumeRetryBudget:   defaultResumeRetryBudget,
 		attachAttempts:      defaultAttachAttempts,
 		attachBackoff:       defaultAttachBackoff,
 		newTaskStartWindow:  defaultNewTaskStartWindow,

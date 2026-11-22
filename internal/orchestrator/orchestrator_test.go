@@ -1600,8 +1600,8 @@ func TestEnsureTask_TransientSessionErrorsRetried(t *testing.T) {
 	}
 }
 
-// A recreated task's runner cannot claim its run while Substrate still holds
-// its predecessor's token, so session start keeps retrying within the window.
+// A new task's agent server may not be reachable yet, so session start keeps
+// retrying within the window.
 func TestEnsureTask_NewTaskStartRetriedWithinWindow(t *testing.T) {
 	h := newHarness(t, testConfig())
 	sub := newRecAX()
@@ -1627,16 +1627,46 @@ func TestEnsureTask_ResumeTransientRetried(t *testing.T) {
 			orch := h.orchestrator(sub)
 			orch.taskSettleInterval = time.Millisecond
 			task, r := existingTask(t, h, sub, orch, true, "")
-			failing := &resumeOnceFailing{Client: sub.Client, code: code}
+			// More failures than a fixed handful of attempts would survive.
+			failing := &resumeFailing{Client: sub.Client, code: code}
+			failing.left.Store(8)
 			sub.Client = failing
 
 			_, fresh, err := orch.ensureForTest(context.Background(), t, &r, task)
 			require.NoError(t, err, "a transient resume failure must be waited out")
 			require.True(t, fresh, "no journaled session: the workspace is bootstrapped")
-			require.True(t, failing.fired.Load())
+			require.Equal(t, int32(-1), failing.left.Load(), "eight failures, then one successful resume")
 			require.Equal(t, v1.TaskState_TASK_STATE_WORKING, taskState(t, sub, h.cfg, taskName(task)))
 		})
 	}
+}
+
+func TestEnsureTask_ResumeRetryBudgetBounded(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.taskSettleInterval, orch.resumeRetryBudget = time.Millisecond, 20*time.Millisecond
+	task, r := existingTask(t, h, sub, orch, true, "")
+	failing := &resumeFailing{Client: sub.Client, code: codes.ResourceExhausted}
+	failing.left.Store(1 << 30)
+	sub.Client = failing
+
+	_, _, err := orch.ensureForTest(context.Background(), t, &r, task)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "a pool that stays full fails the run once the budget is spent")
+}
+
+// resumeFailing fails ResumeTask with code while left is positive.
+type resumeFailing struct {
+	ax.Client
+	code codes.Code
+	left atomic.Int32
+}
+
+func (r *resumeFailing) ResumeTask(ctx context.Context, atespace, name string) (*v1.Task, error) {
+	if r.left.Add(-1) >= 0 {
+		return nil, status.Error(r.code, "resume failed transiently")
+	}
+	return r.Client.ResumeTask(ctx, atespace, name)
 }
 
 // resumeOnceFailing fails the first ResumeTask with code.

@@ -888,6 +888,31 @@ func TestHandleCrash_RetriesTransientStartErrors(t *testing.T) {
 }
 
 // Resuming the recreated task waits out a temporarily full worker pool.
+// A pool that stays full past the reconcile grace still leaves the run failed.
+func TestHandleCrash_FullPoolPastGraceStillFailsRun(t *testing.T) {
+	h := newHarness(t, testConfig())
+	task := repoless(issueTask())
+	orch, sub, r := crashedRun(t, h, task, func(rr *journal.Run) {
+		rr.Status = statusStreaming
+		rr.Payload = sanitizedPayload(t, task)
+	})
+	orch.taskSettleInterval = time.Millisecond
+	full := &resumeFailing{Client: sub.Client, code: codes.ResourceExhausted}
+	full.left.Store(1 << 30)
+	sub.Client = full
+
+	r, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	require.Error(t, orch.handleCrash(ctx, &r))
+
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusFailed, got.Status, "the terminal write runs on a detached context")
+	require.NotEmpty(t, h.mc.failedSnapshot())
+}
+
 func TestHandleCrash_RecreateResumeRetriesPoolSaturation(t *testing.T) {
 	h := newHarness(t, testConfig())
 	task := repoless(issueTask())

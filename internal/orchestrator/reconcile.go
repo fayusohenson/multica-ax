@@ -454,6 +454,10 @@ func (o *Orchestrator) markReconciledDone(ctx context.Context, r *journal.Run) e
 // transcript, a PAT FailTask and a best-effort suspend. A run that is already
 // terminal is left alone and nil is returned.
 func (o *Orchestrator) failReconciledRun(ctx context.Context, r *journal.Run, reason, notice, keySuffix string) error {
+	// Detached: recovery may have spent the reconcile grace, e.g. waiting on
+	// a full worker pool, and the terminal write must still land.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureTeardownTimeout)
+	defer cancel()
 	transitioned, err := o.failTerminalRun(ctx, r, failSpec{
 		guarded:      true,
 		clearPending: true,
@@ -582,7 +586,7 @@ func (o *Orchestrator) startWithRetry(ctx context.Context, prov provider.Provide
 }
 
 // startOnNewTask starts a session on a task created moments ago, retrying for
-// up to newTaskStartWindow while its runner cannot claim the run yet.
+// up to newTaskStartWindow while its agent server is not reachable yet.
 func (o *Orchestrator) startOnNewTask(ctx context.Context, prov provider.Provider, opts provider.SessionOpts, taskName string) (provider.Session, error) {
 	deadline := time.Now().Add(o.newTaskStartWindow)
 	for {

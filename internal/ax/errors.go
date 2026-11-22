@@ -3,6 +3,7 @@ package ax
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -22,6 +23,10 @@ func IsTransient(err error) bool {
 	switch status.Code(err) {
 	case codes.ResourceExhausted, codes.Unavailable:
 		return true
+	case codes.Internal:
+		// shortcut: ax-server reports Substrate's full pool as Internal with the
+		// code in its message; match on a structured code once AX exposes one.
+		return strings.Contains(status.Convert(err).Message(), "code = ResourceExhausted")
 	}
 	return false
 }

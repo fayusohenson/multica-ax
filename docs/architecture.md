@@ -99,8 +99,8 @@ mismatch deletes the task and creates a new one.
 **Crashes mean delete and recreate.** A task whose sandbox crashed reports
 `TASK_STATUS_REASON_SANDBOX_CRASHED`. Resuming it does not restart the
 supervised agent server, so the bridge deletes the task and creates a new
-one, within the journal's crash-retry budget. Pool exhaustion or an
-unavailable ax-server (`ResourceExhausted`, `Unavailable`) is retried.
+one, within the journal's crash-retry budget. A full worker pool or an
+unavailable ax-server is retried with backoff for up to a minute.
 
 **Cold resume keeps the session.** A resumed task boots a fresh process tree,
 and only the task's disk survives. The agent server stores sessions, events
