@@ -1619,6 +1619,27 @@ func TestEnsureTask_NewTaskStartRetriedWithinWindow(t *testing.T) {
 	require.Equal(t, 6, start)
 }
 
+// A task AX failed while provisioning, e.g. after a full pool outlasted the
+// resume budget, is resumed with its workspace rather than recreated.
+func TestEnsureTask_ProvisioningFailureResumes(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	task, r := existingTask(t, h, sub, orch, true, "")
+	fake := sub.Client.(*axtest.FakeClient)
+	ctx := context.Background()
+	require.NoError(t, fake.FailProvisioning(ctx, h.cfg.AX.Atespace, taskName(task)))
+	// The gateway went missing, the provisioning failure AX would report.
+	_ = fake.DeleteGateway(ctx, h.cfg.AX.Atespace, taskName(task))
+
+	_, _, err := orch.ensureForTest(ctx, t, &r, task)
+	require.NoError(t, err)
+	require.Zero(t, fake.CallsOf("DeleteTask"), "the workspace is kept")
+	_, err = fake.GetGateway(ctx, h.cfg.AX.Atespace, taskName(task))
+	require.NoError(t, err, "the missing gateway is recreated before the resume")
+	require.Equal(t, v1.TaskState_TASK_STATE_WORKING, taskState(t, sub, h.cfg, taskName(task)))
+}
+
 func TestEnsureTask_ResumeTransientRetried(t *testing.T) {
 	for _, code := range []codes.Code{codes.ResourceExhausted, codes.Unavailable} {
 		t.Run(code.String(), func(t *testing.T) {

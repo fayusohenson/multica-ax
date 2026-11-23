@@ -44,17 +44,13 @@ type MulticaRuntimeClassSpec struct {
 
 // AXSpec locates the ax-server.
 type AXSpec struct {
-	// ServerEndpoint is the ax-server's gRPC endpoint as bare host:port
-	// (AX_SERVER_ENDPOINT).
+	// ServerEndpoint is the ax-server's gRPC endpoint (AX_SERVER_ENDPOINT):
+	// host:port for plaintext, as ax-server serves it, or https://host:port
+	// for TLS, e.g. through a proxy.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:Pattern=`^[^\s/]+:[0-9]{1,5}$`
+	// +kubebuilder:validation:Pattern=`^(https://)?[^\s/]+:[0-9]{1,5}$`
 	ServerEndpoint string `json:"serverEndpoint"`
-
-	// Insecure connects to serverEndpoint in plaintext, without TLS or a
-	// bearer token (AX_API_INSECURE). Testing only.
-	// +optional
-	Insecure bool `json:"insecure,omitempty"`
 }
 
 // AtenetSpec carries the atenet router settings (ATENET_ROUTER_* env).

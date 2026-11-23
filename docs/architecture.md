@@ -182,8 +182,9 @@ race to write one status.
   password is in the task's `spec.env`, which `ax get task` shows in plain
   text, so scope it to one deployment and rotate it deliberately.
 - **Transport.** The router tunnel is always TLS, with mTLS through projected
-  pod certificates by default. Plaintext to ax-server is allowed only for
-  loopback endpoints unless `AX_API_INSECURE` is set. The Multica server
+  pod certificates by default. ax-server serves unauthenticated plaintext
+  gRPC and relies on its NetworkPolicy, so the bridge dials it in plaintext
+  unless the endpoint is `https://`. The Multica server
   must be https (plain `http://` only on loopback, for local development);
   tasks reach it through an https gateway rule on the URL's port. `tls-guard`
   blocks other weakened TLS in CI.

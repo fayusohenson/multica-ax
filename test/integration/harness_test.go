@@ -68,7 +68,7 @@ type cluster struct {
 	opencodeMockModelImage   string
 	egressURL           string
 
-	// axEndpoint is plaintext h2c on loopback, the one plaintext form ax.Dial accepts.
+	// axEndpoint is ax-server's plaintext gRPC, port-forwarded to loopback.
 	axEndpoint string
 	// routerEndpoint is the router's CONNECT-TLS listener (ATENET_ROUTER_ENDPOINT).
 	routerEndpoint string

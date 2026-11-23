@@ -110,6 +110,20 @@ func (f *FakeClient) SetTaskState(_ context.Context, atespace, name string, stat
 	return nil
 }
 
+// FailProvisioning marks the task FAILED with PROVISIONING_FAILED, as the
+// server does when a resume finds no room; it stays resumable.
+func (f *FakeClient) FailProvisioning(_ context.Context, atespace, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.tasks[key{atespace, name}]
+	if !ok {
+		return notFound("task", atespace, name)
+	}
+	t.state = v1alpha1.TaskState_TASK_STATE_FAILED
+	t.detail = &v1alpha1.TaskStatusDetail{Reason: v1alpha1.TaskStatusReason_TASK_STATUS_REASON_PROVISIONING_FAILED}
+	return nil
+}
+
 // record counts a call and returns its injected error, if any. f.mu must be
 // held.
 func (f *FakeClient) record(method string) error {

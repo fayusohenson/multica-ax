@@ -6,7 +6,7 @@ metadata:
   name: standard
 spec:
   ax:
-    serverEndpoint: ax-server.ate-system:443
+    serverEndpoint: ax-server.ax-system:8080
   atenet:
     routerEndpoint: https://router.atenet.example:443
   tasks:

@@ -51,8 +51,8 @@ one needs a security review in the pull request.
 - No credentials in the repo, logs, or journal. Never commit a real token,
   key, or password. The journal sanitizes payloads; do not bypass it.
 - Never weaken TLS. No `InsecureSkipVerify`, no silent downgrade, and no
-  plaintext transport except the loopback ax-server path in
-  `internal/ax/dial.go` and an `http://` Multica server URL on loopback for
+  plaintext transport except to ax-server, which serves only plaintext gRPC
+  (`internal/ax/dial.go`), and an `http://` Multica server URL on loopback for
   local development.
   Missing or unparseable certificate files are hard errors. The `tls-guard`
   task blocks `InsecureSkipVerify` and plaintext gRPC credentials in CI.

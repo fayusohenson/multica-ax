@@ -38,7 +38,7 @@ func testClass(mutate ...func(*multicavaxv1alpha1.MulticaRuntimeClass)) *multica
 	class := &multicavaxv1alpha1.MulticaRuntimeClass{
 		ObjectMeta: metav1.ObjectMeta{Name: testClassName, Generation: 1},
 		Spec: multicavaxv1alpha1.MulticaRuntimeClassSpec{
-			AX:     multicavaxv1alpha1.AXSpec{ServerEndpoint: "ax-server.ate-system:443"},
+			AX:     multicavaxv1alpha1.AXSpec{ServerEndpoint: "ax-server.ax-system:8080"},
 			Atenet: multicavaxv1alpha1.AtenetSpec{RouterEndpoint: "https://router.atenet.example:443"},
 			Tasks:  multicavaxv1alpha1.TasksSpec{Image: "ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:" + strings.Repeat("a", 64)},
 			Bridge: multicavaxv1alpha1.BridgeSpec{Image: "ghcr.io/fayusohenson/multica-ax@sha256:" + strings.Repeat("b", 64)},

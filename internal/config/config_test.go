@@ -135,7 +135,8 @@ func TestLoadRejects(t *testing.T) {
 		{"untagged image", withEnv("AX_TASK_IMAGE=ghcr.io/x/y"), minimalDoc(""), "must be pinned by a sha256 digest"},
 		{"short digest", withEnv("AX_TASK_IMAGE=ghcr.io/x/y@sha256:zzzz"), minimalDoc(""), "must be pinned by a sha256 digest"},
 		{"uppercase digest", withEnv("AX_TASK_IMAGE=ghcr.io/x/y@sha256:" + strings.Repeat("A", 64)), minimalDoc(""), "must be pinned by a sha256 digest"},
-		{"ax endpoint with scheme", withEnv("AX_SERVER_ENDPOINT=https://ax:8080"), nil, "host:port"},
+		{"ax endpoint with unknown scheme", withEnv("AX_SERVER_ENDPOINT=ftp://ax:8080"), nil, "scheme"},
+		{"ax endpoint with scheme and path", withEnv("AX_SERVER_ENDPOINT=https://ax:8080/v1"), nil, "host:port"},
 		{"ax endpoint with path", withEnv("AX_SERVER_ENDPOINT=ax:8080/"), nil, "host:port"},
 		{"ax endpoint without port", withEnv("AX_SERVER_ENDPOINT=ax"), nil, "host:port"},
 		{"bad MAX_CONCURRENCY", withEnv("MAX_CONCURRENCY=abc"), minimalDoc(""), "MAX_CONCURRENCY"},
@@ -243,6 +244,13 @@ func TestMulticaEgressPort(t *testing.T) {
 		"https://m.example:8443": 8443,
 	} {
 		require.Equalf(t, want, MulticaEgressPort(url), "%s", url)
+	}
+}
+
+func TestLoadAXEndpointSchemes(t *testing.T) {
+	for _, ep := range []string{"ax:8080", "grpc://ax:8080", "HTTPS://ax.example:443"} {
+		_, err := Load(withEnv("AX_SERVER_ENDPOINT="+ep), minimalDoc(""))
+		require.NoErrorf(t, err, "endpoint %q should be accepted", ep)
 	}
 }
 

@@ -114,17 +114,13 @@ spec:
               ax:
                 description: AX locates the ax-server.
                 properties:
-                  insecure:
-                    description: |-
-                      Insecure connects to serverEndpoint in plaintext, without TLS or a
-                      bearer token (AX_API_INSECURE). Testing only.
-                    type: boolean
                   serverEndpoint:
                     description: |-
-                      ServerEndpoint is the ax-server's gRPC endpoint as bare host:port
-                      (AX_SERVER_ENDPOINT).
+                      ServerEndpoint is the ax-server's gRPC endpoint (AX_SERVER_ENDPOINT):
+                      host:port for plaintext, as ax-server serves it, or https://host:port
+                      for TLS, e.g. through a proxy.
                     minLength: 1
-                    pattern: ^[^\s/]+:[0-9]{1,5}$
+                    pattern: ^(https://)?[^\s/]+:[0-9]{1,5}$
                     type: string
                 required:
                 - serverEndpoint

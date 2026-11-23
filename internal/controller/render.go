@@ -256,9 +256,6 @@ func renderEnv(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1al
 		caFile = cmp.Or(caFile, routerTLSMountPath+"/ca.crt")
 		certFile = cmp.Or(certFile, routerTLSMountPath+"/credential-bundle.pem")
 	}
-	if cs.AX.Insecure {
-		optional("AX_API_INSECURE", "true")
-	}
 	optional("ATENET_ROUTER_CA_FILE", caFile)
 	optional("ATENET_ROUTER_CLIENT_CERT_FILE", certFile)
 	optional("ATENET_ROUTER_CLIENT_KEY_FILE", cs.Atenet.RouterClientKeyFile)

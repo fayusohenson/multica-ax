@@ -631,14 +631,20 @@ func (c *Config) validate() error {
 	if c.Credentials.Namespace == "" {
 		return errors.New("missing required field CREDENTIAL_NAMESPACE")
 	}
-	// The dialer accepts schemes, but config insists on bare host:port.
 	if c.AX.ServerEndpoint == "" {
 		return errors.New("missing required field AX_SERVER_ENDPOINT")
 	}
-	if strings.Contains(c.AX.ServerEndpoint, "/") {
+	target := c.AX.ServerEndpoint
+	if scheme, rest, ok := strings.Cut(target, "://"); ok {
+		if s := strings.ToLower(scheme); s != "https" && s != "http" && s != "grpc" {
+			return fmt.Errorf("AX_SERVER_ENDPOINT %q scheme must be https, http or grpc", c.AX.ServerEndpoint)
+		}
+		target = rest
+	}
+	if strings.Contains(target, "/") {
 		return fmt.Errorf("AX_SERVER_ENDPOINT %q must be a host:port gRPC endpoint without a URL path", c.AX.ServerEndpoint)
 	}
-	if _, _, err := net.SplitHostPort(c.AX.ServerEndpoint); err != nil {
+	if _, _, err := net.SplitHostPort(target); err != nil {
 		return fmt.Errorf("AX_SERVER_ENDPOINT %q must be a host:port gRPC endpoint", c.AX.ServerEndpoint)
 	}
 	if c.AX.Atespace == "" {

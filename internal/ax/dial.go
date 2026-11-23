@@ -19,15 +19,15 @@ import (
 const (
 	apiCAFileEnv    = "AX_API_CA_FILE"
 	apiTokenFileEnv = "AX_API_TOKEN_FILE"
-	apiInsecureEnv  = "AX_API_INSECURE"
 	inClusterSAPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 )
 
 // splitEndpoint parses an endpoint into a lowercased scheme and a host:port
-// target. No scheme means https. A URL path is rejected up front because
-// grpc.NewClient reports it only as a cryptic resolver error.
+// target; no scheme means plaintext gRPC, which ax-server serves. A URL path
+// is rejected up front because grpc.NewClient reports it only as a cryptic
+// resolver error.
 func splitEndpoint(endpoint string) (scheme, target string, err error) {
-	scheme, target = "https", endpoint
+	scheme, target = "grpc", endpoint
 	if s, rest, found := strings.Cut(endpoint, "://"); found {
 		scheme, target = strings.ToLower(s), rest
 		switch scheme {
@@ -91,35 +91,11 @@ func (f fileBearerCreds) GetRequestMetadata(context.Context, ...string) (map[str
 
 func (fileBearerCreds) RequireTransportSecurity() bool { return true }
 
-func envBool(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
-
-func hostOf(target string) string {
-	if h, _, err := net.SplitHostPort(target); err == nil {
-		return h
-	}
-	return target
-}
-
-func isLoopbackTarget(target string) bool {
-	host := hostOf(target)
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 // Dial returns a lazy gRPC connection to the ax-server. The endpoint is
-// "host:port" or "https://host:port" (TLS), or "grpc://host:port" or
-// "http://host:port" (plaintext, loopback only unless AX_API_INSECURE=true).
-// A bearer token is attached over TLS only.
+// "host:port", "grpc://host:port" or "http://host:port" (plaintext, as
+// ax-server serves it, unauthenticated behind its NetworkPolicy), or
+// "https://host:port" (TLS, e.g. through a proxy). A bearer token is attached
+// over TLS only.
 func Dial(endpoint string) (*grpc.ClientConn, error) {
 	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
@@ -134,11 +110,6 @@ func Dial(endpoint string) (*grpc.ClientConn, error) {
 	}
 
 	plaintext := scheme != "https"
-	allowInsecure := envBool(apiInsecureEnv)
-	if plaintext && !allowInsecure && !isLoopbackTarget(target) {
-		return nil, fmt.Errorf("ax: insecure server endpoint %q requires loopback or %s=true", target, apiInsecureEnv)
-	}
-
 	var dialOpts []grpc.DialOption
 	if plaintext {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))

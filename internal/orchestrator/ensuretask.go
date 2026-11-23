@@ -43,6 +43,14 @@ func isExecutionTerminalTaskState(state v1.TaskState) bool {
 	return false
 }
 
+// isProvisioningFailure reports a task AX failed before it ran, e.g. on a full
+// worker pool; AX lets such a task be resumed again.
+func isProvisioningFailure(t *v1.Task) bool {
+	st := t.GetStatus()
+	return st.GetState() == v1.TaskState_TASK_STATE_FAILED && st.GetOutcome() == nil &&
+		st.GetStatusDetail().GetReason() == v1.TaskStatusReason_TASK_STATUS_REASON_PROVISIONING_FAILED
+}
+
 // isCrashedTask reports whether AX reports the task's sandbox as crashed.
 func isCrashedTask(t *v1.Task) bool {
 	return t.GetStatus().GetState() == v1.TaskState_TASK_STATE_FAILED &&
@@ -158,11 +166,21 @@ func (o *Orchestrator) ensureAXTask(ctx context.Context, taskName string, r *jou
 	switch {
 	case r.Kind == journal.RunKindSquad:
 		// Squad tasks are per run and never resume prior state.
-	case state == v1.TaskState_TASK_STATE_SUSPENDED || state == v1.TaskState_TASK_STATE_WORKING:
+	case state == v1.TaskState_TASK_STATE_SUSPENDED || state == v1.TaskState_TASK_STATE_WORKING || isProvisioningFailure(t):
 		// A task bakes in its whole runtime shape (the fingerprint, including
 		// the gateway rules), so any drift means it must be replaced.
 		if r.Fingerprint == "" || r.Fingerprint != currentFP {
 			break
+		}
+		// A missing gateway is one cause AX reports as a provisioning failure,
+		// so check it against AX rather than the memo.
+		if isProvisioningFailure(t) {
+			o.gatewaysMu.Lock()
+			delete(o.gatewaysEnsured, taskName)
+			o.gatewaysMu.Unlock()
+			if _, err := o.ensureGateway(ctx, taskName, rules); err != nil {
+				return false, err
+			}
 		}
 		if err := o.resumeWithRetry(ctx, taskName); err != nil {
 			return false, fmt.Errorf("orchestrator: resume task %q: %w", taskName, err)

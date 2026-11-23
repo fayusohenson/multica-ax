@@ -20,7 +20,7 @@ helm install multica-ax oci://ghcr.io/fayusohenson/multica-ax-chart/multica-ax \
   --namespace multica-system --create-namespace \
   --set config.multica.workspace_id=<workspace-id> \
   --set config.multica.server_url=https://multica.example.com \
-  --set config.ax.server_endpoint=<ax-server-endpoint> \
+  --set config.ax.server_endpoint=ax-server.ax-system:8080 \
   --set config.atenet.router_endpoint=<router-endpoint> \
   --set config.ax.atespace=<atespace> \
   --set config.ax.task_image=ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:<64-hex> \

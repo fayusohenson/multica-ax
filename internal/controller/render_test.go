@@ -61,7 +61,7 @@ func TestRenderEnvShape(t *testing.T) {
 	}
 	for _, name := range []string{
 		"MULTICA_BRIDGE_NAME", "MULTICA_PROVIDER", "AX_TASK_MEMORY_MB",
-		"AX_TASK_CPU_MILLIS", "AX_TASK_TTL", "JOURNAL_BACKEND", "AX_API_INSECURE",
+		"AX_TASK_CPU_MILLIS", "AX_TASK_TTL", "JOURNAL_BACKEND",
 	} {
 		require.NotContains(t, env, name)
 	}
@@ -203,7 +203,7 @@ func TestRenderedConfigRoundTripsThroughLoad(t *testing.T) {
 
 	require.Equal(t, "main", cfg.DefaultProfile)
 	require.Equal(t, "https://multica.example.com", cfg.Multica.ServerURL)
-	require.Equal(t, "ax-server.ate-system:443", cfg.AX.ServerEndpoint)
+	require.Equal(t, "ax-server.ax-system:8080", cfg.AX.ServerEndpoint)
 	require.Equal(t, testClass().Spec.Tasks.Image, cfg.AX.TaskImage)
 }
 

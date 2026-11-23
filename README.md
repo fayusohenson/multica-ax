@@ -46,7 +46,7 @@ Design and security model: [`docs/architecture.md`](docs/architecture.md).
      --set image.digest=sha256:<digest> \
      --set config.multica.server_url=https://multica.example.com \
      --set config.multica.workspace_id=<workspace-id> \
-     --set config.ax.server_endpoint=<ax-server-host:port> \
+     --set config.ax.server_endpoint=ax-server.ax-system:8080 \
      --set config.ax.atespace=<atespace> \
      --set config.ax.task_image=ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:<digest> \
      --set config.atenet.router_endpoint=<router-url>
@@ -88,11 +88,11 @@ need a restart.
 | `MULTICA_BRIDGE_NAME` / `MULTICA_PROVIDER` | `Multica AX` / `multica_ax` | Runtime name / identity; a new identity registers a new runtime |
 | `MULTICA_AGENT_SERVER_PASSWORD` | | Agent server Basic-auth password (visible inside tasks) |
 | `MAX_CONCURRENCY` | `3` | Concurrent runs; size the WorkerPool to match |
-| `AX_SERVER_ENDPOINT` / `AX_ATESPACE` | | ax-server gRPC `host:port` / atespace for tasks |
+| `AX_SERVER_ENDPOINT` / `AX_ATESPACE` | | ax-server gRPC `host:port` (plaintext; `https://` for TLS) / atespace for tasks |
 | `AX_TASK_IMAGE` | | Digest-pinned default task image |
 | `AX_TASK_MEMORY_MB` / `AX_TASK_CPU_MILLIS` | `2048` / `2000` | Task resources |
 | `AX_TASK_TTL` / `AX_RUN_DEADLINE` | `168h` / `1h` | Idle task TTL / per-run deadline |
-| `AX_API_TOKEN_FILE` / `AX_API_CA_FILE` / `AX_API_INSECURE` | SA token / system roots / `false` | ax-server auth, TLS roots, plaintext (testing only) |
+| `AX_API_TOKEN_FILE` / `AX_API_CA_FILE` | SA token / system roots | Bearer token and TLS roots for an `https://` endpoint |
 | `ATENET_ROUTER_ENDPOINT` | | Router CONNECT-TLS listener URL |
 | `ATENET_ROUTER_CA_FILE`, `_CLIENT_CERT_FILE`, `_CLIENT_KEY_FILE`, `_SERVER_NAME` | | Router TLS material and SNI override |
 | `CREDENTIAL_NAMESPACE` | | Namespace of the credential Secrets |
