@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/version"
 )
 
 const (
@@ -215,6 +216,9 @@ func (c *client) Register(ctx context.Context, req RegisterRequest) (string, err
 		"workspace_id": req.WorkspaceID,
 		"daemon_id":    daemonID,
 		"device_name":  req.DeviceName,
+		// The actors' bundled CLI runs the agent's multica commands, so it is
+		// the cli_version Multica's feature gates must see.
+		"cli_version": version.MulticaCLI,
 		"runtimes": []map[string]string{{
 			"name":         c.name,
 			"type":         c.provider,

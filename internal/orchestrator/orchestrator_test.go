@@ -1219,9 +1219,9 @@ func (h *harness) runFingerprintFor(t *testing.T, orch *Orchestrator, profileNam
 	profile := h.cfg.Profiles[profileName]
 	_, _, binding, live, err := orch.resolveProfile(task.AgentID)
 	require.NoError(t, err)
-	shape, _, err := taskShapeFor(live, profileName)
-	require.NoError(t, err)
 	rules, err := orch.deriveGatewayRules(context.Background(), taskName(task), profileName, profile, binding, task.AgentID)
+	require.NoError(t, err)
+	shape, _, err := taskShapeFor(live, profileName, rules)
 	require.NoError(t, err)
 	fp := runFingerprint(profileName, profile, live, shape, rules, task.RepoURL)
 	return fp, rules, shape
@@ -1267,22 +1267,17 @@ func issueTask() multicaclient.Task {
 	}
 }
 
+// taskName is the task name HandleTask derives for task under testConfig's
+// runtime identity.
 func taskName(task multicaclient.Task) string {
-	switch task.Kind {
-	case "chat":
-		if task.ChatSessionID != "" {
-			return "multica-chat-" + task.ChatSessionID
-		}
-		return "multica-chat-" + task.TaskID
-	case "squad":
-		return "multica-squad-" + task.TaskID
-	default:
-		if task.IssueID != "" {
-			return "multica-issue-" + task.IssueID
-		}
-		return "multica-issue-" + task.TaskID
+	name, _, err := taskNameFor(testRuntimeKey, task)
+	if err != nil {
+		panic(err)
 	}
+	return name
 }
+
+var testRuntimeKey = ax.RuntimeKey("", "", "")
 
 func seedRun(t *testing.T, h *harness, task multicaclient.Task, fingerprint, providerSessionID string) journal.Run {
 	t.Helper()
@@ -1446,9 +1441,9 @@ func (o *Orchestrator) ensureForTest(ctx context.Context, t *testing.T, r *journ
 	t.Helper()
 	profileName, profile, binding, live, err := o.resolveProfile(task.AgentID)
 	require.NoError(t, err)
-	shape, _, err := taskShapeFor(live, profileName)
-	require.NoError(t, err)
 	rules, err := o.deriveGatewayRules(ctx, r.ActorName, profileName, profile, binding, task.AgentID)
+	require.NoError(t, err)
+	shape, _, err := taskShapeFor(live, profileName, rules)
 	require.NoError(t, err)
 	fp := runFingerprint(profileName, profile, live, shape, rules, task.RepoURL)
 	return o.ensureTask(ctx, r, task, profile, shape, rules, fp)
@@ -1556,6 +1551,43 @@ func TestEnsureTask_AttachFallsBackToStart(t *testing.T) {
 	require.Equal(t, v1.TaskState_TASK_STATE_WORKING, taskState(t, sub, h.cfg, taskName(task)))
 }
 
+// An agent server that exited leaves its task WORKING, so a WORKING task whose
+// agent server stays unreachable is suspended and resumed on its disk; a
+// resumed one is not.
+func TestEnsureTask_UnreachableAgentServer(t *testing.T) {
+	for _, working := range []bool{true, false} {
+		t.Run(fmt.Sprintf("working=%v", working), func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			orch.attachBackoff = time.Millisecond
+			task, r := existingTask(t, h, sub, orch, true, "sess-1")
+			if working {
+				_, err := sub.Client.ResumeTask(context.Background(), h.cfg.AX.Atespace, taskName(task))
+				require.NoError(t, err)
+			}
+			refused := errors.New("connection refused")
+			if working {
+				// One attach round fails; the restarted agent server answers.
+				h.prov.attachErrs = []error{refused, refused, refused}
+			} else {
+				h.prov.attachErr = refused
+			}
+
+			sess, fresh, err := orch.ensureForTest(context.Background(), t, &r, task)
+			require.NotContains(t, sub.callSnapshot(), "DeleteTask", "the workspace is kept")
+			if !working {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.False(t, fresh, "the restarted task keeps its workspace")
+			require.Equal(t, "sess-1", sess.SessionID(), "the journaled session survives the restart")
+			require.Equal(t, []string{"GetTask", "ResumeTask", "SuspendTask", "GetTask", "ResumeTask"}, sub.callSnapshot())
+		})
+	}
+}
+
 // Transient session errors are retried with backoff and never degrade into a
 // fresh session and re-clone.
 func TestEnsureTask_TransientSessionErrorsRetried(t *testing.T) {
@@ -1617,6 +1649,30 @@ func TestEnsureTask_NewTaskStartRetriedWithinWindow(t *testing.T) {
 	require.Equal(t, "sess-1", sess.SessionID())
 	start, _ := h.prov.counts()
 	require.Equal(t, 6, start)
+}
+
+func TestFailedTaskKinds(t *testing.T) {
+	failed := func(reason string, outcome *v1.TaskOutcome) *v1.Task {
+		return &v1.Task{Status: &v1.TaskStatus{
+			State:      v1.TaskState_TASK_STATE_FAILED,
+			Outcome:    outcome,
+			Conditions: []*v1.Condition{{Type: v1.ConditionReady, Status: "False", Reason: reason}},
+		}}
+	}
+	for _, tc := range []struct {
+		task                  *v1.Task
+		provisioning, crashed bool
+	}{
+		{failed(v1.ReasonActorResumeFailed, nil), true, false},
+		{failed(v1.ReasonGatewayBindingFailed, nil), true, false},
+		{failed(v1.ReasonSandboxCrashed, nil), false, true},
+		{failed(v1.ReasonActorNotFound, nil), false, false},
+		{failed(v1.ReasonActorResumeFailed, &v1.TaskOutcome{ExitCode: 1}), false, false},
+	} {
+		reason := readyReason(tc.task)
+		require.Equal(t, tc.provisioning, isProvisioningFailure(tc.task), reason)
+		require.Equal(t, tc.crashed, isCrashedTask(tc.task), reason)
+	}
 }
 
 // A task AX failed while provisioning, e.g. after a full pool outlasted the
@@ -2018,15 +2074,17 @@ func TestTaskNameFor(t *testing.T) {
 		task multicaclient.Task
 		want string
 	}{
-		{"issue id", multicaclient.Task{Kind: "issue", IssueID: "issue-9", TaskID: "task-9"}, "multica-issue-issue-9"},
-		{"issue fallback", multicaclient.Task{Kind: "issue", TaskID: "task-9"}, "multica-issue-task-9"},
-		{"chat session", multicaclient.Task{Kind: "chat", ChatSessionID: "chat-9", TaskID: "task-9"}, "multica-chat-chat-9"},
-		{"chat fallback", multicaclient.Task{Kind: "chat", TaskID: "task-9"}, "multica-chat-task-9"},
-		{"squad", multicaclient.Task{Kind: "squad", TaskID: "task-9"}, "multica-squad-task-9"},
+		{"issue id", multicaclient.Task{Kind: "issue", IssueID: "issue-9", TaskID: "task-9"}, "multica-rt-issue-issue-9"},
+		{"issue fallback", multicaclient.Task{Kind: "issue", TaskID: "task-9"}, "multica-rt-issue-task-9"},
+		{"chat session", multicaclient.Task{Kind: "chat", ChatSessionID: "chat-9", TaskID: "task-9"}, "multica-rt-chat-chat-9"},
+		{"chat fallback", multicaclient.Task{Kind: "chat", TaskID: "task-9"}, "multica-rt-chat-task-9"},
+		{"squad", multicaclient.Task{Kind: "squad", TaskID: "task-9"}, "multica-rt-squad-task-9"},
+		// One task per quick-create run, even when a parent issue is set.
+		{"quick-create", multicaclient.Task{Kind: "quick-create", TaskID: "task-9", ParentIssueID: "issue-9"}, "multica-rt-quick-create-task-9"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _, err := taskNameFor(tc.task)
+			got, _, err := taskNameFor("rt", tc.task)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
@@ -2037,7 +2095,7 @@ func TestTaskNameFor(t *testing.T) {
 // never collapse onto one name.
 func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 	name := func(issueID string) string {
-		got, _, err := taskNameFor(multicaclient.Task{Kind: "issue", IssueID: issueID, TaskID: "task-9"})
+		got, _, err := taskNameFor("rt", multicaclient.Task{Kind: "issue", IssueID: issueID, TaskID: "task-9"})
 		require.NoError(t, err)
 		return got
 	}
@@ -2045,7 +2103,7 @@ func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 	first := name(long)
 	require.Equal(t, first, name(long))
 	require.LessOrEqual(t, len(first), 63)
-	require.True(t, strings.HasPrefix(first, "multica-issue-aaa"), first)
+	require.True(t, strings.HasPrefix(first, "multica-rt-issue-aaa"), first)
 	require.NotEqual(t, first, name(strings.Repeat("b", 60)))
 }
 
@@ -2242,7 +2300,7 @@ func (s *stateSettleAX) GetTask(ctx context.Context, atespace, name string) (*v1
 func TestHandleTask_TransitionalTaskStateSettles(t *testing.T) {
 	h := newHarness(t, testConfig())
 	fakeAX := axtest.New()
-	name := "multica-chat-chat-1"
+	name := taskName(chatTask())
 	seedTask(t, fakeAX, h.cfg, name)
 	fakeAX.SetSuspendingNext(1)
 	_, _ = fakeAX.SuspendTask(context.Background(), h.cfg.AX.Atespace, name)

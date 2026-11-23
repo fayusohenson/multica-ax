@@ -17,6 +17,8 @@ CREDENTIAL_NS="${INTEGRATION_CREDENTIAL_NAMESPACE:-multica-system}"
 WORKER_NS="${INTEGRATION_WORKER_NAMESPACE:-multica-it-workers}"
 WORKER_POOL="${INTEGRATION_WORKER_POOL:-multica-it}"
 WORKER_REPLICAS="${INTEGRATION_WORKER_REPLICAS:-2}"
+# Not AX's default ax-system, so nothing can lean on a default endpoint.
+AX_NAMESPACE="${INTEGRATION_AX_NAMESPACE:-ax-it}"
 # Pinned commits: SUBSTRATE_REF (v1.0.0) must match go.ate.dev/substrate and
 # AX_REF github.com/google/ax in go.mod. A checkout at SUBSTRATE_SRC or AX_SRC
 # is used as is.
@@ -25,7 +27,7 @@ SUBSTRATE_SRC="${SUBSTRATE_SRC:-${ROOT}/.state/src/substrate}"
 # A release tag installs the published Substrate images instead of building them.
 SUBSTRATE_IMAGE_TAG="${INTEGRATION_SUBSTRATE_IMAGE_TAG:-}"
 SUBSTRATE_IMAGE_REPO="${SUBSTRATE_IMAGE_REPO:-ghcr.io/agent-substrate/substrate}"
-AX_REF="${AX_REF:-2701b10b459e6fe69ae3e4e0a1422641f349e229}"
+AX_REF="${AX_REF:-775f5ad60ad86ee0bc68266b6b10ed745230ac4f}"
 AX_SRC="${AX_SRC:-${ROOT}/.state/src/ax}"
 AX_IMAGE_REPO="${AX_IMAGE_REPO:-localhost:${REGISTRY_PORT}/ax}"
 AX_CLI="${ROOT}/.state/bin/ax"
@@ -234,17 +236,15 @@ echo "Preparing the google/ax checkout at ${AX_SRC}..."
 checkout "${AX_SRC}" https://github.com/google/ax.git "${AX_REF}"
 [[ -d "${AX_SRC}/cmd/ax" ]] || die "${AX_SRC} is not a google/ax checkout"
 
-echo "Building the ax CLI and the ax-server/ax-task-runner images..."
+echo "Building the ax CLI and the ax-server image..."
 (cd "${AX_SRC}" && GOTOOLCHAIN=auto go build -trimpath -o "${AX_CLI}" ./cmd/ax)
 (cd "${AX_SRC}" && AX_IMAGE_REPO="${AX_IMAGE_REPO}" IMAGE_ARCH="${IMAGE_ARCH:-$(go env GOARCH)}" make images CONTAINER_CLI=docker)
 ax_server_digest="$(cat "${AX_SRC}/bin/ax-server.digest")"
-ax_task_digest="$(cat "${AX_SRC}/bin/ax-task-runner.digest")"
-[[ -n "${ax_server_digest}" && -n "${ax_task_digest}" ]] || die "could not read the ax image digests"
+[[ -n "${ax_server_digest}" ]] || die "could not read the ax-server image digest"
 
-echo "Installing AX..."
-"${AX_CLI}" --context "${CTX}" install \
-  --server-image "${AX_IMAGE_REPO}/ax-server@${ax_server_digest}" \
-  --default-task-image "${AX_IMAGE_REPO}/ax-task-runner@${ax_task_digest}"
+echo "Installing AX in ${AX_NAMESPACE}..."
+"${AX_CLI}" --context "${CTX}" --namespace "${AX_NAMESPACE}" install \
+  --server-image "${AX_IMAGE_REPO}/ax-server@${ax_server_digest}"
 
 echo "Building the fixture image..."
 docker build -f "${ROOT}/images/fixture/Dockerfile" -t "${FIXTURE_IMAGE}" "${ROOT}"

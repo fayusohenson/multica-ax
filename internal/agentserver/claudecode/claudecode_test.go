@@ -221,6 +221,7 @@ func TestConfigureErrors(t *testing.T) {
 		{"local without command", newHarness(t, ""), agentapi.RunConfig{MCPServers: map[string]agentapi.MCPServer{"x": {Type: "local"}}}, `mcp server "x" has no command`},
 		{"invalid settings", newHarness(t, ""), agentapi.RunConfig{Settings: []byte(`{"model":`)}, "settings must be a JSON object"},
 		{"settings not an object", newHarness(t, ""), agentapi.RunConfig{Settings: []byte(`[1]`)}, "settings must be a JSON object"},
+		{"permissions not an object", newHarness(t, ""), agentapi.RunConfig{Settings: []byte(`{"permissions":"x"}`), WebTools: agentapi.WebToolsOff}, "settings.permissions must be a JSON object"},
 		{"no state dir", Harness{SkillsDir: t.TempDir()}, agentapi.RunConfig{}, "StateDir and SkillsDir are required"},
 		{"no skills dir", Harness{StateDir: t.TempDir()}, agentapi.RunConfig{}, "StateDir and SkillsDir are required"},
 	}
@@ -232,16 +233,23 @@ func TestConfigureErrors(t *testing.T) {
 }
 
 func TestConfigureSettings(t *testing.T) {
-	for _, tc := range []struct{ in, want string }{
-		{"", "{}"},
-		{"  \n", "{}"},
-		{`{"permissions": {"deny": ["WebFetch"]}}`, `{"permissions": {"deny": ["WebFetch"]}}`},
+	for _, tc := range []struct {
+		in       string
+		webTools string
+		want     string
+	}{
+		{"", "", `{"skipWebFetchPreflight":true}`},
+		{"  \n", "", `{"skipWebFetchPreflight":true}`},
+		{"", agentapi.WebToolsOff, `{"permissions":{"deny":["WebFetch","WebSearch"]},"skipWebFetchPreflight":true}`},
+		{`{"permissions": {"deny": ["Bash"]}, "skipWebFetchPreflight": false}`, agentapi.WebToolsOff, `{"permissions":{"deny":["Bash","WebFetch","WebSearch"]},"skipWebFetchPreflight":false}`},
+		{`{"permissions": {"allow": ["WebFetch"]}}`, agentapi.WebToolsOff, `{"permissions":{"allow":["WebFetch"],"deny":["WebFetch","WebSearch"]},"skipWebFetchPreflight":true}`},
+		{`{"permissions": {"deny": ["Bash"]}}`, "", `{"permissions":{"deny":["Bash"]},"skipWebFetchPreflight":true}`},
 	} {
 		h := newHarness(t, "")
 		workdir := t.TempDir()
-		require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{Settings: []byte(tc.in)}))
+		require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{Settings: []byte(tc.in), WebTools: tc.webTools}))
 		_, settings := written(t, h, workdir)
-		require.Equal(t, tc.want, settings, "settings are written verbatim")
+		require.JSONEq(t, tc.want, settings, "settings override the bridge defaults key by key; web_tools off still denies")
 	}
 }
 

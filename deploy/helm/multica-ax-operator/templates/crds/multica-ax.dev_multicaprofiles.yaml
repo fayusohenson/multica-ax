@@ -105,6 +105,11 @@ spec:
                   type: string
                 type: array
                 x-kubernetes-list-type: set
+              debug:
+                description: |-
+                  Debug sets spec.debug on the profile's tasks (debug), so cluster admins
+                  with `ax ssh` access can open a shell in the sandbox.
+                type: boolean
               extraGatewayRules:
                 description: |-
                   ExtraGatewayRules are raw egress rules (extra_gateway_rules), each one
@@ -320,6 +325,15 @@ spec:
                   only digest-pinned references (repository@sha256:<64 lowercase hex>);
                   the operator reports anything else as InvalidSpec.
                 minLength: 1
+                type: string
+              webTools:
+                default: Builtin
+                description: |-
+                  WebTools is Builtin (the harness's own fetch and, where offered, search
+                  tools) or Off, e.g. when MCP servers provide them (web_tools).
+                enum:
+                - Builtin
+                - "Off"
                 type: string
             required:
             - model

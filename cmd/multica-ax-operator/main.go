@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"flag"
 	"os"
 
@@ -11,6 +12,8 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -21,6 +24,7 @@ import (
 
 	multicavaxv1alpha1 "github.com/fayusohenson/multica-ax/api/v1alpha1"
 	"github.com/fayusohenson/multica-ax/internal/controller"
+	"github.com/fayusohenson/multica-ax/internal/kube"
 )
 
 func main() {
@@ -32,6 +36,7 @@ func run() int {
 		metricsAddr, probeAddr, watchNamespace string
 		bridgeImage, defaultTaskImage          string
 		enableLeaderElection                   bool
+		provider                               types.NamespacedName
 	)
 
 	fs := flag.NewFlagSet("multica-ax-operator", flag.ContinueOnError)
@@ -45,6 +50,10 @@ func run() int {
 		"default worker (bridge) image, overridden per MulticaRuntimeClass by spec.bridge.image (MULTICA_AX_BRIDGE_IMAGE supplies the default)")
 	fs.StringVar(&defaultTaskImage, "default-task-image", os.Getenv("MULTICA_AX_TASK_IMAGE"),
 		"default digest-pinned AX task image, overridden per MulticaRuntimeClass by spec.tasks.image (MULTICA_AX_TASK_IMAGE supplies the default)")
+	fs.StringVar(&provider.Namespace, "credential-provider-namespace", cmp.Or(os.Getenv("CREDENTIAL_PROVIDER_NAMESPACE"), "ate-system"),
+		"namespace of the credential provider Deployment and its namespace policy ConfigMap (CREDENTIAL_PROVIDER_NAMESPACE supplies the default)")
+	fs.StringVar(&provider.Name, "credential-provider-deployment", cmp.Or(os.Getenv("CREDENTIAL_PROVIDER_DEPLOYMENT"), "k8s-credential-provider"),
+		"credential provider Deployment, restarted after a namespace policy grant (CREDENTIAL_PROVIDER_DEPLOYMENT supplies the default)")
 
 	opts := zap.Options{}
 	opts.BindFlags(fs)
@@ -97,12 +106,20 @@ func run() int {
 		return 1
 	}
 
+	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		ctrl.Log.Error(err, "cannot build the Kubernetes clientset")
+		return 1
+	}
 	reconciler := &controller.MulticaRuntimeReconciler{
-		Client:           mgr.GetClient(),
-		Scheme:           mgr.GetScheme(),
-		BridgeImage:      bridgeImage,
-		DefaultTaskImage: defaultTaskImage,
-		NewRuntimeAPI:    controller.NewRuntimeAPI,
+		Client:             mgr.GetClient(),
+		Scheme:             mgr.GetScheme(),
+		BridgeImage:        bridgeImage,
+		DefaultTaskImage:   defaultTaskImage,
+		NewRuntimeAPI:      controller.NewRuntimeAPI,
+		NamespacePolicy:    kube.NewK8sNamespacePolicy(clientset, provider.Namespace),
+		ProviderRestarter:  kube.NewK8sDeploymentRestarter(clientset),
+		CredentialProvider: provider,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "cannot register the MulticaRuntime controller")

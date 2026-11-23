@@ -44,6 +44,8 @@ spec:
             {{- if .Values.watchNamespace }}
             - --watch-namespace={{ .Values.watchNamespace }}
             {{- end }}
+            - --credential-provider-namespace={{ .Values.credentialProvider.namespace }}
+            - --credential-provider-deployment={{ .Values.credentialProvider.deployment }}
             {{- if .Values.defaults.bridgeImage }}
             - --bridge-image={{ .Values.defaults.bridgeImage }}
             {{- end }}

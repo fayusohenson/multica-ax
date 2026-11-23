@@ -33,17 +33,27 @@ func ValidateTaskName(name string) error {
 	return nil
 }
 
-// TaskName derives the deterministic Task name "multica-<entityType>-<entityID>".
-// Invalid input is rejected rather than sanitized, since normalizing could map
-// two entities onto one task. An over-long name is truncated and suffixed with
-// a hash of the full name so distinct inputs stay distinct.
-func TaskName(entityType, entityID string) (string, error) {
-	if entityType == "" || entityID == "" {
-		return "", errors.New("ax: task name needs a non-empty entity type and entity ID")
+// RuntimeKey is the task-name fragment of one registered runtime. Multica
+// keys runtimes on the workspace, the bridge name (through the daemon ID) and
+// the provider, so two runtimes sharing an atespace never share a task, its
+// gateway or its token Secret.
+func RuntimeKey(workspaceID, bridgeName, provider string) string {
+	sum := sha256.Sum256([]byte(workspaceID + "\n" + bridgeName + "\n" + provider))
+	return hex.EncodeToString(sum[:])[:nameHashLen]
+}
+
+// TaskName derives the deterministic Task name
+// "multica-<runtime>-<entityType>-<entityID>". Invalid input is rejected
+// rather than sanitized, since normalizing could map two entities onto one
+// task. An over-long name is truncated and suffixed with a hash of the full
+// name so distinct inputs stay distinct.
+func TaskName(runtime, entityType, entityID string) (string, error) {
+	if runtime == "" || entityType == "" || entityID == "" {
+		return "", errors.New("ax: task name needs a non-empty runtime, entity type and entity ID")
 	}
-	name := "multica-" + entityType + "-" + entityID
-	if !labelRegexp.MatchString(entityType) || !labelRegexp.MatchString(entityID) {
-		return "", fmt.Errorf("ax: task name %q must consist of lowercase alphanumeric characters or '-', with neither fragment starting or ending with '-'", name)
+	name := "multica-" + runtime + "-" + entityType + "-" + entityID
+	if !labelRegexp.MatchString(runtime) || !labelRegexp.MatchString(entityType) || !labelRegexp.MatchString(entityID) {
+		return "", fmt.Errorf("ax: task name %q must consist of lowercase alphanumeric characters or '-', with no fragment starting or ending with '-'", name)
 	}
 	if len(name) <= maxNameLength {
 		return name, nil

@@ -23,7 +23,7 @@ func newTask(name string) *v1alpha1.Task {
 	return &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: name, Atespace: "ns"},
 		Spec: &v1alpha1.TaskSpec{
-			Commands: []string{"/usr/local/bin/ax-task-runner"},
+			Commands: []string{"/usr/local/bin/multica-agent-server"},
 			Config:   cfg,
 		},
 	}
@@ -45,7 +45,7 @@ func TestFakeTaskLifecycle(t *testing.T) {
 	got, err := f.GetTask(ctx, "ns", "t1")
 	require.NoError(t, err)
 	require.Equal(t, created.GetStatus().GetState(), got.GetStatus().GetState())
-	require.Equal(t, "/usr/local/bin/ax-task-runner", got.GetSpec().GetCommands()[0])
+	require.Equal(t, "/usr/local/bin/multica-agent-server", got.GetSpec().GetCommands()[0])
 
 	resumed, err := f.ResumeTask(ctx, "ns", "t1")
 	require.NoError(t, err)
@@ -146,8 +146,7 @@ func TestFakeCrashTask(t *testing.T) {
 	got, err := f.GetTask(ctx, "ns", "t1")
 	require.NoError(t, err)
 	require.Equal(t, v1alpha1.TaskState_TASK_STATE_FAILED, got.GetStatus().GetState())
-	require.Equal(t, v1alpha1.TaskStatusReason_TASK_STATUS_REASON_SANDBOX_CRASHED, got.GetStatus().GetStatusDetail().GetReason())
-	requireReady(t, got, "False", v1alpha1.ReasonFailed)
+	requireReady(t, got, "False", v1alpha1.ReasonSandboxCrashed)
 
 	_, err = f.ResumeTask(ctx, "ns", "t1")
 	require.Error(t, err)

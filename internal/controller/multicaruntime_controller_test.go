@@ -20,7 +20,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -28,6 +32,7 @@ import (
 
 	multicavaxv1alpha1 "github.com/fayusohenson/multica-ax/api/v1alpha1"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/kube"
 )
 
 const testNamespace = "multica-system"
@@ -702,6 +707,99 @@ func TestManagerDefaultImages(t *testing.T) {
 	r.BridgeImage = ""
 	reconcileOK(t, r, rt)
 	require.Contains(t, requireReady(t, c, rt, metav1.ConditionFalse, multicavaxv1alpha1.ReasonInvalidSpec).Message, "no worker image")
+}
+
+// withProviderPolicy wires r to a fake credential provider in ate-system,
+// with its Deployment unless noDeployment.
+func withProviderPolicy(r *MulticaRuntimeReconciler, noDeployment bool) *k8sfake.Clientset {
+	cs := k8sfake.NewClientset()
+	if !noDeployment {
+		cs = k8sfake.NewClientset(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ate-system", Name: "k8s-credential-provider"}})
+	}
+	r.NamespacePolicy = kube.NewK8sNamespacePolicy(cs, "ate-system")
+	r.ProviderRestarter = kube.NewK8sDeploymentRestarter(cs)
+	r.CredentialProvider = types.NamespacedName{Namespace: "ate-system", Name: "k8s-credential-provider"}
+	return cs
+}
+
+func providerRestarts(cs *k8sfake.Clientset) int {
+	n := 0
+	for _, a := range cs.Actions() {
+		if a.Matches("patch", "deployments") {
+			n++
+		}
+	}
+	return n
+}
+
+func requirePolicyGrants(t *testing.T, r *MulticaRuntimeReconciler, atespace string, namespaces ...string) {
+	t.Helper()
+	got, err := r.NamespacePolicy.Allowed(context.Background(), atespace)
+	require.NoError(t, err)
+	require.Equal(t, namespaces, got)
+}
+
+func TestNamespacePolicyGrantedAndProviderRestartedOnce(t *testing.T) {
+	rt := testRuntime()
+	r, c := newTestReconciler(t, rt, testProfileCR("main"))
+	cs := withProviderPolicy(r, false)
+
+	reconcileOK(t, r, rt)
+	requirePolicyGrants(t, r, deriveAtespace("ws-demo-1"), testNamespace)
+	require.Equal(t, 1, providerRestarts(cs))
+	requireReady(t, c, rt, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending)
+
+	reconcileOK(t, r, rt)
+	require.Equal(t, 1, providerRestarts(cs), "an unchanged policy must not restart the provider")
+}
+
+func TestNamespacePolicySharedByRuntimes(t *testing.T) {
+	shared := func(name, atespace string) *multicavaxv1alpha1.MulticaRuntime {
+		return testRuntime(func(rt *multicavaxv1alpha1.MulticaRuntime) {
+			rt.Name, rt.UID, rt.Spec.Atespace = name, types.UID(name), atespace
+		})
+	}
+	a, b, other := shared("a", "shared"), shared("b", "shared"), shared("c", "other")
+	r, _ := newTestReconciler(t, a, b, other, testProfileCR("main"))
+	cs := withProviderPolicy(r, false)
+
+	reconcileOK(t, r, a)
+	reconcileOK(t, r, b)
+	require.Equal(t, 1, providerRestarts(cs), "a runtime sharing a granted atespace must not restart the provider")
+	reconcileOK(t, r, other)
+	require.Equal(t, 2, providerRestarts(cs))
+	requirePolicyGrants(t, r, "shared", testNamespace)
+	requirePolicyGrants(t, r, "other", testNamespace)
+}
+
+func TestNamespacePolicyFailures(t *testing.T) {
+	t.Run("grant denied", func(t *testing.T) {
+		rt := testRuntime()
+		r, c := newTestReconciler(t, rt, testProfileCR("main"))
+		cs := withProviderPolicy(r, false)
+		cs.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "k8s-credential-provider-namespace-policy", nil)
+		})
+		reconcileOK(t, r, rt)
+		require.Contains(t, requireReady(t, c, rt, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPolicyUnavailable).Message, "forbidden")
+		require.Zero(t, providerRestarts(cs))
+	})
+	t.Run("restart failed is retried", func(t *testing.T) {
+		rt := testRuntime()
+		r, c := newTestReconciler(t, rt, testProfileCR("main"))
+		cs := withProviderPolicy(r, true)
+		reconcileOK(t, r, rt)
+		require.Contains(t, requireReady(t, c, rt, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPolicyUnavailable).Message, "restarting the credential provider failed")
+
+		_, err := cs.AppsV1().Deployments("ate-system").Create(context.Background(),
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ate-system", Name: "k8s-credential-provider"}}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		cs.ClearActions()
+		reconcileOK(t, r, rt)
+		requireReady(t, c, rt, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending)
+		reconcileOK(t, r, rt)
+		require.Equal(t, 1, providerRestarts(cs), "the failed restart is retried once")
+	})
 }
 
 func requireOwner(t *testing.T, rt *multicavaxv1alpha1.MulticaRuntime, refs []metav1.OwnerReference) {

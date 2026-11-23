@@ -14,6 +14,7 @@ import (
 
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/testutil/pipenet"
+	"github.com/fayusohenson/multica-ax/internal/version"
 )
 
 func testConfig(serverURL string) config.Config {
@@ -147,6 +148,7 @@ func TestRegister(t *testing.T) {
 			require.Equal(t, "rt-123", id)
 			require.Equal(t, "rt-123", c.RuntimeID())
 			require.Equal(t, tc.wantDaemonID, fx.registerBody["daemon_id"])
+			require.Equal(t, version.MulticaCLI, fx.registerBody["cli_version"])
 			rt := fx.registerBody["runtimes"].([]any)[0].(map[string]any)
 			require.Equal(t, tc.provider, rt["type"])
 			require.Equal(t, "cloud", rt["runtime_mode"])

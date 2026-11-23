@@ -68,8 +68,8 @@ const (
 
 	defaultAttachAttempts = 3
 	defaultAttachBackoff  = time.Second
-	// defaultNewTaskStartWindow covers the agent server booting on a new task.
-	defaultNewTaskStartWindow = time.Minute
+	// defaultNewTaskStartWindow covers a cold worker pulling a large actor image on a new task's first boot.
+	defaultNewTaskStartWindow = 5 * time.Minute
 	// defaultResumeRetryBudget bounds waiting for room in a full worker pool.
 	defaultResumeRetryBudget = time.Minute
 	// defaultRecoveredTurnWait bounds the WaitIdle probe that decides whether a
@@ -139,8 +139,10 @@ type Orchestrator struct {
 	runsCtx    context.Context
 	cancelRuns context.CancelFunc
 
-	multicaEgressHost  string
-	multicaEgressPort  int32
+	multicaEgressHost string
+	multicaEgressPort int32
+	// runtimeKey scopes task names to this bridge's registered runtime.
+	runtimeKey         string
 	lastHeartbeatNanos atomic.Int64
 
 	// gatewaysEnsured maps a task name to the hash of the rules its gateway
@@ -260,6 +262,7 @@ func New(d Deps) *Orchestrator {
 		logger:              d.Logger,
 		multicaEgressHost:   multicaHost,
 		multicaEgressPort:   config.MulticaEgressPort(d.Cfg.Multica.ServerURL),
+		runtimeKey:          ax.RuntimeKey(d.Cfg.Multica.WorkspaceID, d.Cfg.Multica.BridgeName, d.Cfg.Multica.Provider),
 		submitAttempts:      defaultSubmitAttempts,
 		submitInterval:      defaultSubmitInterval,
 		submitWindow:        defaultSubmitWindow,
@@ -337,20 +340,20 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	if err != nil {
 		return err
 	}
-	taskName, _, err := taskNameFor(task)
+	taskName, _, err := taskNameFor(o.runtimeKey, task)
 	if err != nil {
 		return err
 	}
 	if err := validateRepoURL(task.RepoURL); err != nil {
 		return err
 	}
-	shape, envWarnings, err := taskShapeFor(live, profileName)
-	if err != nil {
-		return err
-	}
 	// A derivation error must fail the claim: an under-derived rule set would
 	// silently deny-all (or over-allow) the task.
 	rules, err := o.deriveGatewayRules(ctx, taskName, profileName, profile, binding, task.AgentID)
+	if err != nil {
+		return err
+	}
+	shape, envWarnings, err := taskShapeFor(live, profileName, rules)
 	if err != nil {
 		return err
 	}
@@ -463,7 +466,8 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	}
 	agentNotices = append(agentNotices, notices...)
 
-	if fresh && task.RepoURL != "" && !r.BootstrapDone {
+	// A quick-create run only files an issue, so it skips the clone.
+	if fresh && task.RepoURL != "" && !r.BootstrapDone && r.Kind != journal.RunKindQuickCreate {
 		if err := o.bootstrapWorkspace(ctx, &r, sess, task); err != nil {
 			if !isRemoteTermination(err) {
 				o.markFailed(ctx, r.ID)

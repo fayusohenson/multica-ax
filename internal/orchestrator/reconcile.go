@@ -108,11 +108,18 @@ func ignoreRemoteTermination(err error) error {
 // reconcileRun dispatches one leftover run. claimed and submitting runs can
 // never be retried after a restart, so they are settled before the crash
 // repair; for the other statuses a crash repair may itself finish the run.
+// A submitting or streaming run whose task Multica already ended is torn down
+// first, never reattached.
 func (o *Orchestrator) reconcileRun(ctx context.Context, r *journal.Run) error {
 	switch r.Status {
 	case statusClaimed:
 		return o.reconcileClaimed(ctx, r)
-	case statusSubmitting:
+	case statusSubmitting, statusStreaming:
+		if err := o.checkTaskStatus(ctx, r, nil); err != nil {
+			return ignoreRemoteTermination(err)
+		}
+	}
+	if r.Status == statusSubmitting {
 		return ignoreRemoteTermination(o.reconcileSubmitting(ctx, r))
 	}
 
@@ -333,9 +340,10 @@ func (o *Orchestrator) failWithCause(ctx context.Context, r *journal.Run, cause 
 	return cause
 }
 
-// finalizeRecovered finishes a resumed or crash-retried turn without the
+// finalizeRecovered finishes a recovered turn without the
 // task-scoped credential: chat artifacts degrade to notices, an issue is
-// completed without advancing its status, and a squad run fails because
+// completed without advancing its status, a quick-create run is completed
+// (Multica finds the created issue by origin), and a squad run fails because
 // neither its comment nor its evaluation endpoint deduplicates.
 func (o *Orchestrator) finalizeRecovered(ctx context.Context, r *journal.Run, task multicaclient.Task, sess provider.Session, turn *turnState) error {
 	output := turn.FinalText
@@ -366,7 +374,7 @@ func (o *Orchestrator) finalizeRecovered(ctx context.Context, r *journal.Run, ta
 // without re-streaming or replaying a non-idempotent surface write.
 func (o *Orchestrator) reconcileFinalizing(ctx context.Context, r *journal.Run) error {
 	switch r.Kind {
-	case journal.RunKindChat, journal.RunKindIssue:
+	case journal.RunKindChat, journal.RunKindIssue, journal.RunKindQuickCreate:
 		return o.completeReconciled(ctx, r)
 	case journal.RunKindSquad:
 		return o.failSquadAfterRestart(ctx, r)
@@ -375,10 +383,11 @@ func (o *Orchestrator) reconcileFinalizing(ctx context.Context, r *journal.Run) 
 	}
 }
 
-// completeReconciled completes a chat or issue run with its durable final
-// text (CompleteTask needs no task credential). A definitive refusal means the
-// previous process's completion already landed before its done mark, so the
-// run is finished rather than failed, and an issue skips the restart notice.
+// completeReconciled completes a chat, issue or quick-create run with its
+// durable final text (CompleteTask needs no task credential). A definitive
+// refusal means the previous process's completion already landed before its
+// done mark, so the run is finished rather than failed, and an issue skips the
+// restart notice.
 func (o *Orchestrator) completeReconciled(ctx context.Context, r *journal.Run) error {
 	kind := string(r.Kind)
 	fail := func() error {

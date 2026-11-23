@@ -49,7 +49,7 @@ const (
 	ateSystem                  = "ate-system"
 	defaultAtespace            = "multica-it"
 	defaultCredentialNamespace = "multica-system"
-	defaultAXNamespace         = "ax-system"
+	defaultAXNamespace         = "ax-it"
 	defaultEgressURL           = "https://httpbin.org/anything"
 	podIdentitySigner          = "podidentity.podcert.ate.dev/identity"
 	serviceDNSSigner           = "servicedns.podcert.ate.dev/identity"
@@ -61,12 +61,12 @@ const (
 // cluster is a live kind cluster with port-forwarded ax-server and router
 // endpoints.
 type cluster struct {
-	client              kubernetes.Interface
-	atespace            string
-	credentialNamespace string
-	fixtureImage        string
-	opencodeMockModelImage   string
-	egressURL           string
+	client                 kubernetes.Interface
+	atespace               string
+	credentialNamespace    string
+	fixtureImage           string
+	opencodeMockModelImage string
+	egressURL              string
 
 	// axEndpoint is ax-server's plaintext gRPC, port-forwarded to loopback.
 	axEndpoint string
@@ -103,12 +103,12 @@ func newCluster(t *testing.T) *cluster {
 	}
 
 	c := &cluster{
-		client:              client,
-		atespace:            envOr("INTEGRATION_ATESPACE", defaultAtespace),
-		credentialNamespace: envOr("INTEGRATION_CREDENTIAL_NAMESPACE", defaultCredentialNamespace),
-		fixtureImage:        stateImage(t, "INTEGRATION_FIXTURE_IMAGE", ".fixture-agent-image"),
-		opencodeMockModelImage:   stateImage(t, "INTEGRATION_OPENCODE_MOCK_MODEL_IMAGE", ".opencode-mock-model-image"),
-		egressURL:           envOr("INTEGRATION_EGRESS_URL", defaultEgressURL),
+		client:                 client,
+		atespace:               envOr("INTEGRATION_ATESPACE", defaultAtespace),
+		credentialNamespace:    envOr("INTEGRATION_CREDENTIAL_NAMESPACE", defaultCredentialNamespace),
+		fixtureImage:           stateImage(t, "INTEGRATION_FIXTURE_IMAGE", ".fixture-agent-image"),
+		opencodeMockModelImage: stateImage(t, "INTEGRATION_OPENCODE_MOCK_MODEL_IMAGE", ".opencode-mock-model-image"),
+		egressURL:              envOr("INTEGRATION_EGRESS_URL", defaultEgressURL),
 	}
 	c.ensureCredentialPolicy(t)
 

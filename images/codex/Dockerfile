@@ -6,12 +6,12 @@ FROM --platform=$BUILDPLATFORM golang:1.27@sha256:205c7636d74e0ffbe3d007162df7d7
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
-COPY cmd/ax-task-runner ./cmd/ax-task-runner
+COPY cmd/ax-runner ./cmd/ax-runner
 COPY cmd/multica-agent-server ./cmd/multica-agent-server
 COPY internal/agentapi ./internal/agentapi
 COPY internal/agentserver ./internal/agentserver
 RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
-    go build -trimpath -ldflags "-s -w" -o /ax-task-runner ./cmd/ax-task-runner \
+    go build -trimpath -ldflags "-s -w" -o /ax-runner ./cmd/ax-runner \
  && CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
     go build -trimpath -ldflags "-s -w" -o /multica-agent-server ./cmd/multica-agent-server
 
@@ -40,7 +40,7 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
 
 # The runner is PID 1 (probes on :80, supervision, signal forwarding); the
 # bridge sets the agent server as the task's command.
-COPY --from=go-build --chmod=0755 /ax-task-runner /usr/local/bin/ax-task-runner
+COPY --from=go-build --chmod=0755 /ax-runner /usr/local/bin/ax-runner
 COPY --from=go-build --chmod=0755 /multica-agent-server /usr/local/bin/multica-agent-server-bin
 COPY --chmod=0755 images/codex/multica-agent-server /usr/local/bin/multica-agent-server
 
@@ -54,4 +54,4 @@ ENV OPENAI_API_KEY=placeholder-injected-at-egress \
 
 # No CMD: the runner would parse it as flags. Binding :80 as UID 1000 relies on
 # the runtime allowing unprivileged low ports (ip_unprivileged_port_start=0).
-ENTRYPOINT ["/usr/local/bin/ax-task-runner"]
+ENTRYPOINT ["/usr/local/bin/ax-runner"]

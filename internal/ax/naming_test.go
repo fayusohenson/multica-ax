@@ -9,10 +9,10 @@ import (
 
 func TestTaskName(t *testing.T) {
 	t.Run("deterministic composition", func(t *testing.T) {
-		got, err := TaskName("issue", "acme-foo-12")
+		got, err := TaskName("rt1", "issue", "acme-foo-12")
 		require.NoError(t, err)
-		require.Equal(t, "multica-issue-acme-foo-12", got)
-		again, err := TaskName("issue", "acme-foo-12")
+		require.Equal(t, "multica-rt1-issue-acme-foo-12", got)
+		again, err := TaskName("rt1", "issue", "acme-foo-12")
 		require.NoError(t, err)
 		require.Equal(t, got, again)
 	})
@@ -33,23 +33,47 @@ func TestTaskName(t *testing.T) {
 			{name: "trailing dash", entityType: "issue-", entityID: "x"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := TaskName(tc.entityType, tc.entityID)
+				_, err := TaskName("rt1", tc.entityType, tc.entityID)
 				require.Error(t, err)
 			})
 		}
 	})
 
 	t.Run("over-length gets deterministic hash suffix", func(t *testing.T) {
-		got, err := TaskName("issue", strings.Repeat("a", 80))
+		got, err := TaskName("rt1", "issue", strings.Repeat("a", 80))
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(got), maxNameLength)
 		require.NoError(t, ValidateTaskName(got), "suffixed name must be a valid label")
-		require.Regexp(t, `^multica-issue-a+-[0-9a-f]{8}$`, got)
+		require.Regexp(t, `^multica-rt1-issue-a+-[0-9a-f]{8}$`, got)
 
-		other, err := TaskName("issue", strings.Repeat("a", 80)+"b")
+		other, err := TaskName("rt1", "issue", strings.Repeat("a", 80)+"b")
 		require.NoError(t, err)
 		require.NotEqual(t, got, other)
 	})
+}
+
+// Two runtimes on one workspace get distinct names for the same issue, and a
+// runtime's names are stable; a UUID issue ID still fits without hashing.
+func TestTaskNameRuntimeKey(t *testing.T) {
+	const issue = "0b6f3c2e-8d4a-4f5e-9a1b-2c3d4e5f6a7b"
+	a := RuntimeKey("ws-1", "Multica AX", "multica_ax")
+	require.Equal(t, a, RuntimeKey("ws-1", "Multica AX", "multica_ax"), "stable across restarts")
+	for _, other := range []string{
+		RuntimeKey("ws-1", "Second", "multica_ax"),
+		RuntimeKey("ws-1", "Multica AX", "other"),
+		RuntimeKey("ws-2", "Multica AX", "multica_ax"),
+	} {
+		require.NotEqual(t, a, other)
+		x, err := TaskName(a, "issue", issue)
+		require.NoError(t, err)
+		y, err := TaskName(other, "issue", issue)
+		require.NoError(t, err)
+		require.NotEqual(t, x, y)
+	}
+	name, err := TaskName(a, "issue", issue)
+	require.NoError(t, err)
+	require.Equal(t, "multica-"+a+"-issue-"+issue, name)
+	require.NoError(t, ValidateTaskName(name))
 }
 
 func TestValidateTaskName(t *testing.T) {

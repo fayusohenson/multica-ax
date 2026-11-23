@@ -26,10 +26,6 @@ const defaultIdleWatchThreshold = 2 * time.Minute
 // stream that closed while the turn was still running; a new event resets it.
 const maxStreamReconnects = 3
 
-// crashRetrySeqShift offsets a crash retry's transcript seqs past the crashed
-// session's while staying within int32; at most one retry runs.
-const crashRetrySeqShift = 30
-
 // errStreamRecovered reports that a silent stream's turn was recovered from
 // session history and durably committed as finalizing.
 var errStreamRecovered = errors.New("orchestrator: stream recovered from session history")
@@ -350,8 +346,7 @@ func (o *Orchestrator) probeIdleStream(ctx context.Context, r *journal.Run, sess
 
 // postEventTranscript posts one event as a Multica transcript message, with
 // bounded retries. The idempotency key is the task, provider session and
-// durable event ID, so a replay or retry never duplicates a message and a
-// crash retry's fresh session, which restarts its numbering, never collides.
+// durable event ID, so a replay or retry never duplicates a message.
 func (o *Orchestrator) postEventTranscript(ctx context.Context, r *journal.Run, ev provider.Event, msgType string) error {
 	msg := multicaclient.TranscriptMessage{
 		Type:           msgType,
@@ -374,10 +369,9 @@ func (o *Orchestrator) postEventTranscript(ctx context.Context, r *journal.Run, 
 		msg.Content = ""
 		msg.Output = ev.Text
 	}
-	// The daemon requires a seq; the durable event sequence keeps order, and
-	// the crash-retry offset orders a retry's restarted numbering last.
+	// The daemon requires a seq; the durable event sequence keeps order.
 	if seq, ok := parseEventSeq(ev.ID); ok {
-		msg.Seq = int(seq) + r.CrashRetries<<crashRetrySeqShift
+		msg.Seq = int(seq)
 	}
 
 	task := runTask(r)

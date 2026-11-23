@@ -42,8 +42,8 @@ ENV MISE_DATA_DIR=/home/agent/.local/share/mise \
     PATH="/home/agent/.local/share/mise/shims:${PATH}"
 
 RUN useradd --uid 1000 --user-group --create-home --home-dir /home/agent --shell /usr/sbin/nologin agent \
- && mkdir -p /workspace /var/lib/ax /etc/gitconfig.d /opt/multica/skills \
- && chown agent:agent /workspace /var/lib/ax \
+ && mkdir -p /workspace /var/lib/ax /ax /opt/multica/skills \
+ && chown agent:agent /workspace /var/lib/ax /ax \
  && chmod 0700 /var/lib/ax
 WORKDIR /workspace
 
@@ -97,6 +97,5 @@ RUN mise install \
 # the harness writes both into its native config.
 COPY skills/ /opt/multica/skills/
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
-COPY --chmod=0644 00-multica-git.ini /etc/gitconfig.d/00-multica-git.ini
 
 ENTRYPOINT ["/entrypoint.sh"]

@@ -119,6 +119,9 @@ const (
 	// Secret, ServiceAccount, Role or RoleBinding) the MulticaRuntime does not
 	// manage. If it lost its app.kubernetes.io/managed-by label, re-add it.
 	ReasonWorkerConflict = "WorkerConflict"
+	// ReasonPolicyUnavailable reports a failed grant in the credential
+	// provider's namespace policy, or a failed provider restart after one.
+	ReasonPolicyUnavailable = "PolicyUnavailable"
 )
 
 // RuntimeIDConfigMapKey is the runtime ID ConfigMap's data key.

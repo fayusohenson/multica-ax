@@ -1,7 +1,8 @@
 // Package fixture is a scripted agentserver.Harness for the kind integration
 // suite; it never calls a model. Every turn answers with Reply, except an
 // EgressPrefix prompt, which makes one outbound request from inside the
-// sandbox so the suite can exercise the egress gateway. Configure records the
+// sandbox so the suite can exercise the egress gateway, and a prompt holding
+// ExitMarker, which exits the agent server mid-turn. Configure records the
 // RunConfig at ConfigFile so the suite can assert what the bridge sent.
 package fixture
 
@@ -33,6 +34,9 @@ const (
 	// EgressPrefix starts a prompt whose remainder is an EgressRequest. The
 	// turn's reply is the JSON-encoded EgressResult.
 	EgressPrefix = "fixture:egress "
+	// ExitMarker anywhere in a prompt makes the agent server exit with
+	// status 1 before the turn answers.
+	ExitMarker = "fixture:exit"
 
 	defaultEgressHeader = "X-Egress-Test"
 	// egressPlaceholder is the header value the gateway must replace.
@@ -91,6 +95,9 @@ func (Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunConf
 
 // Run implements agentserver.Harness.
 func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi.Event)) (string, error) {
+	if strings.Contains(t.Prompt, ExitMarker) {
+		os.Exit(1)
+	}
 	text := Reply
 	if raw, ok := strings.CutPrefix(t.Prompt, EgressPrefix); ok {
 		var req EgressRequest

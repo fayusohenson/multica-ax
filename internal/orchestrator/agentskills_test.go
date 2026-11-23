@@ -210,6 +210,18 @@ func TestMaterializeAgentConfig_PassesAgentConfig(t *testing.T) {
 	}
 }
 
+func TestMaterializeAgentConfig_PassesWebTools(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecAX())
+	p := mcpProfile()
+	p.WebTools = config.WebToolsOff
+
+	_, err := orch.materializeAgentConfig(context.Background(), materializeTask(), h.prov.sess, p)
+	require.NoError(t, err)
+	cfg, _ := materializedConfig(t, h.prov.sess)
+	require.Equal(t, config.WebToolsOff, cfg.WebTools)
+}
+
 func TestAgentMCPServers(t *testing.T) {
 	p := testConfig().Profiles["default"]
 

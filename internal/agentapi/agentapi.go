@@ -52,7 +52,13 @@ type RunConfig struct {
 	// Settings is a harness-native config fragment merged over the harness's
 	// defaults; its format depends on the harness.
 	Settings json.RawMessage `json:"settings,omitempty"`
+	// WebTools is WebToolsOff to turn off the harness's built-in URL-fetch
+	// and web-search tools; empty keeps them. Settings may still override.
+	WebTools string `json:"web_tools,omitempty"`
 }
+
+// WebToolsOff is the RunConfig.WebTools value that turns built-in web tools off.
+const WebToolsOff = "off"
 
 // MCPServer is one MCP server.
 type MCPServer struct {

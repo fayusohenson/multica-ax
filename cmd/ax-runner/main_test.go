@@ -54,7 +54,7 @@ func TestBuildConfig(t *testing.T) {
 	require.Zero(t, cfg.MetadataPort)
 }
 
-func TestBuildConfigCommand(t *testing.T) {
+func TestPrepareTask(t *testing.T) {
 	for _, tc := range []struct {
 		name, task string
 		want       []string
@@ -68,22 +68,25 @@ func TestBuildConfigCommand(t *testing.T) {
 			t.Setenv("AX_TASK_YAML", tc.task)
 			cfg, err := buildConfig(flags{})
 			require.NoError(t, err)
-			require.Equal(t, tc.want, cfg.Task.GetSpec().GetCommands())
+			got, err := cfg.PrepareTask(cfg.Task, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.GetSpec().GetCommands())
 		})
 	}
 }
 
-func TestBuildConfigPullsWithoutATask(t *testing.T) {
+func TestBuildConfigAwaitsPushWithoutATask(t *testing.T) {
 	t.Setenv("AX_TASK_YAML", "")
 	cfg, err := buildConfig(flags{})
 	require.NoError(t, err)
-	require.True(t, cfg.PullMode, "ax-server delivers the command and env over the pull protocol")
+	require.True(t, cfg.AwaitPush, "ax-server pushes the task to the probe port")
 	require.Nil(t, cfg.Task)
+	require.NotNil(t, cfg.PrepareTask, "a pushed task gets the default command too")
 
 	t.Setenv("AX_TASK_YAML", taskYAML)
 	cfg, err = buildConfig(flags{})
 	require.NoError(t, err)
-	require.False(t, cfg.PullMode)
+	require.False(t, cfg.AwaitPush)
 }
 
 func TestBuildConfigInvalidYAML(t *testing.T) {

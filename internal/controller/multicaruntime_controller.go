@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,6 +31,7 @@ import (
 
 	multicavaxv1alpha1 "github.com/fayusohenson/multica-ax/api/v1alpha1"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 )
 
@@ -64,6 +67,15 @@ type MulticaRuntimeReconciler struct {
 	DefaultTaskImage string
 	// NewRuntimeAPI returns a Multica client for a server URL and user token.
 	NewRuntimeAPI func(serverURL, token string) RuntimeAPI
+
+	// NamespacePolicy is the credential provider's policy; nil skips it.
+	NamespacePolicy kube.NamespacePolicy
+	// ProviderRestarter restarts CredentialProvider, the provider Deployment.
+	ProviderRestarter  kube.DeploymentRestarter
+	CredentialProvider types.NamespacedName
+	// shortcut: in memory, so a restart that failed before the operator
+	// restarted is not retried; persist it on the provider if that matters.
+	providerRestartPending atomic.Bool
 }
 
 func (r *MulticaRuntimeReconciler) defaults() imageDefaults {
@@ -94,6 +106,8 @@ const secretResync = time.Minute
 // grant verbs it holds.
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
+// The credential provider's Deployment lives in a configurable namespace, so
+// the Role that restarts it is hand-maintained in the chart's rbac.yaml.
 
 // Reconcile drives the worker toward the MulticaRuntime's desired state.
 // Input errors update the Ready condition without modifying a running worker.
@@ -141,6 +155,10 @@ func (r *MulticaRuntimeReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 	if len(adopted.Conflicts) > 0 {
 		msg += "; bindings left out because an older binding binds the same agent: " + strings.Join(adopted.Conflicts, ", ")
+	}
+	if err := r.ensureNamespacePolicy(ctx, runtimeAtespace(&rt), credentialNamespace(class, &rt)); err != nil {
+		status, reason, msg = metav1.ConditionFalse, multicavaxv1alpha1.ReasonPolicyUnavailable, msg+"; "+err.Error()
+		res.RequeueAfter = registrationPoll
 	}
 	err = r.ensureRuntimeIDConfigMap(ctx, &rt)
 	if cerr, ok := errors.AsType[*conditionError](err); ok {
@@ -193,6 +211,35 @@ func wireVisibility(v multicavaxv1alpha1.Visibility) string {
 		return "private"
 	}
 	return "public"
+}
+
+// ensureNamespacePolicy lets atespace's tasks read credentials from namespace
+// and restarts the credential provider, which reads its policy only at
+// startup, once after the policy changes.
+func (r *MulticaRuntimeReconciler) ensureNamespacePolicy(ctx context.Context, atespace, namespace string) error {
+	if r.NamespacePolicy == nil {
+		return nil
+	}
+	allowed, err := r.NamespacePolicy.Allowed(ctx, atespace)
+	if err != nil && !errors.Is(err, kube.ErrNotFound) {
+		return fmt.Errorf("read the credential provider's namespace policy: %w", err)
+	}
+	if !slices.Contains(allowed, namespace) {
+		if err := r.NamespacePolicy.EnsureAllowed(ctx, atespace, namespace); err != nil {
+			return fmt.Errorf("grant atespace %q namespace %q in the credential provider's namespace policy: %w", atespace, namespace, err)
+		}
+		r.providerRestartPending.Store(true)
+	}
+	if !r.providerRestartPending.Load() {
+		return nil
+	}
+	p := r.CredentialProvider
+	if err := r.ProviderRestarter.RestartDeployment(ctx, p.Namespace, p.Name); err != nil {
+		return fmt.Errorf("namespace policy granted, but restarting the credential provider failed: %w", err)
+	}
+	r.providerRestartPending.Store(false)
+	ctrl.LoggerFrom(ctx).Info("credential provider restarted for its namespace policy", "deployment", p.String())
+	return nil
 }
 
 // ensureRuntimeIDConfigMap publishes status.runtimeID in the ConfigMap

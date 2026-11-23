@@ -58,6 +58,7 @@ func (o *Orchestrator) materializeAgentConfig(ctx context.Context, task multicac
 		MCPServers: make(map[string]provider.MCPServer, len(servers)),
 		SkillDirs:  []string{path.Join(workspaceDir, skillDir), bakedSkillsDir},
 		Settings:   p.AgentConfig,
+		WebTools:   p.WebTools,
 	}
 	for name, entry := range servers {
 		cfg.MCPServers[name] = provider.MCPServer{

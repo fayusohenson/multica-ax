@@ -416,3 +416,15 @@ func TestRenderWorkerRejectsInvalidHarness(t *testing.T) {
 		})
 	}
 }
+
+func TestProfileDebug(t *testing.T) {
+	require.False(t, configProfileFromCR(testProfileCR("main")).Debug)
+	debug := configProfileFromCR(testProfileCR("main", func(p *multicavaxv1alpha1.MulticaProfile) { p.Spec.Debug = true }))
+	require.True(t, debug.Debug)
+}
+
+func TestProfileWebTools(t *testing.T) {
+	require.Empty(t, configProfileFromCR(testProfileCR("main")).WebTools, "unset keeps the worker's default")
+	off := configProfileFromCR(testProfileCR("main", func(p *multicavaxv1alpha1.MulticaProfile) { p.Spec.WebTools = multicavaxv1alpha1.WebToolsOff }))
+	require.Equal(t, config.WebToolsOff, off.WebTools)
+}

@@ -20,10 +20,11 @@ type key struct{ atespace, name string }
 // fakeTask is what the server's store keeps, plus the lifecycle state the fake
 // synthesizes in place of the live actor overlay.
 type fakeTask struct {
-	meta   *v1alpha1.ObjectMeta
-	spec   *v1alpha1.TaskSpec
-	state  v1alpha1.TaskState
-	detail *v1alpha1.TaskStatusDetail
+	meta  *v1alpha1.ObjectMeta
+	spec  *v1alpha1.TaskSpec
+	state v1alpha1.TaskState
+	// failReason is the Ready reason of a FAILED task.
+	failReason string
 }
 
 // FakeClient is an in-memory ax.Client mirroring the pinned ax-server's error
@@ -80,8 +81,9 @@ func (f *FakeClient) SetSuspendingNext(n int) {
 	f.suspendingNext = n
 }
 
-// CrashTask marks the task FAILED with reason SANDBOX_CRASHED, as the server
-// reports a crashed actor. The task then refuses ResumeTask and SuspendTask.
+// CrashTask marks the task FAILED with Ready reason SandboxCrashed, as the
+// server reports a crashed actor. The task then refuses ResumeTask and
+// SuspendTask.
 func (f *FakeClient) CrashTask(_ context.Context, atespace, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -91,10 +93,7 @@ func (f *FakeClient) CrashTask(_ context.Context, atespace, name string) error {
 		return notFound("task", atespace, name)
 	}
 	t.state = v1alpha1.TaskState_TASK_STATE_FAILED
-	t.detail = &v1alpha1.TaskStatusDetail{
-		Reason: v1alpha1.TaskStatusReason_TASK_STATUS_REASON_SANDBOX_CRASHED,
-		Detail: "The task's sandbox crashed",
-	}
+	t.failReason = v1alpha1.ReasonSandboxCrashed
 	return nil
 }
 
@@ -110,8 +109,9 @@ func (f *FakeClient) SetTaskState(_ context.Context, atespace, name string, stat
 	return nil
 }
 
-// FailProvisioning marks the task FAILED with PROVISIONING_FAILED, as the
-// server does when a resume finds no room; it stays resumable.
+// FailProvisioning marks the task FAILED without an outcome and with Ready
+// reason ActorResumeFailed, as the server does when a resume finds no room;
+// it stays resumable.
 func (f *FakeClient) FailProvisioning(_ context.Context, atespace, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -120,7 +120,7 @@ func (f *FakeClient) FailProvisioning(_ context.Context, atespace, name string) 
 		return notFound("task", atespace, name)
 	}
 	t.state = v1alpha1.TaskState_TASK_STATE_FAILED
-	t.detail = &v1alpha1.TaskStatusDetail{Reason: v1alpha1.TaskStatusReason_TASK_STATUS_REASON_PROVISIONING_FAILED}
+	t.failReason = v1alpha1.ReasonActorResumeFailed
 	return nil
 }
 
@@ -233,7 +233,7 @@ func (f *FakeClient) ResumeTask(ctx context.Context, atespace, name string) (*v1
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t.state = v1alpha1.TaskState_TASK_STATE_WORKING
-	t.detail = nil
+	t.failReason = ""
 	return t.render(), nil
 }
 
@@ -276,7 +276,7 @@ func (f *FakeClient) SuspendTask(_ context.Context, atespace, name string) (*v1a
 		return t.render(), nil
 	}
 	t.state = v1alpha1.TaskState_TASK_STATE_SUSPENDED
-	t.detail = nil
+	t.failReason = ""
 	return t.render(), nil
 }
 
@@ -374,15 +374,14 @@ func (t *fakeTask) render() *v1alpha1.Task {
 	case v1alpha1.TaskState_TASK_STATE_SUSPENDING:
 		reason, message = v1alpha1.ReasonSuspending, "Actor is suspending"
 	case v1alpha1.TaskState_TASK_STATE_FAILED:
-		reason, message = v1alpha1.ReasonFailed, "Actor is failed"
+		reason, message = t.failReason, "Actor is failed"
 	}
 	return &v1alpha1.Task{
 		Metadata: proto.Clone(t.meta).(*v1alpha1.ObjectMeta),
 		Spec:     proto.Clone(t.spec).(*v1alpha1.TaskSpec),
 		Status: &v1alpha1.TaskStatus{
-			State:        t.state,
-			StatusDetail: t.detail,
-			Attempt:      1,
+			State:   t.state,
+			Attempt: 1,
 			Conditions: []*v1alpha1.Condition{{
 				Type:    v1alpha1.ConditionReady,
 				Status:  condStatus,
@@ -393,14 +392,14 @@ func (t *fakeTask) render() *v1alpha1.Task {
 	}
 }
 
-// executionTerminal mirrors the server's lifecycle.IsExecutionTerminal: a
-// FAILED task is terminal unless the failure happened during provisioning.
+// executionTerminal mirrors which tasks ax-server and Substrate refuse to
+// resume: a FAILED task is terminal unless provisioning or resuming it failed.
 func (t *fakeTask) executionTerminal() bool {
 	switch t.state {
 	case v1alpha1.TaskState_TASK_STATE_COMPLETED, v1alpha1.TaskState_TASK_STATE_CANCELLED:
 		return true
 	case v1alpha1.TaskState_TASK_STATE_FAILED:
-		return t.detail.GetReason() != v1alpha1.TaskStatusReason_TASK_STATUS_REASON_PROVISIONING_FAILED
+		return t.failReason != v1alpha1.ReasonActorResumeFailed
 	default:
 		return false
 	}

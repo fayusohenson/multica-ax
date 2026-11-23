@@ -270,3 +270,78 @@ func probeEventReplay(t *testing.T, rf *runFixture) {
 		t.Fatalf("event replay probe timed out: %v", ctx.Err())
 	}
 }
+
+// keepWorking drops task suspends, so a failed run leaves its task WORKING.
+type keepWorking struct{ ax.Client }
+
+func (keepWorking) SuspendTask(context.Context, string, string) (*v1alpha1.Task, error) {
+	return nil, nil
+}
+
+// TestAgentServerExitRecovers exits the agent server mid-run, then runs the
+// issue again: after a normal suspend (the cold resume restarts the agent
+// server), and with the task left WORKING (the bridge suspends and resumes
+// it). Either way the task and its disk are kept.
+func TestAgentServerExitRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		leftWorking bool
+	}{{"suspended", false}, {"left working", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rf := startRun(t, fixtureTaskImage, "fixture", fixtureProfile(), "agent-exit")
+			m := rf.multicaServer
+
+			first := rf.task
+			first.TriggerCommentContent = fixture.ExitMarker
+			if err := rf.multica.StartTask(rf.ctx, first); err != nil {
+				t.Fatalf("StartTask: %v", err)
+			}
+			var client ax.Client = rf.ax
+			want := "SUSPENDED"
+			if tc.leftWorking {
+				client, want = keepWorking{rf.ax}, "WORKING"
+			}
+			orch := orchestrator.New(orchestrator.Deps{
+				Store:       rf.store,
+				Multica:     rf.multica,
+				AX:          client,
+				Credentials: kube.NewK8sCredentials(rf.cluster.client),
+				ProviderFor: rf.providerFor,
+				Cfg:         rf.cfg,
+			})
+			if err := orch.HandleTask(rf.ctx, first); err == nil {
+				t.Fatal("HandleTask succeeded although the agent server exited mid-turn")
+			}
+			waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, want, 60*time.Second)
+			before, err := rf.ax.GetTask(rf.ctx, rf.cfg.AX.Atespace, rf.taskName)
+			if err != nil {
+				t.Fatalf("GetTask: %v", err)
+			}
+			exitedSession := rf.run(t).ProviderSessionID
+
+			second := rf.task
+			second.RunID, second.TaskID = second.RunID+"-2", second.TaskID+"-2"
+			if err := rf.multica.StartTask(rf.ctx, second); err != nil {
+				t.Fatalf("StartTask: %v", err)
+			}
+			if err := rf.orch.HandleTask(rf.ctx, second); err != nil {
+				t.Fatalf("second HandleTask: %v (multica calls: %s)", err, m.summary())
+			}
+			run, err := rf.store.Run(rf.ctx, second.RunID)
+			if err != nil || run.Status != "done" {
+				t.Fatalf("second run status = %q (err %v), want done (multica calls: %s)", run.Status, err, m.summary())
+			}
+			if exitedSession == "" || run.ProviderSessionID != exitedSession {
+				t.Fatalf("second run session = %q, want the restarted agent server to keep %q", run.ProviderSessionID, exitedSession)
+			}
+			after, err := rf.ax.GetTask(rf.ctx, rf.cfg.AX.Atespace, rf.taskName)
+			if err != nil {
+				t.Fatalf("GetTask: %v", err)
+			}
+			if after.GetMetadata().GetUid() != before.GetMetadata().GetUid() {
+				t.Fatal("the task was recreated; want it restarted with its disk")
+			}
+			waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, "SUSPENDED", 60*time.Second)
+		})
+	}
+}

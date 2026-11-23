@@ -38,9 +38,10 @@ const (
 
 // Task kinds. They alias the journal's run kinds so the two cannot drift.
 const (
-	KindIssue = journal.RunKindIssue
-	KindChat  = journal.RunKindChat
-	KindSquad = journal.RunKindSquad
+	KindIssue       = journal.RunKindIssue
+	KindChat        = journal.RunKindChat
+	KindSquad       = journal.RunKindSquad
+	KindQuickCreate = journal.RunKindQuickCreate
 )
 
 // Task is one claimed run.
@@ -51,7 +52,7 @@ type Task struct {
 	WorkspaceID string
 	AgentID     string
 
-	// Kind is KindIssue, KindChat or KindSquad.
+	// Kind is KindIssue, KindChat, KindSquad or KindQuickCreate.
 	Kind string
 
 	IssueID         string
@@ -92,6 +93,21 @@ type Task struct {
 	HandoffNote       string
 
 	IsLeaderTask bool
+
+	// Quick-create fields. Such a claim has no issue or chat session; the
+	// agent creates the issue itself.
+	QuickCreatePrompt        string
+	QuickCreatePriority      string
+	QuickCreateDueDate       string
+	QuickCreateAttachmentIDs []string
+	QuickCreateSourceContext json.RawMessage
+	ProjectID                string
+	ProjectTitle             string
+	ParentIssueID            string
+	ParentIssueIdentifier    string
+	// SquadID is the squad picked in the quick-create modal; the claimed agent
+	// is its leader.
+	SquadID string
 }
 
 // Comment is one comment folded into a claim.
@@ -314,6 +330,17 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 
 		HandoffNote string `json:"handoff_note"`
 
+		QuickCreatePrompt        string          `json:"quick_create_prompt"`
+		QuickCreatePriority      string          `json:"quick_create_priority"`
+		QuickCreateDueDate       string          `json:"quick_create_due_date"`
+		QuickCreateAttachmentIDs []string        `json:"quick_create_attachment_ids"`
+		QuickCreateSourceContext json.RawMessage `json:"quick_create_source_context"`
+		ProjectID                string          `json:"project_id"`
+		ProjectTitle             string          `json:"project_title"`
+		ParentIssueID            string          `json:"parent_issue_id"`
+		ParentIssueIdentifier    string          `json:"parent_issue_identifier"`
+		SquadID                  string          `json:"squad_id"`
+
 		Repos []struct {
 			URL string `json:"url"`
 		} `json:"repos"`
@@ -340,6 +367,17 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 		TriggerCommentContent: p.TriggerCommentContent,
 		TriggerAuthorName:     p.TriggerAuthorName,
 		HandoffNote:           p.HandoffNote,
+
+		QuickCreatePrompt:        p.QuickCreatePrompt,
+		QuickCreatePriority:      p.QuickCreatePriority,
+		QuickCreateDueDate:       p.QuickCreateDueDate,
+		QuickCreateAttachmentIDs: p.QuickCreateAttachmentIDs,
+		QuickCreateSourceContext: normalizeJSONConfig(p.QuickCreateSourceContext),
+		ProjectID:                p.ProjectID,
+		ProjectTitle:             p.ProjectTitle,
+		ParentIssueID:            p.ParentIssueID,
+		ParentIssueIdentifier:    p.ParentIssueIdentifier,
+		SquadID:                  p.SquadID,
 	}
 	if t.TaskID == "" {
 		// Payloads without task_id route task calls by the run ID.
@@ -376,6 +414,11 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 				"declare credentials as egress rules in the agent binding", errClaimRejected, a.ID)
 		}
 	}
+	if t.Kind == KindQuickCreate {
+		if err := validateQuickCreate(t); err != nil {
+			return t, fmt.Errorf("%w: %w", errClaimRejected, err)
+		}
+	}
 	// Reject a malformed task token before it reaches the server or a Secret.
 	if !strings.HasPrefix(p.AuthToken, "mat_") {
 		return t, fmt.Errorf("%w: auth_token is not a task token", errClaimRejected)
@@ -395,6 +438,8 @@ func normalizeJSONConfig(raw json.RawMessage) json.RawMessage {
 
 func taskKind(t Task) string {
 	switch {
+	case t.QuickCreatePrompt != "":
+		return KindQuickCreate
 	case t.IsLeaderTask:
 		return KindSquad
 	case t.ChatSessionID != "":
@@ -441,6 +486,9 @@ func branchName(identifier, title string) string {
 // ComposePrompt builds the agent prompt for a claimed task: a subset of the
 // upstream prompt, plus the leader bridge note for squad tasks.
 func ComposePrompt(t Task) string {
+	if t.Kind == KindQuickCreate {
+		return composeQuickCreatePrompt(t)
+	}
 	var b strings.Builder
 	switch t.Kind {
 	case KindSquad:
@@ -451,7 +499,7 @@ func ComposePrompt(t Task) string {
 		b.WriteString("Complete the following Multica issue. Return a final summary including code changes, tests and branch/PR links when available.\n")
 	}
 	if t.RunID != "" {
-		b.WriteString("\nRun: " + t.RunID + "\n")
+		b.WriteString("\nMultica task ID (not an issue ID): " + t.RunID + "\n")
 	}
 	// Attachment names are deliberately not listed: the orchestrator adds a
 	// sanitized attachment block.
@@ -460,6 +508,9 @@ func ComposePrompt(t Task) string {
 	}
 	if t.IssueIdentifier != "" {
 		b.WriteString("\nIssue: " + t.IssueIdentifier + "\n")
+	}
+	if t.IssueID != "" {
+		b.WriteString("Issue ID: " + t.IssueID + "\n")
 	}
 	if t.IssueTitle != "" {
 		b.WriteString(t.IssueTitle + "\n")

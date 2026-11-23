@@ -23,8 +23,11 @@ Design and security model: [`docs/architecture.md`](docs/architecture.md).
     --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client,spiffe://cluster.local/ns/multica-system/sa/multica-ax
   ```
 
-- AX: `ax install --server-image <image@sha256:...> --default-task-image <image@sha256:...>`
-  (images from an AX checkout: `make images`).
+  Worker limits must exceed the task resources.
+- AX at `775f5ad` (`AX_REF` in `.mise/tasks/kind-up`):
+  `ax install --server-image <image@sha256:...>` (`make images` in that checkout).
+  Actor images must match the multica-ax release. Without `ax install`, grant the
+  ax-server ServiceAccount a Substrate bootstrap owner.
 - A Multica workspace ID, a user token (PAT) and the `multica` CLI.
 - A digest-pinned actor image per harness: `ghcr.io/fayusohenson/multica-ax-actor-{opencode,claude-code,codex}`.
 
@@ -49,7 +52,7 @@ Design and security model: [`docs/architecture.md`](docs/architecture.md).
      --set config.ax.server_endpoint=ax-server.ax-system:8080 \
      --set config.ax.atespace=<atespace> \
      --set config.ax.task_image=ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:<digest> \
-     --set config.atenet.router_endpoint=<router-url>
+     --set config.atenet.router_endpoint=https://atenet-router.ate-system.svc:8444
    ```
 
 3. Provision and register. `setup` creates placeholder credential Secrets, grants the
@@ -157,12 +160,13 @@ documents every field.
 - Token, password and Postgres DSN Secrets are read from the runtime's namespace;
   credential Secrets from the class's `credentialNamespace` (default: the runtime's).
   Every namespace with a runtime of a class shares its credential namespace.
+- The operator grants each atespace its credential namespace in the credential
+  provider's policy and restarts the provider (`credentialProvider.*`, default
+  `ate-system/k8s-credential-provider`). Grants outlive their runtime.
 - The operator does not run `setup`. Per runtime, add
   `spiffe://cluster.local/ns/<ns>/sa/multica-ax-<runtime>` to the router's
-  `--ingress-allowed-spiffe-ids`; add `{atespace: <atespace>, allowedNamespaces: [<ns>]}`
-  to `policies` in ConfigMap `ate-system/k8s-credential-provider-namespace-policy`, then
-  `kubectl -n ate-system rollout restart deployment/k8s-credential-provider`; and create
-  the credential Secrets its profiles and bindings name.
+  `--ingress-allowed-spiffe-ids`, and create the credential Secrets its profiles and
+  bindings name.
 
 ## Operation
 
@@ -170,10 +174,13 @@ documents every field.
   `visibility`; `status.runtimeID` reports it. Other reasons: `Pending`, `RemoteError`,
   `InvalidSpec`, `ClassUnavailable`, `SecretUnavailable`, `ProfileUnavailable`,
   `AgentUnavailable` (agent ID source missing), `AgentUnresolved` (empty),
-  `AgentConflict`, `ConfigMapConflict` and `WorkerConflict` (a same-named object the
-  runtime does not manage).
+  `AgentConflict`, `ConfigMapConflict`, `WorkerConflict` (a same-named object the
+  runtime does not manage) and `PolicyUnavailable` (policy grant or provider restart
+  failed).
 - `setup --check` verifies AX, credential Secrets, the namespace policy and workspace
   access. Restart the credential provider after changing its policy.
+- "Create with agent" needs the bundled `multica` CLI; a custom `task_image` must ship
+  the same or newer.
 - Limitations: https-only egress (no SSH git remotes); one bridge per journal; run
   history is never pruned.
 

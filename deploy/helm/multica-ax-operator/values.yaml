@@ -24,6 +24,13 @@ defaults:
   bridgeImage: ""
   taskImage: ""
 
+# The k8s.io credential provider. The operator grants each runtime's atespace
+# its credential namespace in the provider's namespace policy and restarts the
+# provider Deployment after a change.
+credentialProvider:
+  namespace: ate-system
+  deployment: k8s-credential-provider
+
 # "0" disables the metrics endpoint.
 metricsBindAddress: ":8080"
 healthProbeBindAddress: ":8081"

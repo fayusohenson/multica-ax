@@ -286,6 +286,17 @@ func TestDeriveGatewayRulesDeveloperPresetIsDefault(t *testing.T) {
 	for _, host := range developerPresetHosts() {
 		require.True(t, pass[host], "preset host %q must be reachable", host)
 	}
+	// Hosts each ecosystem's tool contacts; Substrate matches hostnames exactly.
+	for ecosystem, hosts := range map[string][]string{
+		"cargo": {"index.crates.io", "static.crates.io"},
+		"npm":   {"registry.npmjs.org"},
+		"pip":   {"pypi.org", "files.pythonhosted.org"},
+		"go":    {"proxy.golang.org", "sum.golang.org"},
+	} {
+		for _, host := range hosts {
+			require.True(t, pass[host], "%s needs %q", ecosystem, host)
+		}
+	}
 	_, header, _, uri := ruleFields(ruleFor(t, rules, "api.anthropic.com"))
 	require.Equal(t, "x-api-key", header)
 	require.Equal(t, "ate-secret://k8s.io/default/c/m/k", uri)

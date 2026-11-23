@@ -162,6 +162,15 @@ func deriveAtespace(workspaceID string) string {
 	return base + suffix
 }
 
+// runtimeAtespace is spec.atespace, or else derived from the recorded
+// workspace ID.
+func runtimeAtespace(rt *multicavaxv1alpha1.MulticaRuntime) string {
+	if rt.Spec.Atespace != "" {
+		return rt.Spec.Atespace
+	}
+	return deriveAtespace(rt.Status.WorkspaceID)
+}
+
 // credentialNamespace is the namespace of the worker's egress credentials.
 func credentialNamespace(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1alpha1.MulticaRuntime) string {
 	return cmp.Or(class.Spec.CredentialNamespace, rt.Namespace)
@@ -202,15 +211,11 @@ func taskLimits(tasks multicavaxv1alpha1.TasksSpec) (memoryMB, cpuMillis int64, 
 // when set so the worker's own defaults apply.
 func renderEnv(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1alpha1.MulticaRuntime, taskImage string) ([]corev1.EnvVar, error) {
 	cs := &class.Spec
-	atespace := rt.Spec.Atespace
-	if atespace == "" {
-		atespace = deriveAtespace(rt.Status.WorkspaceID)
-	}
 	env := []corev1.EnvVar{
 		{Name: "MULTICA_SERVER_URL", Value: rt.Spec.ServerURL},
 		{Name: "MULTICA_WORKSPACE_ID", Value: rt.Status.WorkspaceID},
 		{Name: "AX_SERVER_ENDPOINT", Value: cs.AX.ServerEndpoint},
-		{Name: "AX_ATESPACE", Value: atespace},
+		{Name: "AX_ATESPACE", Value: runtimeAtespace(rt)},
 		{Name: "AX_TASK_IMAGE", Value: taskImage},
 		{Name: "ATENET_ROUTER_ENDPOINT", Value: cs.Atenet.RouterEndpoint},
 		{Name: "CREDENTIAL_NAMESPACE", Value: credentialNamespace(class, rt)},
@@ -296,7 +301,7 @@ func hostAuth(c multicavaxv1alpha1.HostCredential) config.HostAuth {
 	return out
 }
 
-// The worker's harness and network profile values for the CRD enums.
+// The worker's harness, network profile and web tools values for the CRD enums.
 var (
 	wireHarness = map[multicavaxv1alpha1.Harness]string{
 		multicavaxv1alpha1.HarnessOpenCode:   config.HarnessOpenCode,
@@ -306,6 +311,10 @@ var (
 	wireNetworkProfile = map[multicavaxv1alpha1.NetworkProfile]string{
 		multicavaxv1alpha1.NetworkProfileDeveloper: config.NetworkProfileDeveloper,
 		multicavaxv1alpha1.NetworkProfileLocked:    config.NetworkProfileLocked,
+	}
+	wireWebTools = map[multicavaxv1alpha1.WebTools]string{
+		multicavaxv1alpha1.WebToolsBuiltin: config.WebToolsBuiltin,
+		multicavaxv1alpha1.WebToolsOff:     config.WebToolsOff,
 	}
 )
 
@@ -322,9 +331,11 @@ func configProfileFromCR(p *multicavaxv1alpha1.MulticaProfile) config.Profile {
 		MCPHosts:          p.Spec.MCPHosts,
 		MCPLocal:          p.Spec.MCPLocal,
 		MCPShareModelHost: p.Spec.MCPShareModelHost,
+		Debug:             p.Spec.Debug,
 		NetworkProfile:    cmp.Or(wireNetworkProfile[p.Spec.NetworkProfile], string(p.Spec.NetworkProfile)),
 		AllowedHosts:      p.Spec.AllowedHosts,
 		BlockedHosts:      p.Spec.BlockedHosts,
+		WebTools:          cmp.Or(wireWebTools[p.Spec.WebTools], string(p.Spec.WebTools)),
 	}
 	// Unset keeps the worker's default git hosts; an empty list means none.
 	if p.Spec.GitCredentials != nil {

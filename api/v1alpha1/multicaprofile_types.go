@@ -107,6 +107,17 @@ type MulticaProfileSpec struct {
 	// +optional
 	AgentConfig *apiextensions.JSON `json:"agentConfig,omitempty"`
 
+	// WebTools is Builtin (the harness's own fetch and, where offered, search
+	// tools) or Off, e.g. when MCP servers provide them (web_tools).
+	// +kubebuilder:default=Builtin
+	// +optional
+	WebTools WebTools `json:"webTools,omitempty"`
+
+	// Debug sets spec.debug on the profile's tasks (debug), so cluster admins
+	// with `ax ssh` access can open a shell in the sandbox.
+	// +optional
+	Debug bool `json:"debug,omitempty"`
+
 	// NetworkProfile is the allow-only pass-through egress preset
 	// (network_profile): Developer (package registries, OS repositories,
 	// GitHub content and mise's version host) or Locked (credential rules
@@ -154,6 +165,16 @@ type NetworkProfile string
 const (
 	NetworkProfileDeveloper NetworkProfile = "Developer"
 	NetworkProfileLocked    NetworkProfile = "Locked"
+)
+
+// WebTools selects the harness's built-in web tools.
+// +kubebuilder:validation:Enum=Builtin;Off
+type WebTools string
+
+// Web tools settings.
+const (
+	WebToolsBuiltin WebTools = "Builtin"
+	WebToolsOff     WebTools = "Off"
 )
 
 // MCPServerSpec is one operator-owned remote MCP server.

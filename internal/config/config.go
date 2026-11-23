@@ -19,6 +19,8 @@ import (
 	"time"
 
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 )
 
 // Profile describes a Multica agent profile.
@@ -61,6 +63,14 @@ type Profile struct {
 	// Code. Hygiene only, not a security boundary.
 	AgentConfig json.RawMessage `json:"agent_config,omitempty"`
 
+	// WebTools is "builtin" (default) or "off", which turns off the
+	// harness's own URL-fetch and web-search tools, e.g. in favour of MCP ones.
+	WebTools string `json:"web_tools,omitempty"`
+
+	// Debug sets spec.debug on the profile's tasks, so cluster admins with
+	// `ax ssh` access can open a shell in the sandbox.
+	Debug bool `json:"debug,omitempty"`
+
 	// NetworkProfile selects the pass-through egress preset: "developer"
 	// (default) or "locked".
 	NetworkProfile string `json:"network_profile,omitempty"`
@@ -87,6 +97,12 @@ const (
 const (
 	NetworkProfileDeveloper = "developer"
 	NetworkProfileLocked    = "locked"
+)
+
+// Web tools settings.
+const (
+	WebToolsBuiltin = "builtin"
+	WebToolsOff     = agentapi.WebToolsOff
 )
 
 // DefaultMulticaProvider is the runtime identity the bridge registers as
@@ -572,6 +588,9 @@ func (p Profile) normalized() Profile {
 	case NetworkProfileLocked:
 		p.NetworkProfile = NetworkProfileLocked
 	}
+	if w := strings.ToLower(strings.TrimSpace(p.WebTools)); w == "" || w == WebToolsBuiltin || w == WebToolsOff {
+		p.WebTools = cmp.Or(w, WebToolsBuiltin)
+	}
 	p.MCPHosts = normalizeHosts(p.MCPHosts)
 	p.AllowedHosts = normalizeHosts(p.AllowedHosts)
 	p.BlockedHosts = normalizeHosts(p.BlockedHosts)
@@ -727,6 +746,11 @@ func (c *Config) validateProfile(name string, p Profile) ([]*ateapipb.EgressRule
 	case "", NetworkProfileDeveloper, NetworkProfileLocked:
 	default:
 		return nil, fmt.Errorf("provider_profiles: profile %q network_profile %q must be developer or locked", name, p.NetworkProfile)
+	}
+	switch p.WebTools {
+	case "", WebToolsBuiltin, WebToolsOff:
+	default:
+		return nil, fmt.Errorf("provider_profiles: profile %q web_tools %q must be builtin or off", name, p.WebTools)
 	}
 	// Every host becomes a gateway rule hostname; credentialed ones must name
 	// one exact host. blocked_hosts only remove rules and are not checked.

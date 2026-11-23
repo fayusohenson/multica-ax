@@ -253,7 +253,7 @@ func TestConfigureWritesOpenCodeShape(t *testing.T) {
 			"tools": map[string]any{"type": "local", "command": []any{"npx", "tool"}, "environment": map[string]any{"A": "1"}},
 		},
 		"skills":     []any{"/skills/run", "/opt/multica/skills"},
-		"permission": map[string]any{"*": "allow", "question": "deny"},
+		"permission": map[string]any{"*": "allow", "question": "deny", "websearch": "deny"},
 	}, readConfig(t, h))
 	entries, err := os.ReadDir(workdir)
 	require.NoError(t, err)
@@ -269,7 +269,7 @@ func TestConfigureLayersOverInheritedContent(t *testing.T) {
 		"provider":   map[string]any{"gw": map[string]any{}},
 		"mcp":        map[string]any{},
 		"skills":     []any{},
-		"permission": map[string]any{"*": "allow", "question": "deny"},
+		"permission": map[string]any{"*": "allow", "question": "deny", "websearch": "deny"},
 	}, readConfig(t, h))
 }
 
@@ -280,7 +280,27 @@ func TestConfigureSettingsOverridePermission(t *testing.T) {
 
 	// The next run without settings restores the default.
 	require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{}))
-	require.Equal(t, map[string]any{"mcp": map[string]any{}, "skills": []any{}, "permission": map[string]any{"*": "allow", "question": "deny"}}, readConfig(t, h))
+	require.Equal(t, map[string]any{"mcp": map[string]any{}, "skills": []any{}, "permission": map[string]any{"*": "allow", "question": "deny", "websearch": "deny"}}, readConfig(t, h))
+}
+
+func TestConfigureWebToolsOff(t *testing.T) {
+	h := configHarness()
+	require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{WebTools: agentapi.WebToolsOff}))
+	require.Equal(t, map[string]any{"*": "allow", "question": "deny", "websearch": "deny", "webfetch": "deny"}, readConfig(t, h)["permission"])
+
+	// agent_config cannot re-enable them; denies go last since the last match wins.
+	for settings, want := range map[string]string{
+		`{"permission":{"webfetch":"allow","*":"allow","web*":"allow"}}`: `{"*":"allow","web*":"allow","webfetch":"deny","websearch":"deny"}`,
+		`{"permission":"allow"}`: `{"*":"allow","webfetch":"deny","websearch":"deny"}`,
+	} {
+		require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{WebTools: agentapi.WebToolsOff, Settings: json.RawMessage(settings)}))
+		var got struct {
+			Permission json.RawMessage `json:"permission"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(h.content), &got))
+		require.Equal(t, want, string(got.Permission), settings)
+	}
+	require.Error(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{WebTools: agentapi.WebToolsOff, Settings: json.RawMessage(`{"permission":null}`)}))
 }
 
 func TestConfigureRejectsInvalidInput(t *testing.T) {

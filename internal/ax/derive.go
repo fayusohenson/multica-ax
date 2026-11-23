@@ -283,6 +283,8 @@ func developerPresetHosts() []string {
 		"proxy.golang.org",
 		"sum.golang.org",
 		"crates.io",
+		"index.crates.io",
+		"static.crates.io",
 		"rubygems.org",
 		"deb.debian.org",
 		"security.debian.org",

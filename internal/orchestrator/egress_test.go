@@ -95,7 +95,7 @@ func TestDeriveGatewayRules_RuleShapes(t *testing.T) {
 		"ate-secret://k8s.io/default/creds/multica-default-model/api-key",
 		byHost["api.anthropic.com"])
 	require.Equal(t,
-		"ate-secret://k8s.io/default/creds/multica-task-token-multica-issue-issue-1/token",
+		"ate-secret://k8s.io/default/creds/multica-task-token-"+taskName(task)+"/token",
 		byHost["multica.example.com"])
 	require.Equal(t, "Basic ", prefixes["github.com"])
 	require.Equal(t, "", prefixes["api.anthropic.com"], "x-api-key carries the raw key")
@@ -103,6 +103,43 @@ func TestDeriveGatewayRules_RuleShapes(t *testing.T) {
 	require.Equal(t, "Authorization", headers["github.com"])
 	require.Equal(t, "x-api-key", headers["api.anthropic.com"])
 	require.Equal(t, "Authorization", headers["multica.example.com"])
+}
+
+// Only git hosts that get a credential rule get a placeholder header, so git
+// sends the header the gateway replaces and anonymous clones send none.
+func TestTaskShape_GitAuthEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value *string
+		want  string
+	}{
+		{name: "missing"},
+		{name: "empty", value: new("")},
+		{name: "placeholder", value: new(kube.PlaceholderSecretValue)},
+		{name: "real", value: new("real-pat"), want: "git.example.com\tPRIVATE-TOKEN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := egressConfig()
+			p := cfg.Profiles["default"]
+			p.GitHosts = []string{"git.example.com"}
+			p.GitAuth = map[string]config.HostAuth{"git.example.com": {Header: "PRIVATE-TOKEN"}}
+			cfg.Profiles["default"] = p
+			h := newHarness(t, cfg)
+			orch := h.orchestrator(newRecAX())
+			if tc.value != nil {
+				require.NoError(t, h.creds.EnsureSecret(context.Background(),
+					"creds", kube.GitCredentialRef("creds", "default", "git.example.com").Secret, "token", *tc.value))
+			}
+
+			rules, err := orch.deriveGatewayRules(context.Background(), "multica-issue-1", "default", p, config.Binding{}, "agent-1")
+			require.NoError(t, err)
+			shape, _, err := taskShapeFor(cfg, "default", rules)
+			require.NoError(t, err)
+			got, ok := shape.Env[gitAuthEnvName]
+			require.Equal(t, tc.want != "", ok)
+			require.Equal(t, tc.want, got)
+		})
+	}
 }
 
 // The Multica rule references the per-task token Secret.
@@ -139,8 +176,12 @@ func TestRunFingerprint_CoversProfileAndRepo(t *testing.T) {
 			MCPServers: map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/v1"}}}, "repo"),
 		"mcp_auth": fp("profile", config.Profile{Model: "m",
 			MCPAuth: map[string]config.HostAuth{"mcp.example.com": {}}}, "repo"),
+		"debug": fp("profile", config.Profile{Model: "m", Debug: true}, "repo"),
 	} {
 		require.NotEqual(t, f, other, name)
+	}
+	for _, w := range []string{config.WebToolsBuiltin, config.WebToolsOff} {
+		require.Equal(t, f, fp("profile", config.Profile{Model: "m", WebTools: w}, "repo"), "web_tools applies per run")
 	}
 }
 
@@ -151,7 +192,7 @@ func TestRunFingerprint_CoversDerivedRules(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
 	p := h.cfg.Profiles["default"]
-	shape, _, err := taskShapeFor(h.cfg, "default")
+	shape, _, err := taskShapeFor(h.cfg, "default", nil)
 	require.NoError(t, err)
 	derive := func() []*ateapipb.EgressRule {
 		rules, err := orch.deriveGatewayRules(context.Background(), taskName(task), "default", p, config.Binding{}, task.AgentID)
@@ -189,7 +230,7 @@ func TestEnsureGateway_PerTaskGateways(t *testing.T) {
 	require.NoError(t, err)
 	rules2, err := orch.deriveGatewayRules(context.Background(), name2, "default", p, config.Binding{}, task2.AgentID)
 	require.NoError(t, err)
-	shape, _, err := taskShapeFor(h.cfg, "default")
+	shape, _, err := taskShapeFor(h.cfg, "default", rules1)
 	require.NoError(t, err)
 
 	errs := make([]error, 2)
@@ -367,6 +408,19 @@ func TestEnsureTask_GatewayFailureFailsBeforeProviderStart(t *testing.T) {
 	require.Zero(t, attach)
 }
 
+func TestBuildTaskSpec_DebugProfile(t *testing.T) {
+	cfg := testConfig()
+	p := cfg.Profiles["default"]
+	p.Debug = true
+	cfg.Profiles["default"] = p
+	h := newHarness(t, cfg)
+	orch := h.orchestrator(newRecAX())
+
+	shape, _, err := taskShapeFor(cfg, "default", nil)
+	require.NoError(t, err)
+	require.True(t, orch.buildTaskSpec("multica-issue-1", issueTask(), shape, "multica-issue-1").GetSpec().GetDebug())
+}
+
 func TestEnsureTask_CreateTaskBuildsSpec(t *testing.T) {
 	h := newHarness(t, egressConfig())
 	sub := newRecAX()
@@ -390,7 +444,7 @@ func TestEnsureTask_CreateTaskBuildsSpec(t *testing.T) {
 	require.Equal(t, []string{"/usr/local/bin/multica-agent-server"}, spec.GetCommands())
 	require.Equal(t, "issue-1", spec.GetSessionId())
 	require.Equal(t, taskName(task), spec.GetGateway().GetName(), "the task binds its own per-task gateway")
-	require.False(t, spec.GetDebug(), "the bridge never enables ax ssh")
+	require.False(t, spec.GetDebug(), "ax ssh is opt-in per profile")
 
 	env := map[string]string{}
 	for _, ev := range spec.GetEnv() {
@@ -434,7 +488,7 @@ func TestRunFingerprint_CoversHarnessAndTaskImage(t *testing.T) {
 		p := cfg.Profiles["default"]
 		mutate(&p)
 		cfg.Profiles["default"] = p
-		shape, _, err := taskShapeFor(cfg, "default")
+		shape, _, err := taskShapeFor(cfg, "default", nil)
 		require.NoError(t, err)
 		return runFingerprint("default", p, cfg, shape, nil, task.RepoURL)
 	}

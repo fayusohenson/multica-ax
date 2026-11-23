@@ -21,6 +21,9 @@ const (
 	RunKindIssue = "issue"
 	RunKindChat  = "chat"
 	RunKindSquad = "squad"
+	// RunKindQuickCreate is a one-shot run that creates an issue from a
+	// quick-create prompt. The value is also its task-name entity type.
+	RunKindQuickCreate = "quick-create"
 )
 
 // RunKind is the category of a Multica run.
@@ -58,7 +61,8 @@ type Run struct {
 	// FinalText is the assembled assistant text, persisted with the terminal
 	// cursor so a crash during finalization keeps the outcome.
 	FinalText string
-	// CrashRetries counts crash recoveries; a second crash fails the run.
+	// CrashRetries is no longer written (crashed turns are not retried); the
+	// column stays for schema compatibility.
 	CrashRetries  int
 	PendingSubmit *PendingSubmit
 	Payload       json.RawMessage // task content, always stored sanitized

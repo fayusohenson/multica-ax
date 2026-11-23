@@ -66,6 +66,46 @@ func sanitizedPayload(t *testing.T, task multicaclient.Task) json.RawMessage {
 
 const restartNoticeSuffix = "restart-issue-notice"
 
+// A run Multica already ended while the bridge was down is torn down without
+// reattaching its session or submitting a turn.
+func TestReconcile_TerminalTaskIsNotReattached(t *testing.T) {
+	for _, tc := range []struct {
+		status     journal.RunStatus
+		remote     string
+		want       journal.RunStatus
+		wantCancel int
+	}{
+		{statusStreaming, "completed", statusFailed, 0},
+		{statusStreaming, "cancelled", statusCancelled, 1},
+		{statusSubmitting, "failed", statusFailed, 0},
+	} {
+		t.Run(string(tc.status)+"/"+tc.remote, func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			task := repoless(issueTask())
+			r := leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+				rr.Status = tc.status
+				rr.Payload = sanitizedPayload(t, task)
+				rr.PendingSubmit = &journal.PendingSubmit{PendingID: "p", Text: "x", SentAt: time.Now().UTC()}
+			})
+			h.mc.setTaskStatus(tc.remote)
+
+			require.NoError(t, orch.Reconcile(context.Background()))
+
+			got, err := h.store.Run(context.Background(), r.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Status)
+			start, attach := h.prov.counts()
+			require.Zero(t, start+attach, "no session is opened for an ended task")
+			require.Zero(t, h.prov.sess.promptCount())
+			require.Empty(t, h.mc.failedSnapshot(), "an ended task is never reported again")
+			require.Len(t, h.mc.cancelAckSnapshot(), tc.wantCancel)
+			require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, r.ActorName))
+		})
+	}
+}
+
 // A submission past its window fails with one error transcript; the task is
 // suspended, never deleted.
 func TestReconcile_ExpiredSubmitFails(t *testing.T) {
@@ -665,235 +705,59 @@ func TestReconcile_ContinuesAfterRunFailure(t *testing.T) {
 	require.Len(t, h.mc.failedSnapshot(), 2, "each failed run reports with the PAT")
 }
 
-func TestHandleCrash_RecreatesAndRetriesOnce(t *testing.T) {
+// A restart has no task credential, so a crashed streaming run is failed for
+// Multica to trigger again, never retried; the crashed task is deleted.
+func TestReconcile_CrashedRunFailsWithoutRetry(t *testing.T) {
 	h := newHarness(t, testConfig())
 	task := repoless(issueTask())
 	orch, sub, r := crashedRun(t, h, task, func(rr *journal.Run) {
 		rr.Status = statusStreaming
 		rr.Payload = sanitizedPayload(t, task)
 	})
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{msg("7", "after crash"), turnEnd("8")},
-	}
 
-	r, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.NoError(t, orch.handleCrash(context.Background(), &r))
-
-	calls := sub.callSnapshot()
-	require.GreaterOrEqual(t, len(calls), 7)
-	require.Equal(t, []string{"GetTask", "DeleteTask", "DeleteGateway", "GetGateway", "CreateGateway", "CreateTask", "ResumeTask"}, calls[:7],
-		"the crashed task and its gateway are deleted and the task recreated")
+	require.Error(t, orch.Reconcile(context.Background()))
 
 	got, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
-	require.Equal(t, statusDone, got.Status)
-	require.Equal(t, 1, got.CrashRetries)
-
-	require.Empty(t, h.mc.statusSnapshot(), "a crash retry has no task credential for an issue write")
-	completions := h.mc.completionSnapshot()
-	require.Len(t, completions, 1)
-	require.Equal(t, "after crash", completions[0].output)
-
-	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 1)
-	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[0])
+	require.Equal(t, statusFailed, got.Status)
+	require.Len(t, h.mc.failedSnapshot(), 1)
+	require.Zero(t, h.prov.sess.promptCount(), "no turn is submitted without a task credential")
+	require.Zero(t, h.prov.startCalls)
+	calls := sub.callSnapshot()
+	require.Equal(t, []string{"GetTask", "DeleteTask", "DeleteGateway"}, calls[:3])
+	require.NotContains(t, calls, "CreateTask")
 }
 
-// The retried turn gets the same attachment blocks as the original prompt.
-func TestHandleCrash_RetryPromptKeepsAttachments(t *testing.T) {
+// A crashed run whose outcome is durable gets its task recreated and is
+// completed from the journal.
+func TestReconcile_CrashedFinalizingRunCompletes(t *testing.T) {
 	h := newHarness(t, testConfig())
 	task := repoless(issueTask())
-	task.Attachments = []multicaclient.AttachmentRef{{
-		ID: "pdf", Filename: "spec.pdf", ContentType: "application/pdf",
-		SizeBytes: 1234, DownloadURL: "/api/attachments/pdf/download",
-	}}
-	orch, _, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
+	orch, sub, r := crashedRun(t, h, task, func(rr *journal.Run) {
+		rr.Status = statusFinalizing
+		rr.FinalText = "done before the crash"
 		rr.Payload = sanitizedPayload(t, task)
 	})
-
-	r, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.NoError(t, orch.handleCrash(context.Background(), &r))
-
-	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 1)
-	require.Equal(t, orch.fullTurnPrompt(context.Background(), h.cfg.Profiles["default"], task, nil), prompts[0])
-	require.Contains(t, prompts[0], "spec.pdf")
-}
-
-// Reconcile drives the same retry without a task credential: PAT completion,
-// no issue write.
-func TestReconcile_CrashRetryIssueWithoutCredential(t *testing.T) {
-	h := newHarness(t, testConfig())
-	task := repoless(issueTask())
-	orch, _, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
-		rr.Payload = sanitizedPayload(t, task)
-	})
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{msg("7", "after crash"), turnEnd("8")},
-	}
 
 	require.NoError(t, orch.Reconcile(context.Background()))
 
 	got, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, got.Status)
-	require.Equal(t, 1, got.CrashRetries)
-
-	require.Empty(t, h.mc.statusSnapshot())
-	require.Len(t, h.mc.completionSnapshot(), 1)
-	require.Equal(t, 1, h.prov.sess.promptCount(), "the retried turn is submitted exactly once")
+	require.Equal(t, []string{"GetTask", "DeleteTask", "DeleteGateway", "GetGateway", "CreateGateway", "CreateTask", "ResumeTask"}, sub.callSnapshot()[:7])
+	completions := h.mc.completionSnapshot()
+	require.Len(t, completions, 1)
+	require.Equal(t, "done before the crash", completions[0].output)
+	require.Zero(t, h.prov.sess.promptCount())
 }
 
-func TestHandleCrash_SecondCrashFailsRun(t *testing.T) {
-	h := newHarness(t, testConfig())
-	task := repoless(issueTask())
-	orch, sub, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
-		rr.CrashRetries = 1
-	})
-
-	r, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.Error(t, orch.handleCrash(context.Background(), &r))
-
-	got, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.Equal(t, statusFailed, got.Status)
-	require.Equal(t, 2, got.CrashRetries)
-	require.Zero(t, h.prov.sess.promptCount(), "a second crash must not retry the turn")
-	calls := sub.callSnapshot()
-	require.GreaterOrEqual(t, len(calls), 7)
-	require.Equal(t, []string{"GetTask", "DeleteTask", "DeleteGateway", "GetGateway", "CreateGateway", "CreateTask", "ResumeTask"}, calls[:7],
-		"the recreate still happens before the retry budget is checked")
-}
-
-func TestHandleCrash_RetryStartsFreshSession(t *testing.T) {
-	h := newHarness(t, testConfig())
-	task := issueTask()
-	orch, _, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
-		rr.Payload = sanitizedPayload(t, task)
-		// A fresh session restarts numbering; this stale cursor must not be used.
-		rr.EventCursor = "42"
-		rr.Deadline = time.Now().UTC().Add(10 * time.Second)
-	})
-	// The recreated task has a fresh workspace, so the retry starts a session
-	// and bootstraps it.
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{turnEnd("6")},
-		{msg("7", "retried"), turnEnd("8")},
-	}
-
-	r, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.NoError(t, orch.handleCrash(context.Background(), &r))
-
-	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
-	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[1])
-
-	require.Equal(t, []string{"", "6"}, h.prov.sess.sinceIDs,
-		"a fresh provider session must stream from the new numbering, not the old cursor")
-
-	got, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.Equal(t, statusDone, got.Status)
-	require.True(t, got.BootstrapDone)
-	require.Contains(t, h.mc.completionSnapshot()[0].output, "retried")
-	require.Equal(t, "8", got.EventCursor)
-}
-
-// A crash retry's fresh session restarts its numbering, so its transcripts
-// must not reuse the crashed session's idempotency keys or seqs.
-func TestHandleCrash_RetryTranscriptsDoNotCollide(t *testing.T) {
-	h := newHarness(t, testConfig())
-	task := repoless(issueTask())
-	orch, _, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
-		rr.Payload = sanitizedPayload(t, task)
-		rr.ProviderSessionID = "sess-old"
-		rr.EventCursor = "7"
-	})
-	h.prov.sess = &fakeSession{id: "sess-new", eventScripts: [][]provider.Event{{msg("7", "retried"), turnEnd("8")}}}
-
-	r, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.NoError(t, orch.handleCrash(context.Background(), &r))
-
-	posts := h.mc.transcriptSnapshot()
-	require.NotEmpty(t, posts)
-	require.Equal(t, task.TaskID+":sess-new:7", posts[0].msg.IdempotencyKey)
-	require.Equal(t, 7+1<<crashRetrySeqShift, posts[0].msg.Seq, "the retry's seqs follow the crashed session's")
-}
-
-// A remote cancellation during the retry.s bootstrap propagates the sentinel
-// rather than failing (and double-reporting) the run.
-func TestHandleCrash_RetryBootstrapInterruptedIsNotFailed(t *testing.T) {
-	h := newHarness(t, testConfig())
-	task := issueTask()
-	orch, _, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
-		rr.Payload = sanitizedPayload(t, task)
-	})
-	orch.taskStatusInterval = 5 * time.Millisecond
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{{ID: "6", Kind: provider.EventError, Text: "shutdown", Cancelled: true}},
-	}
-	h.mc.setTaskStatus("cancelled")
-
-	r, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	err = orch.handleCrash(context.Background(), &r)
-	require.ErrorIs(t, err, errRunCancelled)
-	require.True(t, isRemoteTermination(err))
-
-	require.Empty(t, h.mc.failedSnapshot(), "an interrupted bootstrap is never reported as failed")
-	require.Len(t, h.mc.cancelAckSnapshot(), 1)
-
-	got, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.Equal(t, statusCancelled, got.Status)
-	require.False(t, got.BootstrapDone)
-}
-
-// The retry.s session start retries transient provider errors.
-func TestHandleCrash_RetriesTransientStartErrors(t *testing.T) {
-	h := newHarness(t, testConfig())
-	task := repoless(issueTask())
-	orch, _, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
-		rr.Payload = sanitizedPayload(t, task)
-	})
-	orch.attachBackoff = time.Millisecond
-	h.prov.startErrs = []error{errors.New("provider warming up")}
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{msg("7", "after crash"), turnEnd("8")},
-	}
-
-	r, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.NoError(t, orch.handleCrash(context.Background(), &r),
-		"a transient start error must be retried, not fail the run")
-	require.Equal(t, 2, h.prov.startCalls, "the transient error consumed exactly one retry")
-
-	got, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.Equal(t, statusDone, got.Status)
-	require.Equal(t, 1, got.CrashRetries)
-}
-
-// Resuming the recreated task waits out a temporarily full worker pool.
+// Recreating the crashed task waits out a temporarily full worker pool.
 // A pool that stays full past the reconcile grace still leaves the run failed.
 func TestHandleCrash_FullPoolPastGraceStillFailsRun(t *testing.T) {
 	h := newHarness(t, testConfig())
 	task := repoless(issueTask())
 	orch, sub, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
+		rr.Status = statusFinalizing
 		rr.Payload = sanitizedPayload(t, task)
 	})
 	orch.taskSettleInterval = time.Millisecond
@@ -917,16 +781,13 @@ func TestHandleCrash_RecreateResumeRetriesPoolSaturation(t *testing.T) {
 	h := newHarness(t, testConfig())
 	task := repoless(issueTask())
 	orch, sub, r := crashedRun(t, h, task, func(rr *journal.Run) {
-		rr.Status = statusStreaming
+		rr.Status = statusFinalizing
 		rr.Payload = sanitizedPayload(t, task)
 	})
 	orch.taskSettleInterval = time.Millisecond
 
 	exhausted := &resumeOnceFailing{Client: sub.Client, code: codes.ResourceExhausted}
 	sub.Client = exhausted
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{msg("7", "after crash"), turnEnd("8")},
-	}
 
 	r, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
@@ -936,8 +797,7 @@ func TestHandleCrash_RecreateResumeRetriesPoolSaturation(t *testing.T) {
 
 	got, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
-	require.Equal(t, statusDone, got.Status)
-	require.Equal(t, 1, got.CrashRetries)
+	require.Equal(t, statusFinalizing, got.Status)
 }
 
 func TestTTLReaperDeletesStaleActor(t *testing.T) {

@@ -21,7 +21,7 @@ helm install multica-ax oci://ghcr.io/fayusohenson/multica-ax-chart/multica-ax \
   --set config.multica.workspace_id=<workspace-id> \
   --set config.multica.server_url=https://multica.example.com \
   --set config.ax.server_endpoint=ax-server.ax-system:8080 \
-  --set config.atenet.router_endpoint=<router-endpoint> \
+  --set config.atenet.router_endpoint=https://atenet-router.ate-system.svc:8444 \
   --set config.ax.atespace=<atespace> \
   --set config.ax.task_image=ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:<64-hex> \
   --set image.digest=sha256:<64-hex>
@@ -80,24 +80,25 @@ With `routerTLS.enabled`, the chart projects the router CA
 Substrate's `--ingress-allowed-spiffe-ids`.
 
 `ATENET_ROUTER_ENDPOINT` is the router's CONNECT-TLS listener (default port
-8444). The tunnel is always TLS. Optional overrides:
+8444), by its short service name (`https://atenet-router.ate-system.svc:8444`):
+the router's certificate does not cover the `cluster.local` FQDN. The tunnel
+is always TLS. Optional overrides:
 `ATENET_ROUTER_CLIENT_KEY_FILE` (separate key file) and
 `ATENET_ROUTER_SERVER_NAME` (for example `atenet-router.ate-system.svc` when
 port-forwarding).
 
 ### Ports
 
-Router ingress forwards only to task port 80 (the runner's `/healthz`,
-`/readyz`). The agent server listens on 4096, reachable only through the
-CONNECT tunnel. The bridge never sets `spec.debug`; enable it on a task for
-`ax ssh`.
+Router ingress forwards only to task port 80 (the runner's probes and
+ax-server's task push). The agent server listens on 4096, reachable only
+through the CONNECT tunnel.
 
 ### Credential provider restart
 
 The credential provider reads its namespace policy only at startup. After
 `setup` grants the atespace access to the credential namespace, it restarts
-the provider Deployment (`credentials.providerDeployment`). If RBAC denies
-the restart, restart it yourself:
+the provider Deployment (`credentials.providerDeployment`); the operator does
+the same for each runtime. If RBAC denies the restart, restart it yourself:
 
 ```sh
 kubectl -n ate-system rollout restart deployment/k8s-credential-provider
@@ -141,6 +142,22 @@ id. For a gateway, the task env carries `ANTHROPIC_BASE_URL=https://<host>`
 (Claude Code) or `OPENAI_BASE_URL=https://<host>/v1` (Codex), and the gateway
 injects the real credential.
 
+A harness contacts only its model host, so no harness needs the `developer`
+preset:
+
+- `opencode`: the image turns off the models.dev fetch and auto-update;
+  `websearch` (a third-party search API) and `question` are denied.
+- `claude-code`: the image turns off update checks, telemetry and marketplace
+  auto-install; `skipWebFetchPreflight: true` skips WebFetch's
+  `api.anthropic.com` domain check. WebSearch runs through the model API.
+- `codex`: `config.toml` turns off analytics, plugin marketplace sync and
+  `request_user_input`. `web_search` runs through the model API.
+
+URL fetch tools reach only the hosts egress allows. `web_tools: off`
+(`spec.webTools: Off`) turns off each harness's own fetch and search tools,
+for example when MCP servers provide them; `agent_config` cannot re-enable
+them. It applies from the next run.
+
 ### Model provider auth headers
 
 `model_provider` selects both the model egress host and the header the
@@ -164,8 +181,10 @@ load rejects anything else.
 Each `git_hosts` entry gets a credential rule when its Secret
 (`multica-<profile>-git-<host>`, key `token`, holding `base64("<user>:<pat>")`)
 exists and is not the setup placeholder, and a pass-through rule otherwise, so
-public clones keep working. `git_auth` overrides a git host's header and
-prefix (default `Authorization: Basic `) and its Secret:
+public clones keep working. Only credentialed hosts get a placeholder header in
+the task's git config (the gateway replaces it), so changing a git Secret's
+presence recreates the profile's tasks. `git_auth` overrides a git host's
+header and prefix (default `Authorization: Basic `) and its Secret:
 
 ```json
 "git_hosts": ["github.com", "git.internal.example"],
@@ -187,6 +206,12 @@ keeps only credentialed rules.
 The preset is not a secrecy boundary: a task can write to any reachable
 registry. See [SECURITY.md](../SECURITY.md).
 
+### Debug shell (`debug`)
+
+`debug: true` sets `spec.debug` on the profile's tasks, so cluster admins with
+`ax ssh` access can open a shell in the sandbox. It is part of the task
+fingerprint, so changing it recreates the profile's tasks.
+
 ### Operator agent config (`agent_config`)
 
 A harness-native config fragment applied on every run. For Claude Code it is
@@ -194,18 +219,9 @@ passed as `--settings` (for example `{"permissions": {"deny": ["WebFetch"]}}`).
 Codex rejects it at load. For OpenCode its top-level keys replace those of the
 harness config, which ranks above a repository's `opencode.json`; `mcp` and
 `skills` are rejected at load. A `permission` key replaces the default
-`{"*": "allow", "question": "deny"}`; a permission prompt fails the turn. For
-example, to turn off the web tools:
-
-```json
-"agent_config": {
-  "websearch": false,
-  "permissions": [
-    { "action": "webfetch", "resource": "*", "effect": "deny" },
-    { "action": "websearch", "resource": "*", "effect": "deny" }
-  ]
-}
-```
+`{"*": "allow", "question": "deny", "websearch": "deny"}`; a permission
+prompt fails the turn. Claude Code settings keys likewise replace the
+bridge's `skipWebFetchPreflight`.
 
 This is hygiene, not enforcement; the gateway stays the boundary. Check keys
 against the harness version pinned in its image's Dockerfile. The fragment is

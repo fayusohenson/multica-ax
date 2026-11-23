@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,13 +69,24 @@ func (h Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunCo
 		}
 		servers[name] = entry
 	}
-	settings := json.RawMessage(`{}`)
+	// WebFetch's domain preflight calls api.anthropic.com, which egress may
+	// deny; the egress gateway is the allowlist. Settings override this key.
+	defaults := map[string]json.RawMessage{"skipWebFetchPreflight": json.RawMessage(`true`)}
 	if len(strings.TrimSpace(string(cfg.Settings))) > 0 {
 		var object map[string]json.RawMessage
 		if err := json.Unmarshal(cfg.Settings, &object); err != nil || object == nil {
 			return errors.New("settings must be a JSON object")
 		}
-		settings = cfg.Settings
+		maps.Copy(defaults, object)
+	}
+	if cfg.WebTools == agentapi.WebToolsOff {
+		if err := denyWebTools(defaults); err != nil {
+			return err
+		}
+	}
+	settings, err := json.Marshal(defaults)
+	if err != nil {
+		return err
 	}
 
 	mcpPath, settingsPath := h.configPaths(workdir)
@@ -92,6 +104,30 @@ func (h Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunCo
 		return err
 	}
 	return cli.LinkSkills(h.SkillsDir, cfg.SkillDirs)
+}
+
+// denyWebTools appends WebFetch and WebSearch to permissions.deny, after
+// settings are merged, so agent_config cannot re-enable them.
+func denyWebTools(settings map[string]json.RawMessage) error {
+	permissions := map[string]json.RawMessage{}
+	if raw, ok := settings["permissions"]; ok {
+		if err := json.Unmarshal(raw, &permissions); err != nil || permissions == nil {
+			return errors.New("settings.permissions must be a JSON object")
+		}
+	}
+	var deny []string
+	if raw, ok := permissions["deny"]; ok {
+		if err := json.Unmarshal(raw, &deny); err != nil {
+			return errors.New("settings.permissions.deny must be a list of strings")
+		}
+	}
+	encoded, err := json.Marshal(append(deny, "WebFetch", "WebSearch"))
+	if err != nil {
+		return err
+	}
+	permissions["deny"] = encoded
+	settings["permissions"], err = json.Marshal(permissions)
+	return err
 }
 
 // Run implements agentserver.Harness.

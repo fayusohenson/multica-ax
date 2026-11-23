@@ -50,8 +50,9 @@ mise run kind-down
 use your own checkouts. It creates a kind cluster (`KIND_NODE_IMAGE`, default
 `kindest/node:v1.37.0`) with a local registry, installs Substrate
 (`INTEGRATION_SUBSTRATE_IMAGE_TAG` uses published images), a gVisor WorkerPool and
-AX, and builds and pushes the test images. Their digest-pinned references land in
-`.state/`; `INTEGRATION_{FIXTURE,OPENCODE_MOCK_MODEL,CLAUDE_CODE,CODEX}_IMAGE` override them.
+AX in namespace `ax-it` (not AX's default `ax-system`, so nothing relies on a
+default endpoint), and builds and pushes the test images. Their digest-pinned
+references land in `.state/`; `INTEGRATION_{FIXTURE,OPENCODE_MOCK_MODEL,CLAUDE_CODE,CODEX}_IMAGE` override them.
 
 Useful settings: `KIND_CLUSTER_NAME`, `INTEGRATION_KUBE_CONTEXT`,
 `INTEGRATION_ATESPACE`, `INTEGRATION_CREDENTIAL_NAMESPACE`,

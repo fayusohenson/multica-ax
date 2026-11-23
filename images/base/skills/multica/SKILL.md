@@ -19,12 +19,18 @@ Against the Multica server (`$MULTICA_SERVER_URL`, set in the environment):
 - `PUT /api/issues/{issue-id}` — update the issue (status, fields)
 - `GET /api/attachments/{id}/download` — download an attachment
 
+`{issue-id}` is the prompt's `Issue ID` (a UUID), never the Multica task ID.
+
 ## Using the multica CLI
 
 The `multica` CLI is preinstalled and reads `MULTICA_SERVER_URL` and
 `MULTICA_TOKEN` from the environment. Run `multica --help` to discover the
 command surface (issue comments, status updates, attachments) — it targets
 the same server with the same injected credential. Prefer it over raw curl.
+
+A quick-create run has no issue yet: run the prompt's single
+`multica issue create ... --output json` command with its environment
+assignments kept verbatim, exactly once, and never retry it.
 
 ## Raw curl fallback
 

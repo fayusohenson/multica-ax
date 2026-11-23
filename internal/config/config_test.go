@@ -375,6 +375,14 @@ func TestLoadNetworkProfile(t *testing.T) {
 	}
 }
 
+func TestLoadWebTools(t *testing.T) {
+	for value, want := range map[string]string{"": WebToolsBuiltin, "builtin": WebToolsBuiltin, " Off ": WebToolsOff} {
+		c, err := Load(requiredEnv, profileDoc(`{"model":"m","web_tools":"`+value+`"}`))
+		require.NoError(t, err, value)
+		require.Equal(t, want, c.Profiles["p"].WebTools)
+	}
+}
+
 func TestLoadRejectsProfile(t *testing.T) {
 	const replaceHeaders = `"effects":{"replaceHeaders":[{"header":"Authorization","prefix":"Bearer ","credentialUri":"ate-secret://k8s.io/default/s/token"}]}`
 	tests := []struct {
@@ -383,6 +391,7 @@ func TestLoadRejectsProfile(t *testing.T) {
 		want string
 	}{
 		{"unknown network profile", `{"model":"m","network_profile":"open"}`, `network_profile "open"`},
+		{"unknown web tools", `{"model":"m","web_tools":"mcp"}`, `web_tools "mcp" must be builtin or off`},
 		{"blank allowed host", `{"model":"m","allowed_hosts":["   "]}`, `allowed_hosts entry 0 is empty`},
 		{"allowed and blocked overlap", `{"model":"m","allowed_hosts":["pypi.org"],"blocked_hosts":["pypi.org"]}`, `both allowed_hosts and blocked_hosts`},
 		{"agent_config array", `{"model":"m","agent_config":[]}`, "must be a JSON object"},

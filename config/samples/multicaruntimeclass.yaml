@@ -8,7 +8,8 @@ spec:
   ax:
     serverEndpoint: ax-server.ax-system:8080
   atenet:
-    routerEndpoint: https://router.atenet.example:443
+    # The short service name: the router's certificate omits the cluster.local FQDN.
+    routerEndpoint: https://atenet-router.ate-system.svc:8444
   tasks:
     # Unset falls back to the manager's --default-task-image. AX accepts only
     # digest-pinned images. A profile's taskImage overrides it.

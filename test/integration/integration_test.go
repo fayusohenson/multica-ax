@@ -217,7 +217,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 		Cfg:         cfg,
 	})
 
-	taskName, err := ax.TaskName("issue", "issue-"+suffix)
+	taskName, err := ax.TaskName(ax.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName, cfg.Multica.Provider), "issue", "issue-"+suffix)
 	if err != nil {
 		t.Fatalf("derive task name: %v", err)
 	}
@@ -374,6 +374,40 @@ func TestEndToEndRun(t *testing.T) {
 	if !jsonEqual(got.Settings, profile.AgentConfig) {
 		t.Fatalf("recorded settings = %s, want the profile's agent_config %s", got.Settings, profile.AgentConfig)
 	}
+}
+
+// TestQuickCreateRun drives a quick-create claim, which has no issue: the run
+// must complete without reading or transitioning one. The fixture harness does
+// not run the multica CLI, so the created issue itself is not exercised.
+func TestQuickCreateRun(t *testing.T) {
+	rf := startRun(t, fixtureTaskImage, "fixture", fixtureProfile(), "qc")
+	m := rf.multicaServer
+	rf.task.Kind = multicaclient.KindQuickCreate
+	rf.task.IssueID, rf.task.IssueStatus = "", ""
+	rf.task.QuickCreatePrompt = "the login button is broken"
+	taskName, err := ax.TaskName(ax.RuntimeKey(rf.cfg.Multica.WorkspaceID, rf.cfg.Multica.BridgeName, rf.cfg.Multica.Provider), "quick-create", rf.task.TaskID)
+	if err != nil {
+		t.Fatalf("derive task name: %v", err)
+	}
+	rf.taskName = taskName
+	deleteTaskLater(t, rf.ax, rf.cfg.AX.Atespace, taskName)
+
+	if err := rf.handle(t); err != nil {
+		t.Fatalf("HandleTask: %v (multica calls: %s)", err, m.summary())
+	}
+	if run := rf.run(t); run.Status != "done" || run.Kind != journal.RunKindQuickCreate || run.ActorName != taskName {
+		t.Fatalf("run = %s/%s on %q, want done/quick-create on %q (multica calls: %s)", run.Status, run.Kind, run.ActorName, taskName, m.summary())
+	}
+	if !strings.Contains(m.completeOutput(), fixture.Reply) {
+		t.Fatalf("completion output = %q, want the fixture reply", m.completeOutput())
+	}
+	if got := m.callsFor("get-issue"); got != 0 {
+		t.Fatalf("issue reads = %d, want 0", got)
+	}
+	if got := m.statusSequence(); len(got) != 0 {
+		t.Fatalf("issue status transitions = %v, want none", got)
+	}
+	waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, taskName, "SUSPENDED", 60*time.Second)
 }
 
 // TestRecreatedTaskStartsPromptly changes the task spec between two runs of
@@ -714,6 +748,7 @@ func newMulticaFixture(t *testing.T) *multicaFixture {
 	mux.HandleFunc("GET /api/issues/{id}", func(w http.ResponseWriter, _ *http.Request) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		m.calls["get-issue"]++
 		writeFixtureJSON(w, map[string]any{
 			"id":          m.issueID,
 			"title":       "Integration fixture issue",

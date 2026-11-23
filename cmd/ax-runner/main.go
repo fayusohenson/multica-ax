@@ -1,12 +1,12 @@
-// Command ax-task-runner is the actor images' harness-neutral task runner:
-// a thin wrapper over github.com/google/ax/runner, installed as
-// /usr/local/bin/ax-task-runner (the container command AX sets, and the image
+// Command ax-runner is the actor images' harness-neutral task runner: a thin
+// wrapper over github.com/google/ax/runner, installed as
+// /usr/local/bin/ax-runner (the container command AX sets, and the image
 // ENTRYPOINT).
 //
-// It supervises /usr/local/bin/multica-agent-server when the Task names
-// neither commands nor a goal, so the image also boots standalone. The Task
-// and Workspace come from AX_TASK_YAML and AX_WORKSPACE_YAML, or from
-// --task-file and --workspace-file for local runs.
+// It waits for ax-server to push the Task and Workspace, or reads them from
+// AX_TASK_YAML and AX_WORKSPACE_YAML, or --task-file and --workspace-file for
+// local runs. A Task with neither commands nor a goal runs
+// /usr/local/bin/multica-agent-server.
 package main
 
 import (
@@ -51,7 +51,7 @@ type flags struct {
 
 func parseFlags(args []string) (flags, error) {
 	var f flags
-	fs := flag.NewFlagSet("ax-task-runner", flag.ContinueOnError)
+	fs := flag.NewFlagSet("ax-runner", flag.ContinueOnError)
 	fs.StringVar(&f.taskFile, "task-file", "", "Read the Task YAML from this file instead of AX_TASK_YAML")
 	fs.StringVar(&f.workspaceFile, "workspace-file", "", "Read the Workspace YAML from this file instead of AX_WORKSPACE_YAML")
 	fs.IntVar(&f.port, "port", runner.DefaultPort, "Port for the probe and guest server")
@@ -75,13 +75,12 @@ func buildConfig(f flags) (runner.Config, error) {
 		Port:          f.port,
 		MetadataPort:  f.metadataPort,
 		OnCommandExit: onCommandExit,
+		PrepareTask:   prepareTask,
 	}
-	// As upstream: without a Task the runner pulls its command and env from
-	// ax-server, which is how AX delivers spec.commands and spec.env.
+	// As upstream: without a Task the runner waits for ax-server's push.
 	if task.GetMetadata() == nil && f.taskFile == "" && os.Getenv("AX_TASK_YAML") == "" {
-		cfg.PullMode = true
+		cfg.AwaitPush = true
 	} else {
-		withDefaultCommand(&task)
 		cfg.Task = &task
 	}
 	if ws.GetMetadata() != nil {
@@ -93,20 +92,22 @@ func buildConfig(f flags) (runner.Config, error) {
 	return cfg, nil
 }
 
-// withDefaultCommand points a Task with neither commands nor a goal at the
-// agent server. A goal without commands keeps upstream's launcher lookup.
-func withDefaultCommand(task *v1alpha1.Task) {
+// prepareTask points a Task with neither commands nor a goal at the agent
+// server. A goal without commands keeps upstream's launcher lookup.
+func prepareTask(task *v1alpha1.Task, _ *v1alpha1.Workspace) (*v1alpha1.Task, error) {
 	if len(task.GetSpec().GetCommands()) > 0 || task.GetSpec().GetGoal().GetText() != "" {
-		return
+		return task, nil
 	}
 	if task.Spec == nil {
 		task.Spec = &v1alpha1.TaskSpec{}
 	}
 	task.Spec.Commands = []string{defaultAgentServer}
+	return task, nil
 }
 
-// onCommandExit only logs: the runner keeps the sandbox up and inspectable
-// after the agent server exits instead of crash-looping the container.
+// onCommandExit only logs. Exiting would not help: Substrate reports a crash
+// only when the whole sandbox dies, so the task would stay WORKING without
+// its probe port. The runner keeps the sandbox up and inspectable instead.
 func onCommandExit(e runner.CommandExit) {
 	if e.Err != nil {
 		slog.Error("agent server exited", "pid", e.Pid, "exitCode", e.ExitCode, "error", e.Err)

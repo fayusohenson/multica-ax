@@ -5,7 +5,7 @@
 !go.sum
 !cmd
 cmd/*
-!cmd/ax-task-runner
+!cmd/ax-runner
 !cmd/multica-agent-server
 !internal
 internal/*

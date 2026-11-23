@@ -277,6 +277,13 @@ model_provider = "multica"
 
 [features]
 unbounded_connection_retries = false
+plugins = false
+
+[analytics]
+enabled = false
+
+[tools.experimental_request_user_input]
+enabled = false
 
 [model_providers.multica]
 name = "multica"
@@ -324,6 +331,16 @@ default_tools_approval_mode = "approve"
 	config, err = os.ReadFile(filepath.Join(home, "config.toml"))
 	require.NoError(t, err)
 	require.NotContains(t, string(config), "mcp_servers")
+}
+
+func TestConfigureWebTools(t *testing.T) {
+	for webTools, want := range map[string]bool{"": false, "builtin": false, agentapi.WebToolsOff: true} {
+		h := Harness{StateDir: t.TempDir()}
+		require.NoError(t, h.Configure(context.Background(), "/w", agentapi.RunConfig{WebTools: webTools}))
+		config, err := os.ReadFile(filepath.Join(h.codexHome("/w"), configFile))
+		require.NoError(t, err)
+		require.Equal(t, want, strings.Contains(string(config), "\nweb_search = \"disabled\"\n"), webTools)
+	}
 }
 
 func TestConfigureRejectsBadServers(t *testing.T) {

@@ -13,7 +13,7 @@ func task(metaName, atespace string, mutate ...func(*v1alpha1.Task)) *v1alpha1.T
 	tk := &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: metaName, Atespace: atespace},
 		Spec: &v1alpha1.TaskSpec{
-			Commands: []string{"/usr/local/bin/ax-task-runner"},
+			Commands: []string{"/usr/local/bin/multica-agent-server"},
 			Env:      []*v1alpha1.EnvVar{{Name: "MULTICA_AGENT_SERVER_PASSWORD", Value: "hunter2"}},
 		},
 	}

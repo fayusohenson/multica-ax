@@ -6,6 +6,7 @@
 package opencode
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -80,15 +81,24 @@ func renderConfig(cfg agentapi.RunConfig) (string, error) {
 		}
 	}
 	// Nobody can answer a permission prompt or a question form in a headless
-	// turn, so both would stall it; the task itself is the sandbox. The
-	// operator's settings may still override this.
-	current["permission"] = json.RawMessage(`{"*":"allow","question":"deny"}`)
+	// turn, so both would stall it; the task itself is the sandbox. websearch
+	// asks for a provider in a form, then calls a third-party search API that
+	// egress denies. The operator's settings may still override this.
+	current["permission"] = json.RawMessage(`{"*":"allow","question":"deny","websearch":"deny"}`)
 	if len(cfg.Settings) > 0 {
 		var settings map[string]json.RawMessage
 		if err := json.Unmarshal(cfg.Settings, &settings); err != nil {
 			return "", fmt.Errorf("opencode: settings must be a JSON object: %w", err)
 		}
 		maps.Copy(current, settings)
+	}
+	if cfg.WebTools == agentapi.WebToolsOff {
+		// Also covers fetch() in the execute (code mode) tool.
+		permission, err := denyWebTools(current["permission"])
+		if err != nil {
+			return "", err
+		}
+		current["permission"] = permission
 	}
 
 	servers := make(map[string]mcpServer, len(cfg.MCPServers))
@@ -122,6 +132,37 @@ func renderConfig(cfg agentapi.RunConfig) (string, error) {
 		return "", fmt.Errorf("opencode: encode config: %w", err)
 	}
 	return string(encoded), nil
+}
+
+// denyWebTools appends webfetch and websearch denies to an OpenCode permission
+// value. Rules are last-match-wins in key order, so the order is preserved and
+// a string value becomes {"*": value} first.
+func denyWebTools(permission json.RawMessage) (json.RawMessage, error) {
+	var action string
+	if bytes.HasPrefix(permission, []byte{'"'}) && json.Unmarshal(permission, &action) == nil {
+		permission, _ = json.Marshal(map[string]string{"*": action})
+	}
+	invalid := errors.New("opencode: settings.permission must be a string or JSON object")
+	dec := json.NewDecoder(bytes.NewReader(permission))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, invalid
+	}
+	out := []byte{'{'}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, invalid
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, invalid
+		}
+		if key := tok.(string); key != "webfetch" && key != "websearch" {
+			k, _ := json.Marshal(key)
+			out = append(append(append(append(out, k...), ':'), value...), ',')
+		}
+	}
+	return append(out, `"webfetch":"deny","websearch":"deny"}`...), nil
 }
 
 // mcpServer is OpenCode's MCP server entry.
