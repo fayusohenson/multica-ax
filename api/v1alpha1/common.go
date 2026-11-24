@@ -120,7 +120,8 @@ const (
 	// manage. If it lost its app.kubernetes.io/managed-by label, re-add it.
 	ReasonWorkerConflict = "WorkerConflict"
 	// ReasonPolicyUnavailable reports a failed grant in the credential
-	// provider's namespace policy, or a failed provider restart after one.
+	// provider's namespace policy (a missing one when the operator does not
+	// manage the policy), or a failed provider restart after one.
 	ReasonPolicyUnavailable = "PolicyUnavailable"
 )
 

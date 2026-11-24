@@ -326,9 +326,12 @@ func (o *Orchestrator) persistRecoveredTurn(ctx context.Context, r *journal.Run,
 
 // failResumedRun terminally fails a run whose resume failed.
 func (o *Orchestrator) failResumedRun(ctx context.Context, r *journal.Run, cause error) error {
-	return o.failWithCause(ctx, r, cause,
-		"run could not be resumed after a bridge restart",
-		"run failed while resuming after a bridge restart", "resume-failed")
+	notice := "run failed while resuming after a bridge restart"
+	if errors.Is(cause, errStreamLost) {
+		// The lost stream already posted its notice.
+		notice = ""
+	}
+	return o.failWithCause(ctx, r, cause, "run could not be resumed after a bridge restart", notice, "resume-failed")
 }
 
 // failWithCause terminally fails a run and returns cause, joined with the

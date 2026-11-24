@@ -772,6 +772,28 @@ func TestNamespacePolicySharedByRuntimes(t *testing.T) {
 	requirePolicyGrants(t, r, "other", testNamespace)
 }
 
+func TestNamespacePolicyReadOnly(t *testing.T) {
+	rt := testRuntime()
+	r, c := newTestReconciler(t, rt, testProfileCR("main"))
+	cs := withProviderPolicy(r, false)
+	r.PolicyReadOnly = true
+
+	reconcileOK(t, r, rt)
+	msg := requireReady(t, c, rt, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPolicyUnavailable).Message
+	require.Contains(t, msg, "allowedNamespaces: ["+testNamespace+"]")
+	for _, a := range cs.Actions() {
+		require.Equal(t, "get", a.GetVerb(), "a read-only policy must not be written or the provider restarted")
+	}
+
+	r.PolicyReadOnly = false
+	reconcileOK(t, r, rt)
+	r.PolicyReadOnly = true
+	cs.ClearActions()
+	reconcileOK(t, r, rt)
+	requireReady(t, c, rt, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending)
+	require.Zero(t, providerRestarts(cs))
+}
+
 func TestNamespacePolicyFailures(t *testing.T) {
 	t.Run("grant denied", func(t *testing.T) {
 		rt := testRuntime()

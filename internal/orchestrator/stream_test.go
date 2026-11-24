@@ -519,6 +519,7 @@ func TestStreamLoop_ChannelCloseBeforeTurnEndFails(t *testing.T) {
 	// loop), so every close reconnects until the budget is spent.
 	orch.recoveredTurnWait = 30 * time.Millisecond
 	orch.attachBackoff = time.Millisecond
+	orch.streamReconnect = 100 * time.Millisecond
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 
@@ -584,25 +585,217 @@ func TestStreamLoop_ReconnectsAfterCloseWhileTurnRunning(t *testing.T) {
 	require.Equal(t, statusFinalizing, got.Status)
 }
 
-// A router that keeps closing the stream fails the run after
-// maxStreamReconnects re-opens instead of spinning until the deadline.
-func TestStreamLoop_ReconnectBudgetExhaustedFailsRun(t *testing.T) {
+// A stream that stays lost for the whole reconnect window fails the run with
+// one worker-lost notice.
+func TestHandleTask_ReconnectWindowExhaustedFailsRun(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
-	orch.recoveredTurnWait = 20 * time.Millisecond
 	orch.attachBackoff = time.Millisecond
-	r := streamingRun(t, h, issueTask(), "")
+	orch.streamReconnect = 100 * time.Millisecond
+	task := chatTask()
+	h.prov.sess.eventsErrs = slices.Repeat([]error{errors.New("router: 503")}, 1000)
 
+	start := time.Now()
+	err := orch.HandleTask(context.Background(), task)
+	require.ErrorIs(t, err, errStreamLost)
+	require.ErrorContains(t, err, "no event stream for 100ms")
+	require.ErrorContains(t, err, "router: 503")
+	require.GreaterOrEqual(t, time.Since(start), orch.streamReconnect, "the whole window is spent")
+	require.Greater(t, h.prov.sess.eventCallCount(), 2, "subscribe is retried inside the window")
+
+	r, err := h.store.Run(context.Background(), task.RunID)
+	require.NoError(t, err)
+	require.Equal(t, statusFailed, r.Status)
+	requireWorkerLostNotice(t, h, task)
+	require.Empty(t, h.mc.completionSnapshot())
+}
+
+func requireWorkerLostNotice(t *testing.T, h *harness, task multicaclient.Task) {
+	t.Helper()
+	posts := h.mc.transcriptSnapshot()
+	require.NotEmpty(t, posts)
+	last := posts[len(posts)-1].msg
+	require.Equal(t, "error", last.Type)
+	require.Equal(t, workerLostNotice, last.Content)
+	require.Equal(t, task.TaskID+":worker-lost", last.IdempotencyKey)
+	n := 0
+	for _, p := range posts {
+		if p.msg.Content == workerLostNotice {
+			n++
+		}
+	}
+	require.Equal(t, 1, n, "the loss is reported once")
+}
+
+// Transient subscribe failures, as while Substrate re-places the actor, are
+// retried and the run completes with its reply.
+func TestHandleTask_ReconnectsAfterTransientSubscribeFailures(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	orch.attachBackoff = time.Millisecond
+	task := chatTask()
+	h.prov.sess.eventsErrs = slices.Repeat([]error{errors.New("dial router: connection refused")}, 3)
+	h.prov.sess.events = []provider.Event{msg("1", "the reply"), turnEnd("2")}
+
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+	require.Equal(t, 4, h.prov.sess.eventCallCount())
+	completions := h.mc.completionSnapshot()
+	require.Len(t, completions, 1)
+	require.Equal(t, "the reply", completions[0].output)
+	posts := h.mc.transcriptSnapshot()
+	require.Len(t, posts, 1, "only the reply, no loss notice")
+	require.Equal(t, "the reply", posts[0].msg.Content)
+	require.Empty(t, h.mc.failedSnapshot())
+}
+
+// A cancel while the stream is being re-opened cancels the run, and the task
+// token stays set until the run ends.
+func TestHandleTask_CancelDuringReconnectBackoff(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	orch.attachBackoff = time.Millisecond
+	orch.taskStatusInterval = 5 * time.Millisecond
+	task := chatTask()
+	h.prov.sess.eventsErrs = slices.Repeat([]error{errors.New("router: 503")}, 1000)
+
+	done := make(chan error, 1)
+	go func() { done <- orch.HandleTask(context.Background(), task) }()
+	require.Eventually(t, func() bool { return h.prov.sess.eventCallCount() >= 3 }, 5*time.Second, time.Millisecond)
+	write, ok := h.creds.lastWrite()
+	require.True(t, ok)
+	require.Equal(t, task.AuthToken, write.value, "the token is not cleared while the run reconnects")
+
+	h.mc.setTaskStatus("cancelled")
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, errRunCancelled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancel must stop the reconnecting run")
+	}
+	r, err := h.store.Run(context.Background(), task.RunID)
+	require.NoError(t, err)
+	require.Equal(t, statusCancelled, r.Status)
+	require.Empty(t, h.mc.failedSnapshot())
+	for _, p := range h.mc.transcriptSnapshot() {
+		require.NotEqual(t, workerLostNotice, p.msg.Content)
+	}
+	write, _ = h.creds.lastWrite()
+	require.Equal(t, "", write.value, "the token is cleared once the run ends")
+}
+
+// A crashed actor will not come back, so the run fails without waiting out
+// the window.
+func TestStreamLoop_CrashedActorFailsFast(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.attachBackoff = time.Millisecond
+	task := issueTask()
+	r := streamingRun(t, h, task, "")
+	seedTask(t, sub, h.cfg, r.ActorName)
+	require.NoError(t, sub.Client.(*axtest.FakeClient).CrashTask(context.Background(), h.cfg.AX.Atespace, r.ActorName))
 	closed := make(chan provider.Event)
 	close(closed)
 	h.prov.sess.eventsCh = closed
-	turn := &turnState{}
 
-	err := orch.streamLoop(context.Background(), &r, h.prov.sess, turn)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "ended before turn completion")
-	require.Equal(t, maxStreamReconnects+1, h.prov.sess.eventCallCount(),
-		"the initial subscribe plus one per reconnect budget unit")
+	err := orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{})
+	require.ErrorContains(t, err, "sandbox crashed")
+	require.Equal(t, 1, h.prov.sess.eventCallCount())
+	requireWorkerLostNotice(t, h, task)
+}
+
+// runningTask seeds r's task in AX as running.
+func runningTask(t *testing.T, h *harness, sub *recAX, r journal.Run) {
+	t.Helper()
+	seedTask(t, sub, h.cfg, r.ActorName)
+	require.NoError(t, sub.Client.(*axtest.FakeClient).SetTaskState(context.Background(), h.cfg.AX.Atespace, r.ActorName, v1.TaskState_TASK_STATE_WORKING))
+}
+
+// A router that answers but cannot reach a running task's agent server means
+// the agent server exited, so the run fails after the grace, not the window.
+func TestStreamLoop_AgentServerExitedOnRunningTaskFails(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.attachBackoff = time.Millisecond
+	orch.agentServerGrace = 30 * time.Millisecond
+	task := issueTask()
+	r := streamingRun(t, h, task, "")
+	runningTask(t, h, sub, r)
+	unreachable := errors.Join(errors.New("HTTP 503: upstream connect error"), provider.ErrAgentUnreachable)
+	h.prov.sess.eventsErrs = slices.Repeat([]error{unreachable}, 1000)
+
+	err := orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{})
+	require.ErrorIs(t, err, errStreamLost)
+	require.ErrorIs(t, err, provider.ErrAgentUnreachable)
+	posts := h.mc.transcriptSnapshot()
+	require.Len(t, posts, 1)
+	require.Equal(t, agentExitedNotice, posts[0].msg.Content)
+	require.Equal(t, task.TaskID+":"+agentExitedKey, posts[0].msg.IdempotencyKey)
+}
+
+// An unreachable router, e.g. a restart or partition, gets the whole window
+// even while AX reports the task running.
+func TestStreamLoop_UnreachableRouterOutlastsAgentGrace(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.attachBackoff = time.Millisecond
+	orch.agentServerGrace = time.Millisecond
+	task := issueTask()
+	r := streamingRun(t, h, task, "")
+	runningTask(t, h, sub, r)
+	h.prov.sess.eventsErrs = slices.Repeat([]error{errors.New("ax: dial router: connection refused")}, 6)
+	h.prov.sess.events = []provider.Event{msg("1", "reply"), turnEnd("2")}
+
+	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{}))
+	require.Equal(t, statusFinalizing, r.Status)
+	require.Equal(t, 7, h.prov.sess.eventCallCount())
+	posts := h.mc.transcriptSnapshot()
+	require.Len(t, posts, 1)
+	require.Equal(t, "reply", posts[0].msg.Content)
+}
+
+// A new loss starts its own agent-server grace: an earlier loss's 503s do not
+// count against it.
+func TestStreamLoop_AgentGraceResetsPerLoss(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.recoveredTurnWait = time.Millisecond
+	orch.attachBackoff = time.Millisecond
+	orch.agentServerGrace = 30 * time.Millisecond
+	r := streamingRun(t, h, issueTask(), "")
+	runningTask(t, h, sub, r)
+	unreachable := errors.Join(errors.New("HTTP 503"), provider.ErrAgentUnreachable)
+	h.prov.sess.eventsErrs = []error{unreachable, unreachable, nil, unreachable}
+	first, last := make(chan provider.Event), make(chan provider.Event)
+	h.prov.sess.extraCh = []<-chan provider.Event{first}
+	h.prov.sess.eventsCh = last
+	go func() {
+		first <- msg("1", "progress")
+		time.Sleep(3 * orch.agentServerGrace)
+		close(first)
+		last <- turnEnd("2")
+		close(last)
+	}()
+
+	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{}))
+	require.Equal(t, statusFinalizing, r.Status)
+	require.Equal(t, 5, h.prov.sess.eventCallCount())
+}
+
+// An agent server that no longer has the session cannot finish the turn.
+func TestStreamLoop_SessionGoneFailsFast(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	task := issueTask()
+	r := streamingRun(t, h, task, "")
+	h.prov.sess.eventsErrs = []error{provider.ErrSessionGone}
+
+	err := orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{})
+	require.ErrorIs(t, err, provider.ErrSessionGone)
+	requireWorkerLostNotice(t, h, task)
 }
 
 // A cursor past the session's end (the agent server lost events) restarts the
@@ -625,31 +818,40 @@ func TestStreamLoop_CursorAheadResetsToSessionEnd(t *testing.T) {
 	require.Equal(t, "6", got.EventCursor)
 }
 
-// The reconnect budget bounds consecutive failures: a stream that delivers
-// progress before every close is re-opened indefinitely.
-func TestStreamLoop_EventResetsReconnectBudget(t *testing.T) {
+// Progress closes a loss: a stream that delivers an event before every close
+// is re-opened past the reconnect window.
+func TestStreamLoop_EventResetsReconnectWindow(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
-	orch.recoveredTurnWait = 20 * time.Millisecond
+	orch.recoveredTurnWait = time.Millisecond
 	orch.attachBackoff = time.Millisecond
+	orch.streamReconnect = 60 * time.Millisecond
 	r := streamingRun(t, h, issueTask(), "")
 
-	stream := func(evs ...provider.Event) chan provider.Event {
-		ch := make(chan provider.Event, len(evs))
-		for _, ev := range evs {
-			ch <- ev
+	var streams []chan provider.Event
+	for range 8 {
+		streams = append(streams, make(chan provider.Event))
+	}
+	h.prov.sess.eventsCh = streams[0]
+	for _, ch := range streams[1:] {
+		h.prov.sess.extraCh = append(h.prov.sess.extraCh, ch)
+	}
+	go func() {
+		for i, ch := range streams {
+			time.Sleep(20 * time.Millisecond)
+			if i == len(streams)-1 {
+				ch <- turnEnd("99")
+			} else {
+				ch <- msg(strconv.Itoa(i+1), "b")
+			}
+			close(ch)
 		}
-		close(ch)
-		return ch
-	}
-	h.prov.sess.eventsCh = stream(msg("1", "a"))
-	for i := 2; i <= maxStreamReconnects+3; i++ {
-		h.prov.sess.extraCh = append(h.prov.sess.extraCh, stream(msg(strconv.Itoa(i), "b")))
-	}
-	h.prov.sess.extraCh = append(h.prov.sess.extraCh, stream(turnEnd("99")))
+	}()
 
+	start := time.Now()
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{}))
 	require.Equal(t, statusFinalizing, r.Status)
+	require.Greater(t, time.Since(start), orch.streamReconnect, "the run outlived one window")
 }
 
 func TestStreamLoop_TranscriptRetryExhaustionKeepsCursor(t *testing.T) {

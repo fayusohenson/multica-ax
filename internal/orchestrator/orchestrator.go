@@ -70,6 +70,14 @@ const (
 	defaultAttachBackoff  = time.Second
 	// defaultNewTaskStartWindow covers a cold worker pulling a large actor image on a new task's first boot.
 	defaultNewTaskStartWindow = 5 * time.Minute
+	// defaultStreamReconnectWindow bounds how long a run re-opens a lost event
+	// stream, e.g. while Substrate re-places its actor after a worker loss.
+	defaultStreamReconnectWindow = 5 * time.Minute
+	// defaultAgentServerGrace is how long the router may report a running
+	// task's agent server unreachable before it is presumed exited.
+	// shortcut: a router-to-worker or control-plane outage this long also
+	// reads as an exit; tell them apart if Substrate ever reports it.
+	defaultAgentServerGrace = time.Minute
 	// defaultResumeRetryBudget bounds waiting for room in a full worker pool.
 	defaultResumeRetryBudget = time.Minute
 	// defaultRecoveredTurnWait bounds the WaitIdle probe that decides whether a
@@ -166,6 +174,8 @@ type Orchestrator struct {
 	attachAttempts      int
 	attachBackoff       time.Duration
 	newTaskStartWindow  time.Duration
+	streamReconnect     time.Duration
+	agentServerGrace    time.Duration
 	recoveredTurnWait   time.Duration
 	idleWatch           time.Duration
 	wedgedInterval      time.Duration
@@ -278,6 +288,8 @@ func New(d Deps) *Orchestrator {
 		attachAttempts:      defaultAttachAttempts,
 		attachBackoff:       defaultAttachBackoff,
 		newTaskStartWindow:  defaultNewTaskStartWindow,
+		streamReconnect:     defaultStreamReconnectWindow,
+		agentServerGrace:    defaultAgentServerGrace,
 		recoveredTurnWait:   defaultRecoveredTurnWait,
 		idleWatch:           defaultIdleWatchThreshold,
 		wedgedInterval:      defaultWedgedInterval,

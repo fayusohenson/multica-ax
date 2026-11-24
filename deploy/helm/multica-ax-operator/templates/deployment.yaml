@@ -46,6 +46,7 @@ spec:
             {{- end }}
             - --credential-provider-namespace={{ .Values.credentialProvider.namespace }}
             - --credential-provider-deployment={{ .Values.credentialProvider.deployment }}
+            - --manage-namespace-policy={{ .Values.credentialProvider.managePolicy }}
             {{- if .Values.defaults.bridgeImage }}
             - --bridge-image={{ .Values.defaults.bridgeImage }}
             {{- end }}

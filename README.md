@@ -13,21 +13,26 @@ Design and security model: [`docs/architecture.md`](docs/architecture.md).
 ## Prerequisites
 
 - Kubernetes 1.37+.
-- Agent Substrate with the `k8s.io` credential provider, the bridge's ServiceAccount in
-  the router's ingress allowlist, and a WorkerPool with at least one replica:
+- Agent Substrate with the `k8s.io` credential provider, the bridge's and ax-server's
+  ServiceAccounts in the router's ingress allowlist, and a WorkerPool with at least one
+  replica:
 
   ```sh
   # from a Substrate checkout
   go run ./cmd/ate-setup deploy ate-system \
     --credential-provider='{"name":"k8s.io"}' \
-    --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client,spiffe://cluster.local/ns/multica-system/sa/multica-ax
+    --ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client,spiffe://cluster.local/ns/ax-system/sa/ax-server,spiffe://cluster.local/ns/multica-system/sa/multica-ax
   ```
 
-  Worker limits must exceed the task resources.
+  Re-running `ate-setup` replaces the list, so keep ax-server's ID: without it no task
+  starts. Operator-managed workers run as `multica-ax-<runtime>` (see below). Worker
+  limits must exceed the task resources.
 - AX at `775f5ad` (`AX_REF` in `.mise/tasks/kind-up`):
   `ax install --server-image <image@sha256:...>` (`make images` in that checkout).
   Actor images must match the multica-ax release. Without `ax install`, grant the
-  ax-server ServiceAccount a Substrate bootstrap owner.
+  ax-server ServiceAccount a Substrate bootstrap owner and the router allowlist entry,
+  and let it reach the router (`ATENET_ROUTER_ADDR` plus the pod-identity and router CA
+  certificates AX's `deploy/ax-server.yaml` projects).
 - A Multica workspace ID, a user token (PAT) and the `multica` CLI.
 - A digest-pinned actor image per harness: `ghcr.io/fayusohenson/multica-ax-actor-{opencode,claude-code,codex}`.
 
@@ -162,7 +167,9 @@ documents every field.
   Every namespace with a runtime of a class shares its credential namespace.
 - The operator grants each atespace its credential namespace in the credential
   provider's policy and restarts the provider (`credentialProvider.*`, default
-  `ate-system/k8s-credential-provider`). Grants outlive their runtime.
+  `ate-system/k8s-credential-provider`). Grants outlive their runtime. If Helm or GitOps
+  owns the policy ConfigMap, set `credentialProvider.managePolicy=false`: the operator
+  then only checks the grant and reports the missing entry as `PolicyUnavailable`.
 - The operator does not run `setup`. Per runtime, add
   `spiffe://cluster.local/ns/<ns>/sa/multica-ax-<runtime>` to the router's
   `--ingress-allowed-spiffe-ids`, and create the credential Secrets its profiles and
@@ -175,8 +182,8 @@ documents every field.
   `InvalidSpec`, `ClassUnavailable`, `SecretUnavailable`, `ProfileUnavailable`,
   `AgentUnavailable` (agent ID source missing), `AgentUnresolved` (empty),
   `AgentConflict`, `ConfigMapConflict`, `WorkerConflict` (a same-named object the
-  runtime does not manage) and `PolicyUnavailable` (policy grant or provider restart
-  failed).
+  runtime does not manage) and `PolicyUnavailable` (policy grant missing or failed, or
+  provider restart failed).
 - `setup --check` verifies AX, credential Secrets, the namespace policy and workspace
   access. Restart the credential provider after changing its policy.
 - "Create with agent" needs the bundled `multica` CLI; a custom `task_image` must ship

@@ -73,6 +73,8 @@ type MulticaRuntimeReconciler struct {
 	// ProviderRestarter restarts CredentialProvider, the provider Deployment.
 	ProviderRestarter  kube.DeploymentRestarter
 	CredentialProvider types.NamespacedName
+	// PolicyReadOnly only checks the grant, for a policy that Helm or GitOps owns.
+	PolicyReadOnly bool
 	// shortcut: in memory, so a restart that failed before the operator
 	// restarted is not retried; persist it on the provider if that matters.
 	providerRestartPending atomic.Bool
@@ -215,7 +217,7 @@ func wireVisibility(v multicavaxv1alpha1.Visibility) string {
 
 // ensureNamespacePolicy lets atespace's tasks read credentials from namespace
 // and restarts the credential provider, which reads its policy only at
-// startup, once after the policy changes.
+// startup, once after the policy changes. With PolicyReadOnly it only checks.
 func (r *MulticaRuntimeReconciler) ensureNamespacePolicy(ctx context.Context, atespace, namespace string) error {
 	if r.NamespacePolicy == nil {
 		return nil
@@ -225,6 +227,10 @@ func (r *MulticaRuntimeReconciler) ensureNamespacePolicy(ctx context.Context, at
 		return fmt.Errorf("read the credential provider's namespace policy: %w", err)
 	}
 	if !slices.Contains(allowed, namespace) {
+		if r.PolicyReadOnly {
+			return fmt.Errorf("the credential provider's namespace policy does not grant atespace %q namespace %q; add {atespace: %s, allowedNamespaces: [%s]} and restart the provider",
+				atespace, namespace, atespace, namespace)
+		}
 		if err := r.NamespacePolicy.EnsureAllowed(ctx, atespace, namespace); err != nil {
 			return fmt.Errorf("grant atespace %q namespace %q in the credential provider's namespace policy: %w", atespace, namespace, err)
 		}

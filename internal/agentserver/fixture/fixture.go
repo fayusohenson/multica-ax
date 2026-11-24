@@ -1,8 +1,9 @@
 // Package fixture is a scripted agentserver.Harness for the kind integration
 // suite; it never calls a model. Every turn answers with Reply, except an
 // EgressPrefix prompt, which makes one outbound request from inside the
-// sandbox so the suite can exercise the egress gateway, and a prompt holding
-// ExitMarker, which exits the agent server mid-turn. Configure records the
+// sandbox so the suite can exercise the egress gateway, a prompt holding
+// ExitMarker, which exits the agent server mid-turn, and a prompt holding
+// SlowMarker, which streams progress for SlowTurn before answering. Configure records the
 // RunConfig at ConfigFile so the suite can assert what the bridge sent.
 package fixture
 
@@ -37,6 +38,12 @@ const (
 	// ExitMarker anywhere in a prompt makes the agent server exit with
 	// status 1 before the turn answers.
 	ExitMarker = "fixture:exit"
+	// SlowMarker anywhere in a prompt makes the turn emit a progress part
+	// every slowTick for SlowTurn before the reply.
+	SlowMarker = "fixture:slow"
+	// SlowTurn is how long a SlowMarker turn streams before it answers.
+	SlowTurn = 60 * time.Second
+	slowTick = 5 * time.Second
 
 	defaultEgressHeader = "X-Egress-Test"
 	// egressPlaceholder is the header value the gateway must replace.
@@ -97,6 +104,16 @@ func (Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunConf
 func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi.Event)) (string, error) {
 	if strings.Contains(t.Prompt, ExitMarker) {
 		os.Exit(1)
+	}
+	if strings.Contains(t.Prompt, SlowMarker) {
+		for i := range int(SlowTurn / slowTick) {
+			emit(agentapi.Event{Kind: agentapi.EventMessagePart, Text: fmt.Sprintf("fixture progress %d", i+1)})
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(slowTick):
+			}
+		}
 	}
 	text := Reply
 	if raw, ok := strings.CutPrefix(t.Prompt, EgressPrefix); ok {

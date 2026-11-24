@@ -30,6 +30,8 @@ defaults:
 credentialProvider:
   namespace: ate-system
   deployment: k8s-credential-provider
+  # false only checks the grants, for a policy ConfigMap that Helm or GitOps owns.
+  managePolicy: true
 
 # "0" disables the metrics endpoint.
 metricsBindAddress: ":8080"

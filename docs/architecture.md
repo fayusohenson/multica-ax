@@ -78,8 +78,11 @@ Bridge packages:
    the prompt with the model in the harness's form.
 5. **Stream.** Events stream over SSE. Each transcript post happens before the
    durable cursor advances, so a restart resumes after the last reported
-   event. The stream drops during long model calls; a budget of consecutive
-   reconnects from the cursor handles that.
+   event. A dropped stream (router restart or partition, worker loss while
+   Substrate re-places the actor) is re-opened from the cursor for up to 5
+   minutes; past that, or once the actor crashed or lost the session, the run
+   fails with one error transcript. A router that cannot reach a running
+   task's agent server for a minute means it exited, and fails the run sooner.
 6. **Finalize.** On `turn_end` the bridge completes the Multica task, moves the
    issue to `in_review`, clears the task token, and suspends the task. The
    TTL reaper deletes idle tasks and their gateways.
@@ -206,6 +209,13 @@ race to write one status.
   `MULTICA_AGENT_SERVER_PASSWORD`. The bridge refuses to start without it. The
   password is in the task's `spec.env`, which `ax get task` shows in plain
   text, so scope it to one deployment and rotate it deliberately.
+- **Router allowlist.** Any allowlisted identity may reach any actor on any
+  port, and the runner takes the first task pushed to it without checking the
+  sender. Another runtime's bridge could push its own task to a new actor
+  before ax-server does and run it under that task's egress rules (ax-server
+  then fails the task), or CONNECT to another task's agent server, guarded
+  only by `MULTICA_AGENT_SERVER_PASSWORD`. Treat all bridges sharing a router
+  as one trust domain and allowlist only them, ax-server and `atenet-client`.
 - **Debug shells.** A profile's `debug` sets `spec.debug`, so cluster admins
   with `ax ssh` access can open a shell in its tasks. Off by default.
 - **Transport.** The router tunnel is always TLS, with mTLS through projected

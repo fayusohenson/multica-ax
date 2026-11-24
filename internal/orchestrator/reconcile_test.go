@@ -184,6 +184,30 @@ func TestReconcile_ResumesStreamingFromCursor(t *testing.T) {
 	require.Equal(t, "two\nthree", got.FinalText)
 }
 
+// A resumed run whose stream is lost reports the loss once, without a second
+// resume-failed notice.
+func TestReconcile_ResumedStreamLostReportsOnce(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	task := repoless(issueTask())
+	r := leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Status = statusStreaming
+		rr.EventCursor = "1"
+		rr.Payload = sanitizedPayload(t, task)
+	})
+	h.prov.sess.eventsErrs = []error{provider.ErrSessionGone}
+
+	require.Error(t, orch.Reconcile(context.Background()))
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusFailed, got.Status)
+	posts := h.mc.transcriptSnapshot()
+	require.Len(t, posts, 1, "one notice for the loss")
+	require.Equal(t, workerLostNotice, posts[0].msg.Content)
+	require.Len(t, h.mc.failedSnapshot(), 1)
+}
+
 // Durable FinalText seeds the resumed turn.
 func TestReconcile_ResumedStreamKeepsPersistedFinalText(t *testing.T) {
 	h := newHarness(t, testConfig())

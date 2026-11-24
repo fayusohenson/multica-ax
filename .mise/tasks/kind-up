@@ -39,7 +39,7 @@ OPENCODE_MOCK_MODEL_IMAGE="${OPENCODE_MOCK_MODEL_REPO:-localhost:${REGISTRY_PORT
 CLAUDE_CODE_IMAGE="${CLAUDE_CODE_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-claude-code}:${CLAUDE_CODE_IMAGE_TAG:-it}"
 CODEX_IMAGE="${CODEX_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-codex}:${CODEX_IMAGE_TAG:-it}"
 # Workers the operator renders run as multica-ax-<runtime>; add them here.
-INGRESS_SPIFFE_IDS="${INTEGRATION_INGRESS_SPIFFE_IDS:-spiffe://cluster.local/ns/${CREDENTIAL_NS}/sa/multica-ax,spiffe://cluster.local/ns/ate-system/sa/atenet-client}"
+INGRESS_SPIFFE_IDS="${INTEGRATION_INGRESS_SPIFFE_IDS:-spiffe://cluster.local/ns/${CREDENTIAL_NS}/sa/multica-ax,spiffe://cluster.local/ns/${AX_NAMESPACE}/sa/ax-server,spiffe://cluster.local/ns/ate-system/sa/atenet-client}"
 
 die() {
   echo "error: $*" >&2

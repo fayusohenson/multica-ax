@@ -11,6 +11,7 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/fayusohenson/multica-ax/internal/provider"
+	v1 "github.com/google/ax/pkg/apis/v1alpha1"
 )
 
 // cursorFlushTimeout bounds journal writes made on a detached context after
@@ -22,9 +23,25 @@ const cursorFlushTimeout = 5 * time.Second
 // call can be silent for minutes and a false alarm costs only one probe.
 const defaultIdleWatchThreshold = 2 * time.Minute
 
-// maxStreamReconnects bounds how many consecutive times streamLoop re-opens a
-// stream that closed while the turn was still running; a new event resets it.
-const maxStreamReconnects = 3
+// maxStreamBackoff caps the delay between event stream re-opens.
+const maxStreamBackoff = 10 * time.Second
+
+// healthyStreamAfter is how long a re-opened stream must stay open to end its
+// loss; it exceeds agentclient's idle timeout, so the stream carried
+// keepalives.
+const healthyStreamAfter = 90 * time.Second
+
+// Notices posted once when a run's event stream cannot be recovered.
+const (
+	workerLostNotice  = "The worker running this task was lost and the turn could not be recovered. Trigger the task again to retry."
+	agentExitedNotice = "The agent server of this task stopped mid-turn and the turn could not be recovered. Trigger the task again to retry."
+	workerLostKey     = "worker-lost"
+	agentExitedKey    = "agent-exited"
+)
+
+// errStreamLost marks a run failed by failLostStream, which already posted
+// its notice.
+var errStreamLost = errors.New("orchestrator: event stream could not be recovered")
 
 // errStreamRecovered reports that a silent stream's turn was recovered from
 // session history and durably committed as finalizing.
@@ -128,32 +145,89 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 
 	// subscribe opens the stream after cursor. A cursor past the session's end
 	// means the agent server lost events, so it restarts at the current end.
-	subscribe := func(cursor string) (<-chan provider.Event, error) {
+	// Only a failed journal write is not retryable.
+	subscribe := func(cursor string) (_ <-chan provider.Event, retryable bool, _ error) {
 		events, err := sess.Events(sctx, cursor)
 		if errors.Is(err, provider.ErrCursorAhead) {
 			o.logger.Warn("event cursor is past the session's end; resetting it", "run", r.ID, "cursor", cursor)
 			latest, lerr := sess.LatestEventID(sctx)
 			if lerr != nil {
-				return nil, fmt.Errorf("orchestrator: reset event cursor for run %q: %w", r.ID, lerr)
+				return nil, true, fmt.Errorf("orchestrator: reset event cursor for run %q: %w", r.ID, lerr)
 			}
 			lastSeen, _ = parseEventSeq(latest)
 			durableSeq = lastSeen
 			turn.Cursor = latest
 			if err := flush(sctx, true); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			events, err = sess.Events(sctx, latest)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("orchestrator: subscribe to provider events for run %q: %w", r.ID, err)
+			return nil, true, fmt.Errorf("orchestrator: subscribe to provider events for run %q: %w", r.ID, err)
 		}
-		return events, nil
+		return events, true, nil
 	}
-	events, err := subscribe(r.EventCursor)
-	if err != nil {
+
+	// A lost stream is re-opened with capped backoff until the reconnect
+	// window, counted from the loss, runs out; a new event closes the loss.
+	var (
+		events   <-chan provider.Event
+		retry    <-chan time.Time
+		lostAt   time.Time
+		openedAt time.Time
+		// agentDownSince is when the router first answered that the agent
+		// server is unreachable while AX reported the task running; lastLoss
+		// is the loss's latest cause.
+		agentDownSince time.Time
+		lastLoss       error
+		backoff        = o.attachBackoff
+	)
+	workerLost := func(cause error) error {
+		return o.failLostStream(ctx, r, workerLostNotice, workerLostKey, cause)
+	}
+	lose := func(cause error) error {
+		if lostAt.IsZero() {
+			lostAt, agentDownSince = time.Now(), time.Time{}
+		}
+		lastLoss = cause
+		if time.Since(lostAt) >= o.streamReconnect {
+			return workerLost(fmt.Errorf("no event stream for %s: %w", o.streamReconnect, cause))
+		}
+		events = nil
+		retry = time.After(backoff)
+		backoff = min(2*backoff, maxStreamBackoff)
+		return nil
+	}
+	open := func() error {
+		cursor := turn.Cursor
+		if lastSeen > 0 {
+			cursor = strconv.FormatInt(lastSeen, 10)
+		}
+		ch, retryable, err := subscribe(cursor)
+		switch {
+		case err == nil:
+			events, openedAt = ch, time.Now()
+			return nil
+		case errors.Is(err, provider.ErrSessionGone):
+			return workerLost(err)
+		case !retryable, errors.Is(err, provider.ErrSessionClosed), sctx.Err() != nil:
+			return joinStreamErr(err)
+		}
+		o.logger.Warn("provider event stream unavailable; retrying", "run", r.ID, "error", err)
+		return lose(err)
+	}
+	// probe runs the idle probe; a session the agent server no longer has
+	// cannot finish the turn.
+	probe := func() error {
+		err := o.probeIdleStream(sctx, r, sess, turn)
+		if errors.Is(err, provider.ErrSessionGone) {
+			return workerLost(err)
+		}
 		return err
 	}
-	reconnects := 0
+	if err := open(); err != nil {
+		return err
+	}
 
 	// Poll Multica while streaming so a cancel, delete or server-side end
 	// stops the sandbox turn. The first poll is one interval away.
@@ -175,10 +249,30 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 			}
 			// A silently dead stream must self-heal rather than run the
 			// turn to its deadline.
-			if time.Since(lastEventAt) >= o.idleWatch {
-				if err := o.probeIdleStream(sctx, r, sess, turn); err != nil {
+			if events != nil && time.Since(lastEventAt) >= o.idleWatch {
+				if err := probe(); err != nil {
 					return ignoreStreamRecovered(err)
 				}
+			}
+
+		case <-retry:
+			retry = nil
+			// A router that cannot reach the agent server of a running task
+			// means it exited: AX does not watch it, and the next run restarts
+			// it. Any other failure, such as an unreachable router, gets the
+			// whole window.
+			switch t := o.lostStreamTask(sctx, r); {
+			case isCrashedTask(t):
+				return workerLost(errors.New("the task's sandbox crashed"))
+			case !errors.Is(lastLoss, provider.ErrAgentUnreachable) || t.GetStatus().GetState() != v1.TaskState_TASK_STATE_WORKING:
+				agentDownSince = time.Time{}
+			case agentDownSince.IsZero():
+				agentDownSince = time.Now()
+			case time.Since(agentDownSince) >= o.agentServerGrace:
+				return o.failLostStream(ctx, r, agentExitedNotice, agentExitedKey, lastLoss)
+			}
+			if err := open(); err != nil {
+				return err
 			}
 
 		case ev, ok := <-events:
@@ -189,22 +283,16 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 				if sctx.Err() != nil {
 					return deadlineErr
 				}
-				// The stream closed (router restart, network blip) while the
+				// The stream closed (router restart, worker loss) while the
 				// run is alive. The agent loop decides: idle means the turn
-				// settled, busy means re-open the stream.
-				if err := o.probeIdleStream(sctx, r, sess, turn); err != nil {
+				// settled, busy or unreachable means re-open the stream.
+				if err := probe(); err != nil {
 					return ignoreStreamRecovered(err)
 				}
-				reconnects++
-				if reconnects > maxStreamReconnects {
-					return fmt.Errorf("orchestrator: event stream ended before turn completion for run %q", r.ID)
+				if time.Since(openedAt) >= healthyStreamAfter {
+					lostAt, backoff = time.Time{}, o.attachBackoff
 				}
-				sleepCtx(sctx, o.attachBackoff)
-				cursor := turn.Cursor
-				if lastSeen > 0 {
-					cursor = strconv.FormatInt(lastSeen, 10)
-				}
-				if events, err = subscribe(cursor); err != nil {
+				if err := lose(errors.New("event stream ended before turn completion")); err != nil {
 					return err
 				}
 				continue
@@ -215,10 +303,11 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 			if valid && seq <= lastSeen && ev.Kind != provider.EventError {
 				continue
 			}
+			// Only progress, not a replay, closes a loss.
+			lostAt, backoff = time.Time{}, o.attachBackoff
 			if valid && seq > lastSeen {
 				lastSeen = seq
 			}
-			reconnects = 0
 			o.observeEventLag(ev)
 
 			switch ev.Kind {
@@ -338,10 +427,37 @@ func (o *Orchestrator) probeIdleStream(ctx context.Context, r *journal.Run, sess
 		return errStreamRecovered
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, provider.ErrSessionClosed):
 		return nil
+	case errors.Is(err, provider.ErrSessionGone):
+		return err
 	default:
 		o.logger.Debug("idle-stream probe failed; retrying on the next tick", "run", r.ID, "error", err)
 		return nil
 	}
+}
+
+// failLostStream posts notice once and returns the run's errStreamLost
+// failure for the caller to mark and report.
+func (o *Orchestrator) failLostStream(ctx context.Context, r *journal.Run, notice, key string, cause error) error {
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cursorFlushTimeout)
+	defer cancel()
+	if err := o.postRunNotice(nctx, r, "error", notice, key); err != nil {
+		o.logger.Warn("post lost-stream notice failed", "run", r.ID, "error", err)
+	}
+	return fmt.Errorf("%w for run %q: %w", errStreamLost, r.ID, cause)
+}
+
+// lostStreamTask returns the run's AX task, or nil when it cannot be read.
+func (o *Orchestrator) lostStreamTask(ctx context.Context, r *journal.Run) *v1.Task {
+	if r.ActorName == "" {
+		return nil
+	}
+	gctx, cancel := context.WithTimeout(ctx, statusPollTimeout)
+	defer cancel()
+	t, err := o.ax.GetTask(gctx, o.axAtespace(), r.ActorName)
+	if err != nil {
+		return nil
+	}
+	return t
 }
 
 // postEventTranscript posts one event as a Multica transcript message, with

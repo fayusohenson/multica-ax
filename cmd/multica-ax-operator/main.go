@@ -35,7 +35,7 @@ func run() int {
 	var (
 		metricsAddr, probeAddr, watchNamespace string
 		bridgeImage, defaultTaskImage          string
-		enableLeaderElection                   bool
+		enableLeaderElection, managePolicy     bool
 		provider                               types.NamespacedName
 	)
 
@@ -54,6 +54,8 @@ func run() int {
 		"namespace of the credential provider Deployment and its namespace policy ConfigMap (CREDENTIAL_PROVIDER_NAMESPACE supplies the default)")
 	fs.StringVar(&provider.Name, "credential-provider-deployment", cmp.Or(os.Getenv("CREDENTIAL_PROVIDER_DEPLOYMENT"), "k8s-credential-provider"),
 		"credential provider Deployment, restarted after a namespace policy grant (CREDENTIAL_PROVIDER_DEPLOYMENT supplies the default)")
+	fs.BoolVar(&managePolicy, "manage-namespace-policy", true,
+		"grant runtimes in the credential provider's namespace policy; false only checks it, for a policy that Helm or GitOps owns")
 
 	opts := zap.Options{}
 	opts.BindFlags(fs)
@@ -120,6 +122,7 @@ func run() int {
 		NamespacePolicy:    kube.NewK8sNamespacePolicy(clientset, provider.Namespace),
 		ProviderRestarter:  kube.NewK8sDeploymentRestarter(clientset),
 		CredentialProvider: provider,
+		PolicyReadOnly:     !managePolicy,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "cannot register the MulticaRuntime controller")

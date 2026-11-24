@@ -242,3 +242,39 @@ func TestClosedSession(t *testing.T) {
 	_, err = sess.SendPrompt(ctx, "x")
 	require.ErrorIs(t, err, provider.ErrSessionClosed)
 }
+
+func TestEventsMissingSession(t *testing.T) {
+	p := newProvider(t, &scripted{}, t.TempDir()).(*client)
+	_, err := p.session(agentapi.Session{ID: "ses_missing"}).Events(context.Background(), "")
+	require.ErrorIs(t, err, provider.ErrSessionGone)
+}
+
+// A stream that goes silent, without even a keepalive, is closed so the
+// caller re-dials instead of waiting on a dead tunnel.
+func TestEventsIdleStreamCloses(t *testing.T) {
+	prev := streamIdleTimeout
+	streamIdleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { streamIdleTimeout = prev })
+	hc := pipenet.Serve(t.Cleanup, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}), nil)
+	events, err := New("x", hc).(*client).session(agentapi.Session{ID: "s"}).Events(context.Background(), "")
+	require.NoError(t, err)
+	select {
+	case _, ok := <-events:
+		require.False(t, ok)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a silent stream must close")
+	}
+}
+
+func TestEventsRouterCannotReachAgentServer(t *testing.T) {
+	hc := pipenet.Serve(t.Cleanup, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream connect error", http.StatusServiceUnavailable)
+	}), nil)
+	_, err := New("x", hc).(*client).session(agentapi.Session{ID: "s"}).Events(context.Background(), "")
+	require.ErrorIs(t, err, provider.ErrAgentUnreachable)
+}

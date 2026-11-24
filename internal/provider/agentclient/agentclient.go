@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/provider"
@@ -27,6 +28,11 @@ const (
 	// caller can still detect an oversized file.
 	maxFileContentBytes = 10<<20 + 1
 )
+
+// streamIdleTimeout ends an event stream that delivered nothing, not even the
+// agent server's 15s keepalive: a tunnel to a lost worker can stay open
+// without a peer. A variable so tests can shorten it.
+var streamIdleTimeout = time.Minute
 
 type client struct {
 	name string
@@ -114,12 +120,15 @@ func (s *session) Events(ctx context.Context, sinceID string) (<-chan provider.E
 		return nil, err
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
+	idleTimeout := streamIdleTimeout
+	idle := time.AfterFunc(idleTimeout, cancel)
 	path := s.path("/events")
 	if sinceID != "" {
 		path += "?" + url.Values{"after": {sinceID}}.Encode()
 	}
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, path, nil)
 	if err != nil {
+		idle.Stop()
 		cancel()
 		return nil, err
 	}
@@ -129,14 +138,25 @@ func (s *session) Events(ctx context.Context, sinceID string) (<-chan provider.E
 		err = statusError(resp)
 		_ = resp.Body.Close()
 	}
-	if isStatus(err, http.StatusRequestedRangeNotSatisfiable) {
+	switch {
+	case isStatus(err, http.StatusRequestedRangeNotSatisfiable):
 		err = errors.Join(err, provider.ErrCursorAhead)
+	case isStatus(err, http.StatusNotFound):
+		err = errors.Join(err, provider.ErrSessionGone)
+	case isStatus(err, http.StatusBadGateway), isStatus(err, http.StatusServiceUnavailable), isStatus(err, http.StatusGatewayTimeout):
+		// The router answered inside the tunnel but could not reach the port.
+		err = errors.Join(err, provider.ErrAgentUnreachable)
 	}
 	if err != nil {
+		idle.Stop()
 		cancel()
+		// Pooled tunnels may lead to a worker that is gone; re-dial next time.
+		s.hc.CloseIdleConnections()
 		return nil, fmt.Errorf("agentclient: events: %w", err)
 	}
 
+	// The timer also bounded Do; from here it bounds silence.
+	idle.Reset(idleTimeout)
 	s.mu.Lock()
 	s.streams[&cancel] = struct{}{}
 	s.mu.Unlock()
@@ -146,12 +166,16 @@ func (s *session) Events(ctx context.Context, sinceID string) (<-chan provider.E
 		defer close(out)
 		defer func() { _ = resp.Body.Close() }()
 		defer func() {
+			idle.Stop()
 			s.mu.Lock()
 			delete(s.streams, &cancel)
 			s.mu.Unlock()
 			cancel()
+			if ctx.Err() == nil {
+				s.hc.CloseIdleConnections()
+			}
 		}()
-		readSSE(resp.Body, func(data []byte) bool {
+		readSSE(idleReader{r: resp.Body, timer: idle, timeout: idleTimeout}, func(data []byte) bool {
 			var e agentapi.Event
 			if json.Unmarshal(data, &e) != nil {
 				return true
@@ -165,6 +189,21 @@ func (s *session) Events(ctx context.Context, sinceID string) (<-chan provider.E
 		})
 	}()
 	return out, nil
+}
+
+// idleReader pushes its timer back on every read that returns data.
+type idleReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (r idleReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.timeout)
+	}
+	return n, err
 }
 
 // readSSE calls fn with each event's data until fn returns false or the

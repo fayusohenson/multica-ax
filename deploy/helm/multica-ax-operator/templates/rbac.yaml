@@ -55,6 +55,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "multica-ax-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- if .Values.credentialProvider.managePolicy }}
 ---
 # Restarts the credential provider after a namespace policy change; the
 # ClusterRole already covers the policy ConfigMap. Hand-maintained: the
@@ -87,3 +88,4 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "multica-ax-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}

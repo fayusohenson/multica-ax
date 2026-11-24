@@ -21,9 +21,15 @@ type MCPServer = agentapi.MCPServer
 // ErrSessionClosed is returned by every Session method after Close.
 var ErrSessionClosed = errors.New("provider: session is closed")
 
-// ErrSessionGone is returned by Provider.Attach and Session.WaitIdle when the
-// server has no such session, so callers start a fresh one instead of retrying.
+// ErrSessionGone is returned by Provider.Attach, Session.Events and
+// Session.WaitIdle when the server has no such session, so callers start a
+// fresh one instead of retrying.
 var ErrSessionGone = errors.New("provider: session is gone")
+
+// ErrAgentUnreachable is returned by Session.Events when the route to the
+// agent server answered but the agent server did not, e.g. it exited inside a
+// running actor.
+var ErrAgentUnreachable = errors.New("provider: agent server unreachable")
 
 // ErrCursorAhead is returned by Session.Events when sinceID is past the end of
 // the session's events: the server lost events the client saw, so the client
