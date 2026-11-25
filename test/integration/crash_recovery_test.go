@@ -321,6 +321,7 @@ func TestAgentServerExitRecovers(t *testing.T) {
 
 			second := rf.task
 			second.RunID, second.TaskID = second.RunID+"-2", second.TaskID+"-2"
+			second.PriorSessionID = exitedSession // as Multica hands back the pinned session
 			if err := rf.multica.StartTask(rf.ctx, second); err != nil {
 				t.Fatalf("StartTask: %v", err)
 			}

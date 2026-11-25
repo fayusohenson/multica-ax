@@ -55,10 +55,16 @@ Bridge packages:
 
 1. **Claim.** `ClaimLoop` long-polls Multica. A claimed task is journaled
    before any side effect.
-2. **Ensure the task.** Issue and chat entities map to one long-lived AX task
-   each, named deterministically from the runtime's identity (workspace,
-   bridge name, provider) and the Multica entity ID, so runtimes sharing an
-   atespace never share a task. Squad and quick-create runs get one task per
+2. **Ensure the task.** Each (agent, issue) pair and each chat session (itself
+   per agent) maps to one long-lived AX task, named deterministically from the
+   runtime's identity (workspace, bridge name, provider) and those IDs
+   (`multica-<runtime>-issue-<agent>-<issue>`, hash-shortened to 63
+   characters), so agents on one issue and runtimes sharing an atespace never
+   share a task. Tasks carry `multica.io/kind`, `multica.io/agent` and
+   `multica.io/issue` (or `multica.io/chat-session`, `multica.io/task`)
+   labels on the Task (visible through the AX API; AX has no label
+   selector).
+   Squad and quick-create runs get one task per
    run, never resumed by another run and reaped by the TTL sweep. The bridge
    derives the gateway rules from the profile, creates the per-task Gateway,
    then creates the Task (suspended) with the profile's image (`task_image`,
@@ -72,7 +78,11 @@ Bridge packages:
 3. **Rotate the task token.** The run's task-scoped Multica token is written
    to a Kubernetes Secret that the gateway's Multica rule references.
 4. **Converse.** The bridge dials the atenet router's CONNECT-TLS listener and
-   tunnels plain HTTP to the agent server on port 4096. It attaches to the journaled session, or starts a new one,
+   tunnels plain HTTP to the agent server on port 4096. It attaches to the
+   journaled session when the claim's `prior_session_id` names it, else starts
+   a new one on the kept task and re-runs the idempotent bootstrap (a fetch in
+   an existing clone), pins it in Multica
+   (`POST /api/daemon/tasks/{id}/session`) and reports it again on completion,
    applies the run config (`PUT /v1/sessions/{id}/config`: the agent's MCP
    servers, skill directories and the profile's `agent_config`), and sends
    the prompt with the model in the harness's form.
@@ -242,3 +252,10 @@ race to write one status.
   bridge's dial retries cover this.
 - The AX API is pre-stable. `github.com/google/ax` is pinned to a commit and
   bumped deliberately, together with `AX_REF` in `.mise/tasks/kind-up`.
+- Only the latest session of a task resumes: a rerun whose
+  `prior_session_id` names an older one starts a new conversation. Issue
+  tasks from v0.3.0 and earlier were shared by all agents on an issue; they
+  are left idle and reaped by the TTL sweep, and each agent's first run after
+  the upgrade clones a fresh workspace. Those versions never reported
+  sessions, so the first chat turn after the upgrade starts a new
+  conversation.

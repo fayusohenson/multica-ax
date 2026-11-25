@@ -1027,6 +1027,7 @@ func TestHandleTask_PriorCursorSeeding(t *testing.T) {
 				return nil
 			})
 			seedTask(t, sub, h.cfg, taskName(task))
+			task.PriorSessionID = tc.priorSession
 
 			// The fake attach always returns session "sess-1".
 			h.prov.sess.latestID = tc.latestID

@@ -359,6 +359,26 @@ func TestPostTranscript(t *testing.T) {
 	require.Contains(t, msgs[0], "created_at")
 }
 
+// The provider session reaches Multica as its resume pointer: pinned mid-run,
+// then on completion and failure.
+func TestTaskSessionReported(t *testing.T) {
+	fx, c := newTestClient(t)
+	ctx := context.Background()
+	task := Task{TaskID: "task-1", SessionID: "sess-1"}
+
+	require.NoError(t, c.PinTaskSession(ctx, task))
+	require.NoError(t, c.CompleteTask(ctx, task, "done"))
+	require.NoError(t, c.FailTask(ctx, task, "boom"))
+	require.NoError(t, c.PinTaskSession(ctx, Task{TaskID: "task-2"}), "no session is a no-op")
+
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	require.Equal(t, map[string]any{"session_id": "sess-1"}, fx.taskBodies["task-1/session"])
+	require.Equal(t, map[string]any{"output": "done", "session_id": "sess-1"}, fx.taskBodies["task-1/complete"])
+	require.Equal(t, "sess-1", fx.failed["task-1"]["session_id"])
+	require.NotContains(t, fx.taskBodies, "task-2/session")
+}
+
 func TestSetIssueStatus(t *testing.T) {
 	fx, c := newTestClient(t)
 	task := Task{IssueID: "issue-1", AuthToken: "mat_token"}

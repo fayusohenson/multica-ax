@@ -523,6 +523,7 @@ func runTask(r *journal.Run) multicaclient.Task {
 		WorkspaceID: r.WorkspaceID,
 		AgentID:     r.AgentID,
 		Kind:        string(r.Kind),
+		SessionID:   r.ProviderSessionID,
 	}
 }
 
@@ -546,6 +547,7 @@ func taskFromRun(r *journal.Run) (multicaclient.Task, error) {
 	fill(&task.Kind, string(r.Kind))
 	fill(&task.WorkspaceID, r.WorkspaceID)
 	fill(&task.AgentID, r.AgentID)
+	fill(&task.SessionID, r.ProviderSessionID)
 	return task, nil
 }
 

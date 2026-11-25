@@ -66,6 +66,9 @@ type Task struct {
 	ChatMessage   string
 
 	PriorSessionID string
+	// SessionID is the run's provider session, reported to Multica as the
+	// resume pointer it hands back as PriorSessionID.
+	SessionID string
 
 	RepoURL string
 
@@ -215,6 +218,9 @@ type Client interface {
 	PostTranscript(ctx context.Context, task Task, msg TranscriptMessage) error
 	CompleteTask(ctx context.Context, task Task, output string) error
 	FailTask(ctx context.Context, task Task, errMsg string) error
+	// PinTaskSession records task.SessionID as the task's resume pointer
+	// mid-run; it is a no-op without one.
+	PinTaskSession(ctx context.Context, task Task) error
 	CancelAck(ctx context.Context, task Task) error
 	PostComment(ctx context.Context, task Task, body string) ([]TriggerOutcome, error)
 	RecordSquadEvaluation(ctx context.Context, task Task, eval Evaluation) error

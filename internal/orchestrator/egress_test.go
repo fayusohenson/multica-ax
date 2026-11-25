@@ -21,6 +21,7 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/kube"
+	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 )
 
 // egressConfig enables every egress input; the Multica URL's host (not its
@@ -527,6 +528,19 @@ func TestEnsureTask_ResumeSkipsGateway(t *testing.T) {
 	for _, call := range []string{"CreateGateway", "UpdateGateway", "DeleteGateway", "CreateTask"} {
 		require.NotContains(t, calls, call)
 	}
+}
+
+// Created tasks carry their Multica identity as labels.
+func TestBuildTaskSpec_Labels(t *testing.T) {
+	orch := newHarness(t, testConfig()).orchestrator(newRecAX())
+	labels := func(task multicaclient.Task) map[string]string {
+		return orch.buildTaskSpec("t", task, taskShape{}, "t").GetMetadata().GetLabels()
+	}
+	require.Equal(t, map[string]string{"multica.io/kind": "issue", "multica.io/agent": "agent-1", "multica.io/issue": "issue-1"}, labels(issueTask()))
+	chat := multicaclient.Task{Kind: "chat", AgentID: "agent-1", ChatSessionID: "chat-1", TaskID: "task-1"}
+	require.Equal(t, map[string]string{"multica.io/kind": "chat", "multica.io/agent": "agent-1", "multica.io/chat-session": "chat-1"}, labels(chat))
+	squad := multicaclient.Task{Kind: "squad", AgentID: "agent/bad", TaskID: "task-1"}
+	require.Equal(t, map[string]string{"multica.io/kind": "squad", "multica.io/task": "task-1"}, labels(squad), "an invalid value is omitted")
 }
 
 // The reaper treats an already-deleted task and gateway as reaped and drops

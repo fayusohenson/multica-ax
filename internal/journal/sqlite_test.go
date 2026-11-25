@@ -128,7 +128,7 @@ func TestRunsPersistSanitizedPayload(t *testing.T) {
 func TestRunStatementsCoverAllColumns(t *testing.T) {
 	stmts := []runStatements{sqliteStmts, pgStmts}
 	for _, st := range stmts {
-		for _, stmt := range []string{st.insert, st.update, st.selectByID, st.latestByActor} {
+		for _, stmt := range []string{st.insert, st.update, st.selectByID, st.latestReadyByActor} {
 			for _, col := range runColumns {
 				require.Contains(t, stmt, col, "statement %q missing column %q", stmt, col)
 			}
@@ -143,11 +143,11 @@ func TestRunStatementsCoverAllColumns(t *testing.T) {
 	require.True(t, strings.HasSuffix(pgStmts.update, "WHERE id=$19"), pgStmts.update)
 }
 
-func TestLatestRunByActor(t *testing.T) {
+func TestLatestReadyRunByActor(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 
-	got, ok, err := s.LatestRunByActor(ctx, "nobody")
+	got, ok, err := s.LatestReadyRunByActor(ctx, "nobody")
 	require.NoError(t, err)
 	require.False(t, ok)
 	require.Equal(t, Run{}, got)
@@ -162,11 +162,16 @@ func TestLatestRunByActor(t *testing.T) {
 	other := mkRun("run-other", "claimed")
 	other.ActorName = "actor-other"
 	other.UpdatedAt = base.Add(2 * time.Minute)
-	for _, r := range []Run{other, older, newer} {
+	// A run that failed before its task was ready journaled no fingerprint.
+	unready := mkRun("run-unready", "failed")
+	unready.ActorName = "actor-latest"
+	unready.Fingerprint = ""
+	unready.UpdatedAt = base.Add(3 * time.Minute)
+	for _, r := range []Run{other, older, newer, unready} {
 		require.NoError(t, s.CreateRun(ctx, r))
 	}
 
-	got, ok, err = s.LatestRunByActor(ctx, "actor-latest")
+	got, ok, err = s.LatestReadyRunByActor(ctx, "actor-latest")
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, "run-newer", got.ID)
@@ -374,7 +379,7 @@ func TestSQLitePing(t *testing.T) {
 
 // Stored timestamps must sort chronologically as TEXT; RFC3339Nano would put
 // ".1Z" after ".12Z".
-func TestLatestRunByActorSubMillisecondOrder(t *testing.T) {
+func TestLatestReadyRunByActorSubMillisecondOrder(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 
@@ -388,7 +393,7 @@ func TestLatestRunByActorSubMillisecondOrder(t *testing.T) {
 	require.NoError(t, s.CreateRun(ctx, older))
 	require.NoError(t, s.CreateRun(ctx, newer))
 
-	got, ok, err := s.LatestRunByActor(ctx, "actor-ts")
+	got, ok, err := s.LatestReadyRunByActor(ctx, "actor-ts")
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, "run-ts-newer", got.ID)

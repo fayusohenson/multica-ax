@@ -82,9 +82,10 @@ type Store interface {
 	Run(ctx context.Context, id string) (Run, error)
 	// RunsByStatus returns runs in any of statuses, ordered by updated_at, id.
 	RunsByStatus(ctx context.Context, statuses ...RunStatus) ([]Run, error)
-	// LatestRunByActor returns the most recently updated run for an actor; ok
-	// is false when there is none.
-	LatestRunByActor(ctx context.Context, actorName string) (r Run, ok bool, err error)
+	// LatestReadyRunByActor returns the most recently updated run for an actor
+	// that journaled a ready task (a fingerprint); ok is false when there is
+	// none.
+	LatestReadyRunByActor(ctx context.Context, actorName string) (r Run, ok bool, err error)
 	// TouchActor upserts an actor's last-activity time.
 	TouchActor(ctx context.Context, actorName string, at time.Time) error
 	// StaleActors returns, sorted, the actors last active strictly before before.
@@ -174,7 +175,7 @@ func checkSchemaVersion(v int) error {
 
 // runStatements are the run queries rendered for one SQL dialect.
 type runStatements struct {
-	insert, update, selectByID, latestByActor string
+	insert, update, selectByID, latestReadyByActor string
 }
 
 func newRunStatements(ph placeholder) runStatements {
@@ -188,10 +189,10 @@ func newRunStatements(ph placeholder) runStatements {
 		sets[i] = c + "=" + ph(i)
 	}
 	return runStatements{
-		insert:        fmt.Sprintf("INSERT INTO runs (%s) VALUES (%s)", runColumnList, strings.Join(values, ", ")),
-		update:        fmt.Sprintf("UPDATE runs SET %s WHERE id=%s", strings.Join(sets, ", "), ph(len(sets))),
-		selectByID:    fmt.Sprintf("SELECT %s FROM runs WHERE id=%s", runColumnList, ph(0)),
-		latestByActor: fmt.Sprintf("SELECT %s FROM runs WHERE actor_name=%s ORDER BY updated_at DESC, id DESC LIMIT 1", runColumnList, ph(0)),
+		insert:             fmt.Sprintf("INSERT INTO runs (%s) VALUES (%s)", runColumnList, strings.Join(values, ", ")),
+		update:             fmt.Sprintf("UPDATE runs SET %s WHERE id=%s", strings.Join(sets, ", "), ph(len(sets))),
+		selectByID:         fmt.Sprintf("SELECT %s FROM runs WHERE id=%s", runColumnList, ph(0)),
+		latestReadyByActor: fmt.Sprintf("SELECT %s FROM runs WHERE actor_name=%s AND fingerprint<>'' ORDER BY updated_at DESC, id DESC LIMIT 1", runColumnList, ph(0)),
 	}
 }
 
@@ -258,9 +259,9 @@ func (s *reader) Run(ctx context.Context, id string) (Run, error) {
 	return scanRun(s.db.QueryRowContext(ctx, s.stmts.selectByID, id))
 }
 
-// LatestRunByActor implements Store.
-func (s *reader) LatestRunByActor(ctx context.Context, actorName string) (Run, bool, error) {
-	r, err := scanRun(s.db.QueryRowContext(ctx, s.stmts.latestByActor, actorName))
+// LatestReadyRunByActor implements Store.
+func (s *reader) LatestReadyRunByActor(ctx context.Context, actorName string) (Run, bool, error) {
+	r, err := scanRun(s.db.QueryRowContext(ctx, s.stmts.latestReadyByActor, actorName))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, false, nil
 	}

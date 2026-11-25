@@ -405,9 +405,11 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	}
 	defer unlockTask()
 	// The fingerprint and session are journaled only once the task is ready
-	// (ensureTask). Until then they come from the task's previous run; with no
-	// prior run they stay empty, so an unjournaled task is recreated rather
-	// than trusted.
+	// (ensureTask). Until then they come from the task's previous ready run;
+	// with none they stay empty, so an unjournaled task is recreated rather
+	// than trusted. Multica decides resumption: the session is kept only when
+	// the claim names it, otherwise the run starts a new conversation in the
+	// same workspace.
 	r := journal.Run{
 		ID:            task.RunID,
 		TaskID:        task.TaskID,
@@ -421,14 +423,17 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		Deadline:      time.Now().UTC().Add(o.cfg.AX.RunDeadline),
 		Status:        statusClaimed,
 	}
-	prior, ok, err := o.store.LatestRunByActor(ctx, taskName)
+	prior, ok, err := o.store.LatestReadyRunByActor(ctx, taskName)
 	if err != nil {
 		return fmt.Errorf("orchestrator: latest run for task %q: %w", taskName, err)
 	}
 	hasPrior := ok && prior.ID != task.RunID
 	if hasPrior {
 		r.Fingerprint = prior.Fingerprint
-		r.ProviderSessionID = prior.ProviderSessionID
+		// shortcut: only the latest session resumes; a rerun naming an older journaled one starts fresh, look it up by ID if reruns need it.
+		if task.PriorSessionID != "" && task.PriorSessionID == prior.ProviderSessionID {
+			r.ProviderSessionID = prior.ProviderSessionID
+		}
 	}
 
 	if err := o.store.CreateRun(ctx, r); err != nil {
@@ -458,6 +463,13 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 			_ = sess.Close(context.WithoutCancel(ctx))
 		}
 	}()
+	// Pinned now so a failed or cancelled run still leaves Multica's resume
+	// pointer on this session; completion reports it again.
+	task.SessionID = r.ProviderSessionID
+	if err := o.multica.PinTaskSession(ctx, task); err != nil {
+		o.logger.Warn("pin provider session in Multica failed; the next claim may start a new conversation",
+			"run", r.ID, "error", err)
+	}
 
 	if err := o.rotateTaskToken(ctx, r.ActorName, task); err != nil {
 		o.markFailed(ctx, r.ID)
@@ -469,8 +481,8 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		_ = o.clearTaskToken(cctx, r.ActorName)
 	}()
 
-	// Materialized every run: tasks are reused across agents, and a previous
-	// agent's skills and MCP servers must not survive into this turn.
+	// Materialized every run: the agent's skills and MCP servers may have
+	// changed, and stale ones must not survive into this turn.
 	notices, err := o.materializeAgentConfig(ctx, task, sess, profile)
 	if err != nil {
 		o.markFailed(ctx, r.ID)
@@ -617,6 +629,10 @@ func (o *Orchestrator) ClaimLoop(ctx context.Context) error {
 			defer cancel()
 			if err := o.HandleTask(runCtx, task); err != nil && !isRemoteTermination(err) {
 				fctx, fcancel := context.WithTimeout(context.WithoutCancel(runCtx), failureTeardownTimeout)
+				// The journaled session keeps Multica's resume pointer even if the pin failed.
+				if r, rerr := o.store.Run(fctx, task.RunID); rerr == nil {
+					task.SessionID = r.ProviderSessionID
+				}
 				_ = o.multica.FailTask(fctx, task, err.Error())
 				fcancel()
 			}

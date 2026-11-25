@@ -621,6 +621,7 @@ type fakeMultica struct {
 	heartbeatCh chan struct{}
 
 	failed     []multicaclient.Task
+	pinned     []string
 	canceled   []multicaclient.Task
 	claimQueue []multicaclient.Task
 	claimCh    chan struct{}
@@ -773,6 +774,13 @@ func (f *fakeMultica) FailTask(ctx context.Context, task multicaclient.Task, _ s
 	defer f.mu.Unlock()
 	f.failed = append(f.failed, task)
 	f.failCtxErrs = append(f.failCtxErrs, ctx.Err())
+	return nil
+}
+
+func (f *fakeMultica) PinTaskSession(_ context.Context, task multicaclient.Task) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pinned = append(f.pinned, task.SessionID)
 	return nil
 }
 
@@ -1918,6 +1926,7 @@ func handleTwice(t *testing.T, h *harness, sub *recAX, orch *Orchestrator, mutat
 	second := issueTask()
 	second.RunID = "run-2"
 	second.TaskID = "task-2"
+	second.PriorSessionID = "sess-1"
 	if mutate != nil {
 		mutate(&second)
 	}
@@ -1993,6 +2002,141 @@ func TestHandleTask_SecondRunAttachFailureFallsBackToStart(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "sess-1", r.ProviderSessionID)
 	require.True(t, r.BootstrapDone)
+}
+
+// A run that failed before its task was ready journaled nothing to inherit, so
+// the next run resumes from the last ready one instead of recreating the task.
+func TestHandleTask_UnreadyRunDoesNotRecreateTask(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	second := handleTwice(t, h, sub, orch, nil)
+	failed := issueTask()
+	failed.RunID, failed.TaskID = "run-failed", "task-failed"
+	seedRun(t, h, failed, "", "")
+	require.NoError(t, h.store.UpdateRun(context.Background(), failed.RunID, func(r *journal.Run) error {
+		r.Status = statusFailed
+		return nil
+	}))
+
+	require.NoError(t, orch.HandleTask(context.Background(), second))
+
+	require.NotContains(t, sub.callSnapshot(), "CreateTask")
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
+	require.Equal(t, []string{"sess-1"}, h.prov.attachIDs)
+}
+
+// A run that recreated the task and failed before journaling leaves an empty
+// workspace behind the last ready run's fingerprint; the next claim without a
+// session to resume bootstraps it rather than trusting it.
+func TestHandleTask_RecreatedByFailedRunIsBootstrapped(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	second := handleTwice(t, h, sub, orch, func(task *multicaclient.Task) { task.PriorSessionID = "" })
+	require.NoError(t, sub.DeleteTask(context.Background(), h.cfg.AX.Atespace, taskName(second)))
+	seedTask(t, sub, h.cfg, taskName(second))
+	failed := issueTask()
+	failed.RunID, failed.TaskID = "run-failed", "task-failed"
+	seedRun(t, h, failed, "", "")
+	sub.resetCalls()
+
+	require.NoError(t, orch.HandleTask(context.Background(), second))
+
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
+	prompts := h.prov.sess.promptSnapshot()
+	require.Len(t, prompts, 2)
+	require.Contains(t, prompts[0], "git clone")
+	r, err := h.store.Run(context.Background(), second.RunID)
+	require.NoError(t, err)
+	require.True(t, r.BootstrapDone)
+}
+
+// Multica decides resumption: a claim that names no session, or one this task
+// does not have, gets a new conversation in the kept task; the idempotent
+// bootstrap only fetches into an existing clone.
+func TestHandleTask_ResumesOnlyTheClaimedSession(t *testing.T) {
+	for _, prior := range []string{"", "sess-other"} {
+		t.Run("prior="+prior, func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			second := handleTwice(t, h, sub, orch, func(task *multicaclient.Task) { task.PriorSessionID = prior })
+			startBefore, attachBefore := h.prov.counts()
+
+			require.NoError(t, orch.HandleTask(context.Background(), second))
+
+			start, attach := h.prov.counts()
+			require.Equal(t, startBefore+1, start)
+			require.Equal(t, attachBefore, attach)
+			calls := sub.callSnapshot()
+			require.NotContains(t, calls, "CreateTask")
+			require.NotContains(t, calls, "DeleteTask")
+			prompts := h.prov.sess.promptSnapshot()
+			require.Len(t, prompts, 2)
+			require.Contains(t, prompts[0], "git fetch")
+			r, err := h.store.Run(context.Background(), second.RunID)
+			require.NoError(t, err)
+			require.True(t, r.BootstrapDone)
+			require.Equal(t, statusDone, r.Status)
+		})
+	}
+}
+
+// Agents sharing an issue get their own task and session: neither attaches
+// the other's session nor recreates the other's task, even with different
+// profile shapes.
+func TestHandleTask_AgentsOnOneIssueGetSeparateTasks(t *testing.T) {
+	cfg := testConfig()
+	cfg.Profiles["fast"] = config.Profile{Model: "model-b", NetworkProfile: config.NetworkProfileLocked}
+	cfg.Bindings = map[string]config.Binding{"agent-2": {Profile: "fast"}}
+	h := newHarness(t, cfg)
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	a := issueTask()
+	require.NoError(t, orch.HandleTask(context.Background(), a))
+
+	b := issueTask()
+	b.RunID, b.TaskID, b.AgentID = "run-b", "task-b", "agent-2"
+	b.PriorSessionID = "sess-1" // agent A's session
+	sub.resetCalls()
+	require.NoError(t, orch.HandleTask(context.Background(), b))
+	require.NotEqual(t, taskName(a), taskName(b))
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
+	require.Contains(t, sub.callSnapshot(), "CreateTask")
+	require.Empty(t, h.prov.attachIDs, "agent B never attaches agent A's session")
+
+	a2 := issueTask()
+	a2.RunID, a2.TaskID, a2.PriorSessionID = "run-a2", "task-a2", "sess-1"
+	sub.resetCalls()
+	h.prov.sess.resetPrompts()
+	require.NoError(t, orch.HandleTask(context.Background(), a2))
+	require.NotContains(t, sub.callSnapshot(), "CreateTask")
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
+	require.Equal(t, []string{"sess-1"}, h.prov.attachIDs)
+	require.Equal(t, []string{expectedTaskPrompt(h.cfg, a2)}, h.prov.sess.promptSnapshot())
+
+	for _, task := range []multicaclient.Task{a, b, a2} {
+		r, err := h.store.Run(context.Background(), task.RunID)
+		require.NoError(t, err)
+		require.Equal(t, taskName(task), r.ActorName)
+		require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, r.ActorName))
+	}
+}
+
+// The run's session is pinned in Multica once journaled and reported again on
+// completion, so Multica's resume pointer names it.
+func TestHandleTask_ReportsSessionToMultica(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+
+	require.NoError(t, orch.HandleTask(context.Background(), issueTask()))
+
+	h.mc.mu.Lock()
+	defer h.mc.mu.Unlock()
+	require.Equal(t, []string{"sess-1"}, h.mc.pinned)
+	require.Len(t, h.mc.completions, 1)
+	require.Equal(t, "sess-1", h.mc.completions[0].task.SessionID)
 }
 
 // The claim's agent.model reaches the provider only when a profile offers it:
@@ -2074,8 +2218,8 @@ func TestTaskNameFor(t *testing.T) {
 		task multicaclient.Task
 		want string
 	}{
-		{"issue id", multicaclient.Task{Kind: "issue", IssueID: "issue-9", TaskID: "task-9"}, "multica-rt-issue-issue-9"},
-		{"issue fallback", multicaclient.Task{Kind: "issue", TaskID: "task-9"}, "multica-rt-issue-task-9"},
+		{"issue id", multicaclient.Task{Kind: "issue", AgentID: "agent-9", IssueID: "issue-9", TaskID: "task-9"}, "multica-rt-issue-agent-9-issue-9"},
+		{"issue fallback", multicaclient.Task{Kind: "issue", AgentID: "agent-9", TaskID: "task-9"}, "multica-rt-issue-agent-9-task-9"},
 		{"chat session", multicaclient.Task{Kind: "chat", ChatSessionID: "chat-9", TaskID: "task-9"}, "multica-rt-chat-chat-9"},
 		{"chat fallback", multicaclient.Task{Kind: "chat", TaskID: "task-9"}, "multica-rt-chat-task-9"},
 		{"squad", multicaclient.Task{Kind: "squad", TaskID: "task-9"}, "multica-rt-squad-task-9"},
@@ -2095,7 +2239,7 @@ func TestTaskNameFor(t *testing.T) {
 // never collapse onto one name.
 func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 	name := func(issueID string) string {
-		got, _, err := taskNameFor("rt", multicaclient.Task{Kind: "issue", IssueID: issueID, TaskID: "task-9"})
+		got, _, err := taskNameFor("rt", multicaclient.Task{Kind: "issue", AgentID: "agent-9", IssueID: issueID, TaskID: "task-9"})
 		require.NoError(t, err)
 		return got
 	}
@@ -2103,8 +2247,29 @@ func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 	first := name(long)
 	require.Equal(t, first, name(long))
 	require.LessOrEqual(t, len(first), 63)
-	require.True(t, strings.HasPrefix(first, "multica-rt-issue-aaa"), first)
+	require.True(t, strings.HasPrefix(first, "multica-rt-issue-agent-9-aaa"), first)
 	require.NotEqual(t, first, name(strings.Repeat("b", 60)))
+}
+
+// Real UUIDs always overflow the label limit; the hashed name still tells
+// agents and issues apart, and the AX session ID stays the issue.
+func TestTaskNameFor_IssueTaskPerAgent(t *testing.T) {
+	const issueID = "0b7c3d4e-1111-4222-8333-944455556666"
+	name := func(agentID string) (string, string) {
+		got, entityID, err := taskNameFor(ax.RuntimeKey("ws", "bridge", "prov"), multicaclient.Task{Kind: "issue", AgentID: agentID, IssueID: issueID})
+		require.NoError(t, err)
+		require.NoError(t, ax.ValidateTaskName(got))
+		return got, entityID
+	}
+	a, entityID := name("1a2b3c4d-aaaa-4bbb-8ccc-0123456789ab")
+	b, _ := name("1a2b3c4d-aaaa-4bbb-8ccc-0123456789ac")
+	again, _ := name("1a2b3c4d-aaaa-4bbb-8ccc-0123456789ab")
+	require.Equal(t, a, again)
+	require.NotEqual(t, a, b, "agents differing past the truncation point get distinct tasks")
+	require.Equal(t, issueID, entityID)
+
+	_, _, err := taskNameFor("rt", multicaclient.Task{Kind: "issue", IssueID: "issue-9"})
+	require.Error(t, err, "an issue claim without an agent has no task")
 }
 
 // Bad server data fails the claim before any AX call or journal write.
@@ -2416,6 +2581,7 @@ func TestClaimLoop_RunDeadlineExpiryStillTearsDown(t *testing.T) {
 	require.NoError(t, sub.suspendCtxErr(0), "SuspendTask must run on a live context")
 	require.NoError(t, h.mc.failCtxErr(0), "FailTask must run on a live context")
 	require.Len(t, h.mc.failedSnapshot(), 1)
+	require.Equal(t, "sess-1", h.mc.failedSnapshot()[0].SessionID, "the failure reports the journaled session")
 	require.Eventually(t, func() bool {
 		st, err := sub.GetTask(context.Background(), h.cfg.AX.Atespace, taskName(task))
 		return err == nil && st.GetStatus().GetState() == v1.TaskState_TASK_STATE_SUSPENDED
@@ -2471,6 +2637,7 @@ func TestHandleTask_AttachFailureSuspendsResumedTask(t *testing.T) {
 	priorTask.RunID, priorTask.TaskID = "run-prior", "task-prior"
 	seedRun(t, h, priorTask, fp, "sess-1")
 	seedTask(t, sub, h.cfg, taskName(task))
+	task.PriorSessionID = "sess-1"
 	h.prov.attachErr = errors.New("router unreachable")
 
 	require.ErrorContains(t, orch.HandleTask(context.Background(), task), "router unreachable")

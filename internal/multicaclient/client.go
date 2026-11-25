@@ -114,8 +114,8 @@ func IsAccessLost(err error) bool {
 	return false
 }
 
-// newRequest builds an API request authenticated with token, or with the user
-// token when token is empty.
+// newRequest builds an API request authenticated with token, or with the
+// bridge's MULTICA_TOKEN when token is empty.
 func (c *client) newRequest(ctx context.Context, method, path, token string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
@@ -189,13 +189,13 @@ func (c *client) do(ctx context.Context, method, path, token string, body, out a
 	return nil
 }
 
-// taskDo calls the daemon task surface, which uses the user token.
+// taskDo calls the daemon task surface with the bridge's MULTICA_TOKEN.
 func (c *client) taskDo(ctx context.Context, task Task, suffix string, body any) error {
 	return c.do(ctx, http.MethodPost, "/api/daemon/tasks/"+url.PathEscape(task.TaskID)+suffix, "", body, nil)
 }
 
-// taskScopedDo calls with the task token and refuses to fall back to the user
-// token.
+// taskScopedDo calls with the task token and refuses to fall back to
+// MULTICA_TOKEN.
 func (c *client) taskScopedDo(ctx context.Context, task Task, method, path string, body, out any) error {
 	if task.AuthToken == "" {
 		return ErrTaskCredentialRequired
@@ -380,12 +380,25 @@ func (c *client) PostTranscript(ctx context.Context, task Task, msg TranscriptMe
 	return c.taskDo(ctx, task, "/messages", map[string]any{"messages": []map[string]any{wire}})
 }
 
+// CompleteTask always sends session_id: the server overwrites the task's
+// session with it, so an empty one clears the resume pointer.
 func (c *client) CompleteTask(ctx context.Context, task Task, output string) error {
-	return c.taskDo(ctx, task, "/complete", map[string]any{"output": output})
+	return c.taskDo(ctx, task, "/complete", map[string]any{"output": output, "session_id": task.SessionID})
 }
 
 func (c *client) FailTask(ctx context.Context, task Task, errMsg string) error {
-	return c.taskDo(ctx, task, "/fail", map[string]any{"error": errMsg, "failure_reason": errMsg})
+	body := map[string]any{"error": errMsg, "failure_reason": errMsg}
+	if task.SessionID != "" {
+		body["session_id"] = task.SessionID
+	}
+	return c.taskDo(ctx, task, "/fail", body)
+}
+
+func (c *client) PinTaskSession(ctx context.Context, task Task) error {
+	if task.SessionID == "" {
+		return nil
+	}
+	return c.taskDo(ctx, task, "/session", map[string]any{"session_id": task.SessionID})
 }
 
 func (c *client) CancelAck(ctx context.Context, task Task) error {

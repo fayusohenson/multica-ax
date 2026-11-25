@@ -882,6 +882,32 @@ func TestTTLReaperDeletesTokenSecret(t *testing.T) {
 	require.Equal(t, []secretDelete{{namespace: want.Namespace, name: want.Secret}}, h.creds.deleteSnapshot())
 }
 
+// A pre-upgrade shared issue task (named without the agent) is left alone by
+// new claims and ages out through the TTL sweep.
+func TestTTLReaper_ReapsLegacySharedIssueTask(t *testing.T) {
+	cfg := testConfig()
+	cfg.AX.TaskTTL = 7 * 24 * time.Hour
+	h := newHarness(t, cfg)
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	task := issueTask()
+	legacy, err := ax.TaskName(testRuntimeKey, "issue", task.IssueID)
+	require.NoError(t, err)
+	seedTask(t, sub, h.cfg, legacy)
+	require.NoError(t, h.store.TouchActor(context.Background(), legacy, time.Now().UTC().Add(-8*24*time.Hour)))
+
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+	require.NotEqual(t, legacy, taskName(task))
+	_, err = sub.GetTask(context.Background(), h.cfg.AX.Atespace, legacy)
+	require.NoError(t, err, "a new claim does not touch the legacy task")
+
+	require.NoError(t, orch.reapStaleTasks(context.Background()))
+	_, err = sub.GetTask(context.Background(), h.cfg.AX.Atespace, legacy)
+	require.ErrorIs(t, err, ax.ErrNotFound)
+	_, err = sub.GetTask(context.Background(), h.cfg.AX.Atespace, taskName(task))
+	require.NoError(t, err, "the live per-agent task is kept")
+}
+
 // A cancelled run is not in flight, so its actor is stale-reapable.
 func TestTTLReaper_ReapsCancelledRunActor(t *testing.T) {
 	cfg := testConfig()

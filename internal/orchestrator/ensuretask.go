@@ -11,6 +11,7 @@ import (
 	"hash"
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -71,9 +72,10 @@ func readyReason(t *v1.Task) string {
 }
 
 // taskNameFor derives the deterministic AX task name and the entity ID it is
-// named after. Issue and chat tasks are named after their long-lived entity so
-// follow-ups resume them; squad and quick-create tasks are per run. Invalid server data is
-// rejected, never sanitized, because the name is the continuity key.
+// named after. Issue tasks are per (agent, issue) and chat tasks per chat
+// session (itself per agent), matching Multica's resume keys, so follow-ups
+// resume them; squad and quick-create tasks are per run. Invalid server data
+// is rejected, never sanitized, because the name is the continuity key.
 func taskNameFor(runtimeKey string, task multicaclient.Task) (string, string, error) {
 	entityType := task.Kind
 	entityID := task.TaskID
@@ -89,9 +91,13 @@ func taskNameFor(runtimeKey string, task multicaclient.Task) (string, string, er
 			entityID = task.IssueID
 		}
 	}
-	name, err := ax.TaskName(runtimeKey, entityType, entityID)
+	nameID := entityID
+	if entityType == journal.RunKindIssue {
+		nameID = task.AgentID + "-" + entityID
+	}
+	name, err := ax.TaskName(runtimeKey, entityType, nameID)
 	if err != nil {
-		return "", "", fmt.Errorf("orchestrator: invalid task name for entity %s/%q: %w", entityType, entityID, err)
+		return "", "", fmt.Errorf("orchestrator: invalid task name for entity %s/%q: %w", entityType, nameID, err)
 	}
 	return name, entityID, nil
 }
@@ -349,7 +355,7 @@ func (o *Orchestrator) buildTaskSpec(taskName string, task multicaclient.Task, s
 		envVars = append(envVars, &v1.EnvVar{Name: k, Value: shape.Env[k]})
 	}
 	return &v1.Task{
-		Metadata: &v1.ObjectMeta{Atespace: o.axAtespace(), Name: taskName},
+		Metadata: &v1.ObjectMeta{Atespace: o.axAtespace(), Name: taskName, Labels: taskLabels(task, entityID)},
 		Spec: &v1.TaskSpec{
 			Profile: &v1.Profile{
 				Image: shape.Image,
@@ -365,6 +371,29 @@ func (o *Orchestrator) buildTaskSpec(taskName string, task multicaclient.Task, s
 			Debug:     shape.Debug,
 		},
 	}
+}
+
+// labelValueRegexp is the Kubernetes label value pattern (at most 63 chars).
+var labelValueRegexp = regexp.MustCompile(`^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$`)
+
+// taskLabels names the task's Multica entity so operators can find it; they
+// are informational and outside the fingerprint. Invalid values are omitted.
+func taskLabels(task multicaclient.Task, entityID string) map[string]string {
+	kind, entityKey := task.Kind, "multica.io/task"
+	switch task.Kind {
+	case journal.RunKindChat:
+		entityKey = "multica.io/chat-session"
+	case journal.RunKindSquad, journal.RunKindQuickCreate:
+	default:
+		kind, entityKey = journal.RunKindIssue, "multica.io/issue"
+	}
+	labels := map[string]string{}
+	for k, v := range map[string]string{"multica.io/kind": kind, "multica.io/agent": task.AgentID, entityKey: entityID} {
+		if v != "" && labelValueRegexp.MatchString(v) {
+			labels[k] = v
+		}
+	}
+	return labels
 }
 
 // ensureGateway idempotently provisions the task's gateway with exactly the

@@ -244,12 +244,12 @@ func TestPostgresRunsByStatus(t *testing.T) {
 	require.Empty(t, empty)
 }
 
-func TestPostgresLatestRunByActor(t *testing.T) {
+func TestPostgresLatestReadyRunByActor(t *testing.T) {
 	url := postgresTestURL(t)
 	ctx := context.Background()
 	s := newTestPostgresStore(t, url)
 
-	got, ok, err := s.LatestRunByActor(ctx, "nobody")
+	got, ok, err := s.LatestReadyRunByActor(ctx, "nobody")
 	require.NoError(t, err)
 	require.False(t, ok)
 	require.Equal(t, Run{}, got)
@@ -264,12 +264,17 @@ func TestPostgresLatestRunByActor(t *testing.T) {
 	other := mkRun("pg-other", "claimed")
 	other.ActorName = "actor-other"
 	other.UpdatedAt = base.Add(2 * time.Minute)
+	// A run that failed before its task was ready journaled no fingerprint.
+	unready := mkRun("pg-unready", "failed")
+	unready.ActorName = "actor-latest"
+	unready.Fingerprint = ""
+	unready.UpdatedAt = base.Add(3 * time.Minute)
 
-	for _, r := range []Run{other, older, newer} {
+	for _, r := range []Run{other, older, newer, unready} {
 		require.NoError(t, s.CreateRun(ctx, r))
 	}
 
-	got, ok, err = s.LatestRunByActor(ctx, "actor-latest")
+	got, ok, err = s.LatestReadyRunByActor(ctx, "actor-latest")
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, "pg-newer", got.ID)

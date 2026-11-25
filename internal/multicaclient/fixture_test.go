@@ -37,9 +37,11 @@ type fixture struct {
 	started           []string
 	startStatusByTask map[string]int
 	failed            map[string]map[string]any
-	statusByTask      map[string]string
-	statusRequests    []string
-	transcripts       map[string][]map[string]any
+	// taskBodies records complete and session bodies by "<task>/<op>".
+	taskBodies     map[string]map[string]any
+	statusByTask   map[string]string
+	statusRequests []string
+	transcripts    map[string][]map[string]any
 
 	comments       []map[string]any
 	issueStatusSet []map[string]any
@@ -79,6 +81,7 @@ func newFixture(t *testing.T) *fixture {
 		failClaimAt:       map[int]bool{},
 		startStatusByTask: map[string]int{},
 		failed:            map[string]map[string]any{},
+		taskBodies:        map[string]map[string]any{},
 		statusByTask:      map[string]string{},
 		transcripts:       map[string][]map[string]any{},
 		issues:            map[string]map[string]any{},
@@ -222,6 +225,13 @@ func (f *fixture) handleDaemonTask(w http.ResponseWriter, r *http.Request, rest 
 	case "fail":
 		f.failed[taskID] = decode[map[string]any](r)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	case "complete":
+		f.taskBodies[rest] = decode[map[string]any](r)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	case "session":
+		// Like the server, the pin answers 204 with no body.
+		f.taskBodies[rest] = decode[map[string]any](r)
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeJSON(w, http.StatusNotFound, notFound)
 	}

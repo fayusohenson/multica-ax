@@ -217,7 +217,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 		Cfg:         cfg,
 	})
 
-	taskName, err := ax.TaskName(ax.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName, cfg.Multica.Provider), "issue", "issue-"+suffix)
+	taskName, err := ax.TaskName(ax.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName, cfg.Multica.Provider), "issue", "agent-it-issue-"+suffix)
 	if err != nil {
 		t.Fatalf("derive task name: %v", err)
 	}
@@ -340,11 +340,18 @@ func TestEndToEndRun(t *testing.T) {
 	if err := rf.handle(t); err != nil {
 		t.Fatalf("HandleTask: %v (multica calls: %s)", err, m.summary())
 	}
-	if run := rf.run(t); run.Status != "done" {
+	run := rf.run(t)
+	if run.Status != "done" {
 		t.Fatalf("run status = %q, want done (multica calls: %s)", run.Status, m.summary())
 	}
 	if !strings.Contains(m.completeOutput(), fixture.Reply) {
 		t.Fatalf("completion output = %q, want the fixture reply", m.completeOutput())
+	}
+	m.mu.Lock()
+	reported := m.sessionID
+	m.mu.Unlock()
+	if reported == "" || reported != run.ProviderSessionID || m.callsFor("session") != 1 {
+		t.Fatalf("reported session = %q (pins %d), want the run's %q pinned once", reported, m.callsFor("session"), run.ProviderSessionID)
 	}
 	if m.transcriptCount(fixture.Reply) == 0 {
 		t.Fatalf("transcripts = %v, want the fixture reply", m.transcripts())
@@ -357,10 +364,6 @@ func TestEndToEndRun(t *testing.T) {
 	}
 	if got := m.statusSequence(); strings.Join(got, ",") != "in_progress,in_review" {
 		t.Fatalf("issue status transitions = %v, want [in_progress in_review]", got)
-	}
-	// The session ID is journaled; the orchestrator never asks Multica for it.
-	if got := m.callsFor("session"); got != 0 {
-		t.Fatalf("/session calls = %d, want 0", got)
 	}
 	waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, "SUSPENDED", 60*time.Second)
 
@@ -706,6 +709,7 @@ type multicaFixture struct {
 	calls         map[string]int
 	statuses      []string
 	output        string
+	sessionID     string
 	transcriptLog []multicaclient.TranscriptMessage
 	issueStatus   string
 	revision      int64
@@ -730,8 +734,9 @@ func newMulticaFixture(t *testing.T) *multicaFixture {
 	mux.HandleFunc("POST /api/daemon/tasks/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
 		action := r.PathValue("action")
 		var body struct {
-			Messages []multicaclient.TranscriptMessage `json:"messages"`
-			Output   string                            `json:"output"`
+			Messages  []multicaclient.TranscriptMessage `json:"messages"`
+			Output    string                            `json:"output"`
+			SessionID string                            `json:"session_id"`
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
 		m.mu.Lock()
@@ -741,6 +746,7 @@ func newMulticaFixture(t *testing.T) *multicaFixture {
 			m.transcriptLog = append(m.transcriptLog, body.Messages...)
 		case "complete":
 			m.output = body.Output
+			m.sessionID = body.SessionID
 		}
 		m.mu.Unlock()
 		writeFixtureJSON(w, map[string]any{})
