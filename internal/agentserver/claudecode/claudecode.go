@@ -4,8 +4,8 @@
 //
 // Run configuration is passed explicitly per turn: MCP servers through
 // --mcp-config with --strict-mcp-config, so only bridge-approved servers load
-// (never a repository's .mcp.json), and settings through --settings. Skills
-// are linked into ~/.claude/skills.
+// (never a repository's .mcp.json), settings through --settings and the
+// thinking level through --effort. Skills are linked into ~/.claude/skills.
 package claudecode
 
 import (
@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
@@ -36,10 +37,10 @@ type Harness struct {
 	SkillsDir string
 }
 
-func (h Harness) configPaths(workdir string) (mcp, settings string) {
+func (h Harness) configPaths(workdir string) (mcp, settings, effort string) {
 	sum := sha256.Sum256([]byte(workdir))
 	dir := filepath.Join(h.StateDir, hex.EncodeToString(sum[:8]))
-	return filepath.Join(dir, "mcp.json"), filepath.Join(dir, "settings.json")
+	return filepath.Join(dir, "mcp.json"), filepath.Join(dir, "settings.json"), filepath.Join(dir, "effort")
 }
 
 // Configure implements agentserver.Harness.
@@ -89,7 +90,7 @@ func (h Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunCo
 		return err
 	}
 
-	mcpPath, settingsPath := h.configPaths(workdir)
+	mcpPath, settingsPath, effortPath := h.configPaths(workdir)
 	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o700); err != nil {
 		return err
 	}
@@ -101,6 +102,13 @@ func (h Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunCo
 		return err
 	}
 	if err := os.WriteFile(settingsPath, settings, 0o600); err != nil {
+		return err
+	}
+	if cfg.ThinkingLevel == "" {
+		if err := os.Remove(effortPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else if err := os.WriteFile(effortPath, []byte(cfg.ThinkingLevel), 0o600); err != nil {
 		return err
 	}
 	return cli.LinkSkills(h.SkillsDir, cfg.SkillDirs)
@@ -150,12 +158,15 @@ func (h Harness) run(ctx context.Context, t agentserver.Turn, state string, emit
 	if state != "" {
 		args = append(args, "--resume", state)
 	}
-	mcpPath, settingsPath := h.configPaths(t.Workdir)
+	mcpPath, settingsPath, effortPath := h.configPaths(t.Workdir)
 	if _, err := os.Stat(mcpPath); err == nil {
 		args = append(args, "--mcp-config", mcpPath)
 	}
 	if _, err := os.Stat(settingsPath); err == nil {
 		args = append(args, "--settings", settingsPath)
+	}
+	if effort, err := os.ReadFile(effortPath); err == nil {
+		args = append(args, "--effort", string(effort))
 	}
 
 	binary := h.Binary
@@ -166,7 +177,7 @@ func (h Harness) run(ctx context.Context, t agentserver.Turn, state string, emit
 	cmd.Dir = t.Workdir
 	cmd.Stdin = strings.NewReader(t.Prompt)
 
-	p := parser{state: state, emit: emit}
+	p := parser{state: state, model: t.Model, emit: emit}
 	err := cli.Run(ctx, cmd, p.line)
 	switch {
 	case ctx.Err() != nil:
@@ -184,6 +195,9 @@ func (h Harness) run(ctx context.Context, t agentserver.Turn, state string, emit
 // parser maps stream-json lines onto agentapi events.
 type parser struct {
 	state string
+	// model is the turn's --model; usage is attributed to it when the result
+	// has no modelUsage.
+	model string
 	emit  func(agentapi.Event)
 	// done is set once the result line has produced the terminal event.
 	done bool
@@ -198,6 +212,23 @@ type streamLine struct {
 	} `json:"message"`
 	IsError bool   `json:"is_error"`
 	Result  string `json:"result"`
+	// result only
+	Usage *struct {
+		InputTokens              int64 `json:"input_tokens"`
+		OutputTokens             int64 `json:"output_tokens"`
+		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	} `json:"usage"`
+	TotalCostUSD float64               `json:"total_cost_usd"`
+	ModelUsage   map[string]modelUsage `json:"modelUsage"`
+}
+
+type modelUsage struct {
+	InputTokens              int64   `json:"inputTokens"`
+	OutputTokens             int64   `json:"outputTokens"`
+	CacheReadInputTokens     int64   `json:"cacheReadInputTokens"`
+	CacheCreationInputTokens int64   `json:"cacheCreationInputTokens"`
+	CostUSD                  float64 `json:"costUSD"`
 }
 
 type contentBlock struct {
@@ -257,11 +288,42 @@ func (p *parser) line(line []byte) {
 			if text == "" {
 				text = "claude reported " + msg.Subtype
 			}
-			p.emit(agentapi.Event{Kind: agentapi.EventError, Text: text, Raw: raw})
+			p.emit(agentapi.Event{Kind: agentapi.EventError, Text: text, Usage: p.usage(msg), Raw: raw})
 			return
 		}
-		p.emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Raw: raw})
+		p.emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Text: strings.TrimSpace(msg.Result), Usage: p.usage(msg), Raw: raw})
 	}
+}
+
+// usage reads a result's per-model usage. modelUsage also covers subagent
+// and compaction calls, which usage leaves out, so it wins when present.
+func (p *parser) usage(msg streamLine) []agentapi.Usage {
+	if len(msg.ModelUsage) > 0 {
+		out := make([]agentapi.Usage, 0, len(msg.ModelUsage))
+		for _, model := range slices.Sorted(maps.Keys(msg.ModelUsage)) {
+			u := msg.ModelUsage[model]
+			out = append(out, agentapi.Usage{
+				Model:            model,
+				InputTokens:      u.InputTokens,
+				OutputTokens:     u.OutputTokens,
+				CacheReadTokens:  u.CacheReadInputTokens,
+				CacheWriteTokens: u.CacheCreationInputTokens,
+				CostUSDTicks:     agentapi.USDTicks(u.CostUSD),
+			})
+		}
+		return out
+	}
+	if msg.Usage == nil {
+		return nil
+	}
+	return []agentapi.Usage{{
+		Model:            p.model,
+		InputTokens:      msg.Usage.InputTokens,
+		OutputTokens:     msg.Usage.OutputTokens,
+		CacheReadTokens:  msg.Usage.CacheReadInputTokens,
+		CacheWriteTokens: msg.Usage.CacheCreationInputTokens,
+		CostUSDTicks:     agentapi.USDTicks(msg.TotalCostUSD),
+	}}
 }
 
 // resultText flattens a tool_result content, which is a string or a list of

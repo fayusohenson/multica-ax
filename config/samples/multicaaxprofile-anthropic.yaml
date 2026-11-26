@@ -1,6 +1,6 @@
 # The Anthropic toolchain, rendered as provider_profiles["anthropic-main"].
 apiVersion: multica-ax.dev/v1alpha1
-kind: MulticaProfile
+kind: MulticaAXProfile
 metadata:
   name: anthropic-main
   namespace: multica-system
@@ -17,7 +17,7 @@ spec:
   mcpServers:
     refs:
       url: https://mcp.internal.example
-  # Same shape as gitCredentials and binding credentials.
+  # Same shape as gitCredentials and agent credentials.
   mcpCredentials:
     - host: mcp.internal.example
       header: X-Api-Key

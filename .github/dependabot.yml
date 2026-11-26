@@ -4,8 +4,18 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      k8s:
+        patterns: ["k8s.io/*", "sigs.k8s.io/*"]
+      golang-x:
+        patterns: ["golang.org/x/*"]
+      grpc-protobuf:
+        patterns: ["google.golang.org/grpc", "google.golang.org/protobuf"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
   # No docker ecosystem: base image digests are verified by hand when bumped.

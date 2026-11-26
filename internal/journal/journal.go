@@ -11,8 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 )
 
 // Run kinds. They are untyped so they compare directly against both plain
@@ -24,6 +27,10 @@ const (
 	// RunKindQuickCreate is a one-shot run that creates an issue from a
 	// quick-create prompt. The value is also its task-name entity type.
 	RunKindQuickCreate = "quick-create"
+	// RunKindAutopilot is a run-only autopilot run and RunKindDoc a doc
+	// discussion run; neither has an issue. The values are task-name entity types.
+	RunKindAutopilot = "autopilot"
+	RunKindDoc       = "doc"
 )
 
 // RunKind is the category of a Multica run.
@@ -58,7 +65,7 @@ type Run struct {
 	BootstrapDone bool
 	IssueRevision string // revision marker from claim; sent with status transitions
 	EventCursor   string // last SSE event ID posted to Multica
-	// FinalText is the assembled assistant text, persisted with the terminal
+	// FinalText is the final assistant answer, persisted with the terminal
 	// cursor so a crash during finalization keeps the outcome.
 	FinalText string
 	// CrashRetries is no longer written (crashed turns are not retried); the
@@ -69,6 +76,15 @@ type Run struct {
 	Deadline      time.Time
 	Status        RunStatus
 	UpdatedAt     time.Time
+	// Usage accumulates the run's terminal-event usage, each written with the
+	// cursor past its event so a replay never counts it twice.
+	Usage []agentapi.Usage
+	// TurnCompleted means FinalText holds a completed turn's answer, even
+	// while a follow-up turn moved the run back to submitting or streaming.
+	TurnCompleted bool
+	// UsageReported means the run's terminal usage report reached Multica,
+	// which adds every non-snapshot report to its usage metrics.
+	UsageReported bool
 }
 
 // Store is the persistence interface for the run journal.
@@ -92,6 +108,10 @@ type Store interface {
 	StaleActors(ctx context.Context, before time.Time) ([]string, error)
 	// DeleteActorActivity removes an actor's activity row, if any.
 	DeleteActorActivity(ctx context.Context, actorName string) error
+	// PruneRuns deletes runs in one of the terminal statuses last updated
+	// before before, except each actor's LatestReadyRunByActor run while the
+	// actor has an activity row. It returns how many it deleted.
+	PruneRuns(ctx context.Context, before time.Time, terminal ...RunStatus) (int, error)
 	// Ping reports whether the database is reachable.
 	Ping(ctx context.Context) error
 	// Close releases the store. It must not run concurrently with other calls.
@@ -121,6 +141,9 @@ var runColumnDefs = []struct{ name, ddl string }{
 	{"payload", ""},
 	{"deadline", "TEXT NOT NULL"},
 	{"updated_at", "TEXT NOT NULL"},
+	{"usage", "TEXT NOT NULL DEFAULT ''"},
+	{"turn_completed", "INTEGER NOT NULL DEFAULT 0"},
+	{"usage_reported", "INTEGER NOT NULL DEFAULT 0"},
 }
 
 var runColumns = func() []string {
@@ -161,6 +184,30 @@ CREATE TABLE IF NOT EXISTS actor_activity (
 `
 }
 
+// addMissingRunColumns adds the runColumnDefs columns a journal from an older
+// build lacks; each has a default, so older builds still read the table.
+// addColumn is the dialect's ALTER TABLE ... ADD COLUMN prefix.
+func addMissingRunColumns(ctx context.Context, db *sql.DB, addColumn string) error {
+	rows, err := db.QueryContext(ctx, `SELECT * FROM runs LIMIT 0`)
+	if err != nil {
+		return fmt.Errorf("journal: read run columns: %w", err)
+	}
+	have, err := rows.Columns()
+	_ = rows.Close()
+	if err != nil {
+		return fmt.Errorf("journal: read run columns: %w", err)
+	}
+	for _, d := range runColumnDefs {
+		if slices.Contains(have, d.name) {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, addColumn+d.name+" "+d.ddl); err != nil {
+			return fmt.Errorf("journal: add run column %s: %w", d.name, err)
+		}
+	}
+	return nil
+}
+
 // schemaVersion is the journal schema this build writes. A journal created
 // before versioning reads as 0 and has the version 1 schema.
 const schemaVersion = 1
@@ -196,26 +243,37 @@ func newRunStatements(ph placeholder) runStatements {
 	}
 }
 
-// runArgs returns r's column values in runColumns order. pending is the
-// marshalled PendingSubmit.
-func runArgs(r *Run, pending string) []any {
+// encodedRun holds a run's JSON-encoded columns.
+type encodedRun struct{ pending, usage string }
+
+// runArgs returns r's column values in runColumns order.
+func runArgs(r *Run, enc encodedRun) []any {
 	return []any{
 		r.ID, r.TaskID, string(r.Kind), r.WorkspaceID, r.AgentID, r.Profile,
 		r.Fingerprint, r.ActorName, r.ProviderSessionID, boolInt(r.BootstrapDone),
-		r.IssueRevision, string(r.Status), r.EventCursor, r.FinalText, r.CrashRetries, pending,
-		[]byte(r.Payload), timeStr(r.Deadline), timeStr(r.UpdatedAt),
+		r.IssueRevision, string(r.Status), r.EventCursor, r.FinalText, r.CrashRetries, enc.pending,
+		[]byte(r.Payload), timeStr(r.Deadline), timeStr(r.UpdatedAt), enc.usage, boolInt(r.TurnCompleted),
+		boolInt(r.UsageReported),
 	}
 }
 
 // prepareRun sanitizes the payload, normalizes UpdatedAt (defaulting to now)
-// and returns the marshalled PendingSubmit.
-func prepareRun(r *Run) (string, error) {
+// and returns the JSON-encoded columns.
+func prepareRun(r *Run) (encodedRun, error) {
 	r.Payload = SanitizePayload(r.Payload)
 	if r.UpdatedAt.IsZero() {
 		r.UpdatedAt = time.Now()
 	}
 	r.UpdatedAt = r.UpdatedAt.UTC()
-	return marshalPending(r.PendingSubmit)
+	pending, err := marshalPending(r.PendingSubmit)
+	if err != nil {
+		return encodedRun{}, err
+	}
+	usage, err := marshalUsage(r.Usage)
+	if err != nil {
+		return encodedRun{}, err
+	}
+	return encodedRun{pending: pending, usage: usage}, nil
 }
 
 // runExecutor is satisfied by *sql.Conn and *sql.Tx.
@@ -235,12 +293,12 @@ func updateRunInTx(ctx context.Context, ex runExecutor, selectStmt, updateStmt, 
 		return err
 	}
 	r.UpdatedAt = time.Now()
-	pending, err := prepareRun(&r)
+	enc, err := prepareRun(&r)
 	if err != nil {
 		return err
 	}
 	// Bind the original id for the WHERE clause, even if fn changed r.ID.
-	args := append(runArgs(&r, pending)[1:], id)
+	args := append(runArgs(&r, enc)[1:], id)
 	if _, err := ex.ExecContext(ctx, updateStmt, args...); err != nil {
 		return fmt.Errorf("journal: update run: %w", err)
 	}
@@ -342,6 +400,40 @@ func (s *reader) StaleActors(ctx context.Context, before time.Time) ([]string, e
 	return out, nil
 }
 
+// pruneRuns implements Store.PruneRuns for both backends. The kept run is the
+// one LatestReadyRunByActor returns, so a resumable task keeps its session.
+func pruneRuns(ctx context.Context, db *sql.DB, ph placeholder, before time.Time, terminal []RunStatus) (int, error) {
+	if len(terminal) == 0 {
+		return 0, nil
+	}
+	args := make([]any, 0, len(terminal)+1)
+	placeholders := make([]string, len(terminal))
+	for i, st := range terminal {
+		args = append(args, string(st))
+		placeholders[i] = ph(i)
+	}
+	args = append(args, timeStr(before))
+	res, err := db.ExecContext(ctx, `
+		DELETE FROM runs WHERE status IN (`+strings.Join(placeholders, ", ")+`) AND updated_at < `+ph(len(terminal))+`
+		AND id NOT IN (
+			SELECT r.id FROM runs r
+			WHERE r.fingerprint <> ''
+			AND EXISTS (SELECT 1 FROM actor_activity a WHERE a.actor_name = r.actor_name)
+			AND NOT EXISTS (
+				SELECT 1 FROM runs n
+				WHERE n.actor_name = r.actor_name AND n.fingerprint <> ''
+				AND (n.updated_at > r.updated_at OR (n.updated_at = r.updated_at AND n.id > r.id))))`,
+		args...)
+	if err != nil {
+		return 0, fmt.Errorf("journal: prune runs: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("journal: prune runs: %w", err)
+	}
+	return int(n), nil
+}
+
 func deleteActorActivity(ctx context.Context, db *sql.DB, actorName string, ph placeholder) error {
 	if _, err := db.ExecContext(ctx,
 		`DELETE FROM actor_activity WHERE actor_name = `+ph(0), actorName); err != nil {
@@ -361,23 +453,31 @@ func (s *reader) Ping(ctx context.Context) error {
 // scanRun decodes one runs row (from *sql.Row or *sql.Rows).
 func scanRun(scanner interface{ Scan(dest ...any) error }) (Run, error) {
 	var (
-		r                       Run
-		kind, status, pending   string
-		payload                 []byte
-		bootstrapDone           int
-		deadlineRaw, updatedRaw string
+		r                            Run
+		kind, status, pending, usage string
+		payload                      []byte
+		bootstrapDone, turnCompleted int
+		usageReported                int
+		deadlineRaw, updatedRaw      string
 	)
 	err := scanner.Scan(&r.ID, &r.TaskID, &kind, &r.WorkspaceID, &r.AgentID,
 		&r.Profile, &r.Fingerprint, &r.ActorName, &r.ProviderSessionID,
 		&bootstrapDone, &r.IssueRevision, &status, &r.EventCursor, &r.FinalText,
-		&r.CrashRetries, &pending, &payload, &deadlineRaw, &updatedRaw)
+		&r.CrashRetries, &pending, &payload, &deadlineRaw, &updatedRaw, &usage, &turnCompleted, &usageReported)
 	if err != nil {
 		return Run{}, err
 	}
 	r.Kind = RunKind(kind)
 	r.Status = RunStatus(status)
 	r.BootstrapDone = bootstrapDone != 0
+	r.TurnCompleted = turnCompleted != 0
+	r.UsageReported = usageReported != 0
 	r.Payload = json.RawMessage(payload)
+	if usage != "" {
+		if err := json.Unmarshal([]byte(usage), &r.Usage); err != nil {
+			return Run{}, fmt.Errorf("journal: decode usage: %w", err)
+		}
+	}
 
 	if pending != "" {
 		var ps PendingSubmit
@@ -402,6 +502,17 @@ func marshalPending(p *PendingSubmit) (string, error) {
 	b, err := json.Marshal(p)
 	if err != nil {
 		return "", fmt.Errorf("journal: marshal pending_submit: %w", err)
+	}
+	return string(b), nil
+}
+
+func marshalUsage(usage []agentapi.Usage) (string, error) {
+	if len(usage) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(usage)
+	if err != nil {
+		return "", fmt.Errorf("journal: marshal usage: %w", err)
 	}
 	return string(b), nil
 }

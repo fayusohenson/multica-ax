@@ -22,10 +22,10 @@ var (
 
 func addKnownTypes(s *runtime.Scheme) error {
 	s.AddKnownTypes(GroupVersion,
-		&MulticaRuntimeClass{}, &MulticaRuntimeClassList{},
-		&MulticaRuntime{}, &MulticaRuntimeList{},
-		&MulticaProfile{}, &MulticaProfileList{},
-		&MulticaAgentBinding{}, &MulticaAgentBindingList{},
+		&MulticaAXBridgeClass{}, &MulticaAXBridgeClassList{},
+		&MulticaAXBridge{}, &MulticaAXBridgeList{},
+		&MulticaAXProfile{}, &MulticaAXProfileList{},
+		&MulticaAXAgentCredentials{}, &MulticaAXAgentCredentialsList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil

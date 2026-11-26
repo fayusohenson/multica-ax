@@ -157,7 +157,7 @@ func TestReconcile_ResumesStreamingFromCursor(t *testing.T) {
 		msg("1", "one"),
 		msg("2", "two"),
 		msg("3", "three"),
-		turnEnd("4"),
+		turnEndText("4", "one\ntwo\nthree"),
 	}
 
 	require.NoError(t, orch.Reconcile(context.Background()))
@@ -175,13 +175,13 @@ func TestReconcile_ResumesStreamingFromCursor(t *testing.T) {
 	require.Empty(t, h.mc.statusSnapshot(), "a restart has no task credential for an issue write")
 	completions := h.mc.completionSnapshot()
 	require.Len(t, completions, 1, "the durable final text is reported with the PAT")
-	require.Equal(t, "two\nthree", completions[0].output)
+	require.Equal(t, "one\ntwo\nthree", completions[0].output, "turn_end carries the whole answer, including text seen before the restart")
 
 	got, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, got.Status)
 	require.Equal(t, "4", got.EventCursor)
-	require.Equal(t, "two\nthree", got.FinalText)
+	require.Equal(t, "one\ntwo\nthree", got.FinalText)
 }
 
 // A resumed run whose stream is lost reports the loss once, without a second
@@ -208,8 +208,8 @@ func TestReconcile_ResumedStreamLostReportsOnce(t *testing.T) {
 	require.Len(t, h.mc.failedSnapshot(), 1)
 }
 
-// Durable FinalText seeds the resumed turn.
-func TestReconcile_ResumedStreamKeepsPersistedFinalText(t *testing.T) {
+// The resumed turn's final answer replaces stale durable FinalText.
+func TestReconcile_ResumedStreamReplacesPersistedFinalText(t *testing.T) {
 	h := newHarness(t, testConfig())
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
@@ -222,13 +222,13 @@ func TestReconcile_ResumedStreamKeepsPersistedFinalText(t *testing.T) {
 		rr.Payload = sanitizedPayload(t, task)
 	})
 
-	h.prov.sess.events = []provider.Event{msg("2", "and more"), turnEnd("3")}
+	h.prov.sess.events = []provider.Event{msg("2", "and more"), turnEndText("3", "and more")}
 
 	require.NoError(t, orch.Reconcile(context.Background()))
 
 	completions := h.mc.completionSnapshot()
 	require.Len(t, completions, 1)
-	require.Equal(t, "already streamed\nand more", completions[0].output)
+	require.Equal(t, "and more", completions[0].output)
 }
 
 // The upload needs the lost task credential; completes with a notice naming that reason.
@@ -247,7 +247,7 @@ func TestReconcile_ResumedChatSkipsUploadsWithoutCredential(t *testing.T) {
 		msg("1", "here it is"),
 		{ID: "2", Kind: provider.EventToolResult, Text: "wrote report.csv",
 			Files: []provider.FileRef{{URI: "report.csv", Name: "report.csv"}}},
-		turnEnd("3"),
+		turnEndText("3", "here it is"),
 	}
 
 	require.NoError(t, orch.Reconcile(context.Background()))
@@ -309,6 +309,35 @@ func TestReconcile_ClearsLeftoverTaskToken(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "multica-task-token-"+r.ActorName, last.name)
 	require.Empty(t, last.value)
+}
+
+// Autopilot and doc runs have no non-idempotent surface write, so a finalizing
+// one completes like a chat run.
+func TestReconcile_FinalizingAutopilotAndDocComplete(t *testing.T) {
+	for _, task := range []multicaclient.Task{autopilotTask(), docTask()} {
+		t.Run(task.Kind, func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			r := leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+				rr.Status = statusFinalizing
+				rr.FinalText = "persisted reply"
+				rr.Payload = sanitizedPayload(t, task)
+			})
+
+			require.NoError(t, orch.Reconcile(context.Background()))
+
+			completions := h.mc.completionSnapshot()
+			require.Len(t, completions, 1)
+			require.Equal(t, "persisted reply", completions[0].output)
+			require.Equal(t, r.TaskID, completions[0].task.TaskID)
+			require.Empty(t, h.mc.statusSnapshot())
+			require.Empty(t, h.mc.transcriptSnapshot(), "no issue restart notice")
+			got, err := h.store.Run(context.Background(), r.ID)
+			require.NoError(t, err)
+			require.Equal(t, statusDone, got.Status)
+		})
+	}
 }
 
 // No task credential after restart: no issue transition; PAT completion + transcript notice.
@@ -502,7 +531,7 @@ func TestReconcile_StreamingAttachTransientRecovers(t *testing.T) {
 	h.prov.attachErrs = []error{errors.New("router returned HTTP 503")}
 	h.prov.sess.events = []provider.Event{
 		msg("2", "resumed work"),
-		turnEnd("3"),
+		turnEndText("3", "resumed work"),
 	}
 
 	require.NoError(t, orch.Reconcile(context.Background()))
@@ -533,6 +562,7 @@ func TestReconcile_StreamingEndedWhileAway(t *testing.T) {
 	h.prov.sess.waitIdle = true
 	h.prov.sess.history = []provider.Message{
 		{ID: "msg_u1", Role: "user", Text: "do the work"},
+		{ID: "msg_a0", Role: "assistant", Text: "earlier narration"},
 		{ID: "msg_a1", Role: "assistant", Text: "recovered turn text"},
 	}
 
@@ -942,7 +972,7 @@ func TestTTLReaper_ReapsCancelledRunActor(t *testing.T) {
 
 // A resumed stream starts after the durable cursor, so the streamed text lacks
 // what was posted before the restart; the completed turn's history message has
-// the whole answer and is reported instead.
+// the final answer and is reported instead.
 func TestReconcile_ResumedStreamCompletesWithHistoryText(t *testing.T) {
 	h := newHarness(t, testConfig())
 	sub := newRecAX()
@@ -953,7 +983,7 @@ func TestReconcile_ResumedStreamCompletesWithHistoryText(t *testing.T) {
 		rr.EventCursor = "1"
 		rr.Payload = sanitizedPayload(t, task)
 	})
-	h.prov.sess.events = []provider.Event{msg("1", "one"), msg("2", "two"), turnEnd("3")}
+	h.prov.sess.events = []provider.Event{msg("1", "one"), msg("2", "two"), turnEndText("3", "one\ntwo")}
 	h.prov.sess.history = []provider.Message{
 		{ID: "msg_u1", Role: "user", Text: "do the work"},
 		{ID: "msg_a1", Role: "assistant", Text: "onetwo"},
@@ -966,6 +996,298 @@ func TestReconcile_ResumedStreamCompletesWithHistoryText(t *testing.T) {
 	require.Equal(t, "onetwo", completions[0].output)
 	posts := h.mc.transcriptSnapshot()
 	require.Equal(t, "task-1:sess-1:2", posts[0].msg.IdempotencyKey, "the replayed tail is still posted once")
+}
+
+func TestReconcile_ResumedStreamReportsUsage(t *testing.T) {
+	h := newHarness(t, usageConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	task := repoless(issueTask())
+	leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Status = statusStreaming
+		rr.EventCursor = "1"
+		rr.Payload = sanitizedPayload(t, task)
+	})
+	h.prov.sess.events = []provider.Event{
+		msg("1", "one"), msg("2", "two"),
+		{ID: "3", Kind: provider.EventTurnEnd, Usage: []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2}}},
+	}
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	reports := h.mc.usageSnapshot()
+	require.Len(t, reports, 1)
+	require.Equal(t, []multicaclient.UsageEntry{
+		{Provider: "anthropic", Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2},
+	}, reports[0].entries)
+	require.Len(t, h.mc.completionSnapshot(), 1)
+}
+
+// A finalizing run reports the usage journaled with its terminal event.
+func TestReconcile_FinalizingReportsJournaledUsage(t *testing.T) {
+	h := newHarness(t, usageConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	task := chatTask()
+	leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Status = statusFinalizing
+		rr.FinalText = "persisted reply"
+		rr.Usage = []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4}, {Model: "claude-sonnet-4-5", OutputTokens: 2}}
+	})
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	reports := h.mc.usageSnapshot()
+	require.Len(t, reports, 1)
+	require.Equal(t, []multicaclient.UsageEntry{
+		{Provider: "anthropic", Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2},
+	}, reports[0].entries)
+	require.Len(t, h.mc.completionSnapshot(), 1)
+}
+
+// A turn that ended while the bridge was down takes its answer and usage from
+// the terminal event the agent server logged, ahead of history.
+func TestReconcile_StreamingEndedWhileAwayReportsTerminalUsage(t *testing.T) {
+	h := newHarness(t, usageConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.recoveredTurnWait = time.Millisecond
+	task := repoless(issueTask())
+	r := leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Status = statusStreaming
+		rr.EventCursor = "1"
+		rr.Payload = sanitizedPayload(t, task)
+	})
+	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 9, OutputTokens: 3}}
+	h.prov.sess.waitIdle = true
+	h.prov.sess.latestID = "3"
+	h.prov.sess.eventScripts = [][]provider.Event{{{ID: "3", Kind: provider.EventTurnEnd, Text: "the answer", Usage: usage}}}
+	h.prov.sess.history = []provider.Message{
+		{ID: "msg_u1", Role: "user", Text: "do the work"},
+		{ID: "msg_a1", Role: "assistant", Text: "older text"},
+	}
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	require.Equal(t, []string{"2"}, h.prov.sess.sinceIDs, "only the terminal event is read")
+	completions := h.mc.completionSnapshot()
+	require.Len(t, completions, 1)
+	require.Equal(t, "the answer", completions[0].output)
+	reports := h.mc.usageSnapshot()
+	require.Len(t, reports, 1)
+	require.Equal(t, []multicaclient.UsageEntry{
+		{Provider: "anthropic", Model: "claude-sonnet-4-5", InputTokens: 9, OutputTokens: 3},
+	}, reports[0].entries)
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusDone, got.Status)
+	require.Equal(t, "3", got.EventCursor)
+	require.Equal(t, usage, got.Usage)
+}
+
+// A turn whose unseen terminal event is an error fails the run with its usage
+// journaled and reported once, instead of completing from history.
+func TestReconcile_StreamingFailedWhileAwayFailsRun(t *testing.T) {
+	h := newHarness(t, usageConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.recoveredTurnWait = time.Millisecond
+	task := repoless(issueTask())
+	r := leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Status = statusStreaming
+		rr.EventCursor = "1"
+		rr.Payload = sanitizedPayload(t, task)
+	})
+	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 9, OutputTokens: 3}}
+	h.prov.sess.waitIdle = true
+	h.prov.sess.latestID = "3"
+	h.prov.sess.eventScripts = [][]provider.Event{{{ID: "3", Kind: provider.EventError, Text: "model exploded", Usage: usage}}}
+	h.prov.sess.history = []provider.Message{
+		{ID: "msg_u1", Role: "user", Text: "do the work"},
+		{ID: "msg_a1", Role: "assistant", Text: "partial text"},
+	}
+
+	require.ErrorContains(t, orch.Reconcile(context.Background()), "model exploded")
+
+	require.Empty(t, h.mc.completionSnapshot())
+	require.Len(t, h.mc.failedSnapshot(), 1)
+	var errorPosts []string
+	for _, tr := range h.mc.transcriptSnapshot() {
+		if tr.msg.Type == "error" && tr.msg.IdempotencyKey == "task-1:sess-1:3" {
+			errorPosts = append(errorPosts, tr.msg.Content)
+		}
+	}
+	require.Equal(t, []string{"model exploded"}, errorPosts)
+	reports := h.mc.usageSnapshot()
+	require.Len(t, reports, 1)
+	require.Equal(t, []multicaclient.UsageEntry{
+		{Provider: "anthropic", Model: "claude-sonnet-4-5", InputTokens: 9, OutputTokens: 3},
+	}, reports[0].entries)
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusFailed, got.Status)
+	require.False(t, got.TurnCompleted)
+	require.Equal(t, "3", got.EventCursor)
+	require.Equal(t, usage, got.Usage)
+}
+
+// A cancelled turn found in the event log takes the cancel path.
+func TestReconcile_StreamingCancelledWhileAwayCancelsRun(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.recoveredTurnWait = time.Millisecond
+	task := repoless(issueTask())
+	r := leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Status = statusStreaming
+		rr.EventCursor = "1"
+		rr.Payload = sanitizedPayload(t, task)
+	})
+	h.prov.sess.waitIdle = true
+	h.prov.sess.latestID = "3"
+	h.prov.sess.eventScripts = [][]provider.Event{{{ID: "3", Kind: provider.EventError, Text: "user", Cancelled: true}}}
+	h.prov.sess.history = []provider.Message{{ID: "msg_a1", Role: "assistant", Text: "partial text"}}
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	require.Empty(t, h.mc.completionSnapshot())
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusCancelled, got.Status)
+	require.Len(t, h.mc.failedSnapshot(), 1, "a running task's interrupted turn is failed so it does not hang")
+}
+
+// A follow-up that failed while the bridge was down keeps the turn completed
+// before it.
+func TestReconcile_FollowUpFailedWhileAwayKeepsCompletedTurn(t *testing.T) {
+	h := newHarness(t, usageConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.recoveredTurnWait = time.Millisecond
+	task := repoless(issueTask())
+	r := followUpRun(t, h, sub, task, func(rr *journal.Run) { rr.Status = statusStreaming })
+	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5}}
+	h.prov.sess.waitIdle = true
+	h.prov.sess.latestID = "4"
+	h.prov.sess.eventScripts = [][]provider.Event{{{ID: "4", Kind: provider.EventError, Text: "model exploded", Usage: usage}}}
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	require.Equal(t, []string{restartSupplementNotice}, supplementNotices(h, task, "restart-supplement"))
+	completions := h.mc.completionSnapshot()
+	require.Len(t, completions, 1)
+	require.Equal(t, "first answer", completions[0].output)
+	require.Empty(t, h.mc.failedSnapshot())
+	reports := h.mc.usageSnapshot()
+	require.Len(t, reports, 1)
+	require.Equal(t, []multicaclient.UsageEntry{
+		{Provider: "anthropic", Model: "claude-sonnet-4-5", InputTokens: 20, OutputTokens: 10},
+	}, reports[0].entries, "the failed follow-up's usage is billed with the completed turn")
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusDone, got.Status)
+	require.Equal(t, "first answer", got.FinalText)
+	require.Equal(t, "4", got.EventCursor)
+}
+
+// followUpRun seeds a run whose first turn completed and whose follow-up turn
+// was in flight when the bridge stopped.
+func followUpRun(t *testing.T, h *harness, sub ax.Client, task multicaclient.Task, mutate func(*journal.Run)) journal.Run {
+	t.Helper()
+	return leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Payload = sanitizedPayload(t, task)
+		rr.FinalText = "first answer"
+		rr.TurnCompleted = true
+		rr.EventCursor = "2"
+		rr.Usage = []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5}}
+		mutate(rr)
+	})
+}
+
+// A follow-up a restart interrupted completes the run with the turn completed
+// before it, whatever would otherwise fail the run.
+func TestReconcile_InterruptedFollowUpKeepsCompletedTurn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status    journal.RunStatus
+		sentAgo   time.Duration
+		attachErr error
+	}{
+		"expired follow-up submission":     {status: statusSubmitting, sentAgo: 3 * time.Minute},
+		"unconfirmed follow-up submission": {status: statusSubmitting},
+		"follow-up session gone":           {status: statusStreaming, attachErr: fmt.Errorf("gone: %w", provider.ErrSessionGone)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, usageConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			orch.submitWindow = 500 * time.Millisecond
+			task := repoless(issueTask())
+			r := followUpRun(t, h, sub, task, func(rr *journal.Run) {
+				rr.Status = tc.status
+				if tc.status == statusSubmitting {
+					rr.PendingSubmit = &journal.PendingSubmit{PendingID: "pending-2", Text: "follow-up", SentAt: time.Now().UTC().Add(-tc.sentAgo)}
+				}
+			})
+			h.prov.attachErr = tc.attachErr
+
+			require.NoError(t, orch.Reconcile(context.Background()))
+
+			require.Equal(t, []string{restartSupplementNotice}, supplementNotices(h, task, "restart-supplement"))
+			completions := h.mc.completionSnapshot()
+			require.Len(t, completions, 1)
+			require.Equal(t, "first answer", completions[0].output)
+			require.Empty(t, h.mc.failedSnapshot())
+			reports := h.mc.usageSnapshot()
+			require.Len(t, reports, 1)
+			require.Equal(t, []multicaclient.UsageEntry{
+				{Provider: "anthropic", Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5},
+			}, reports[0].entries)
+			got, err := h.store.Run(context.Background(), r.ID)
+			require.NoError(t, err)
+			require.Equal(t, statusDone, got.Status)
+			require.Nil(t, got.PendingSubmit)
+			require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, r.ActorName))
+		})
+	}
+}
+
+// A follow-up the resumed stream sees through to turn_end completes with its
+// own answer.
+func TestReconcile_ResumedFollowUpCompletesWithItsAnswer(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	task := repoless(issueTask())
+	followUpRun(t, h, sub, task, func(rr *journal.Run) { rr.Status = statusStreaming })
+	h.prov.sess.events = []provider.Event{msg("3", "second answer"), turnEndText("4", "second answer")}
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	require.Empty(t, supplementNotices(h, task, "restart-supplement"))
+	completions := h.mc.completionSnapshot()
+	require.Len(t, completions, 1)
+	require.Equal(t, "second answer", completions[0].output)
+}
+
+// A remote cancellation still wins over the completed turn.
+func TestReconcile_InterruptedFollowUpRemoteCancelCancels(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	task := repoless(issueTask())
+	r := followUpRun(t, h, sub, task, func(rr *journal.Run) {
+		rr.Status = statusSubmitting
+		rr.PendingSubmit = &journal.PendingSubmit{PendingID: "pending-2", Text: "follow-up", SentAt: time.Now().UTC().Add(-3 * time.Minute)}
+	})
+	h.mc.setTaskStatus("cancelled")
+
+	require.NoError(t, orch.Reconcile(context.Background()))
+
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusCancelled, got.Status)
+	require.Empty(t, h.mc.completionSnapshot())
+	require.Empty(t, supplementNotices(h, task, "restart-supplement"))
 }
 
 // A task whose lock a run holds is never reaped, even before that run's

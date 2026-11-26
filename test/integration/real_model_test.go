@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"strings"
@@ -20,12 +21,17 @@ import (
 // INTEGRATION_CLAUDE_CODE_IMAGE and INTEGRATION_CODEX_IMAGE) and the model key
 // (ANTHROPIC_API_KEY, OPENAI_API_KEY).
 //
+// INTEGRATION_MODEL_GATEWAY (a bare https hostname) with
+// INTEGRATION_MODEL_GATEWAY_KEY routes both through one gateway instead;
+// INTEGRATION_CLAUDE_CODE_MODEL_GATEWAY and INTEGRATION_CODEX_MODEL_GATEWAY (each
+// with an optional _KEY) set one harness's gateway.
+// A real model gets a 15-minute run deadline (INTEGRATION_REAL_MODEL_DEADLINE).
 // INTEGRATION_CLAUDE_CODE_MODEL and INTEGRATION_CODEX_MODEL override the
 // models. The key is stored in the profile's model Secret, which the egress
 // gateway injects; it never enters the sandbox.
 
 type realModelHarness struct {
-	harness, imageEnv, imageState, keyEnv, modelEnv, defaultModel, modelProvider string
+	harness, imageEnv, imageState, keyEnv, modelEnv, gatewayEnv, defaultModel, modelProvider string
 }
 
 func TestRealModelClaudeCode(t *testing.T) {
@@ -35,6 +41,7 @@ func TestRealModelClaudeCode(t *testing.T) {
 		imageState:    ".claude-code-image",
 		keyEnv:        "ANTHROPIC_API_KEY",
 		modelEnv:      "INTEGRATION_CLAUDE_CODE_MODEL",
+		gatewayEnv:    "INTEGRATION_CLAUDE_CODE_MODEL_GATEWAY",
 		defaultModel:  "anthropic/claude-sonnet-4-5",
 		modelProvider: "anthropic",
 	})
@@ -47,6 +54,7 @@ func TestRealModelCodex(t *testing.T) {
 		imageState:    ".codex-image",
 		keyEnv:        "OPENAI_API_KEY",
 		modelEnv:      "INTEGRATION_CODEX_MODEL",
+		gatewayEnv:    "INTEGRATION_CODEX_MODEL_GATEWAY",
 		defaultModel:  "openai/gpt-5",
 		modelProvider: "openai",
 	})
@@ -62,6 +70,14 @@ func runRealModel(t *testing.T, h realModelHarness) {
 	if image == "" {
 		t.Skipf("%s image digest unknown; run `mise run kind-up` or set %s", h.harness, h.imageEnv)
 	}
+	// A gateway such as a LiteLLM proxy replaces the provider and key; a
+	// harness's own gateway and key win over the shared ones.
+	if gateway := cmp.Or(strings.TrimSpace(os.Getenv(h.gatewayEnv)), strings.TrimSpace(os.Getenv("INTEGRATION_MODEL_GATEWAY"))); gateway != "" {
+		h.modelProvider, h.keyEnv = gateway, "INTEGRATION_MODEL_GATEWAY_KEY"
+		if os.Getenv(h.gatewayEnv+"_KEY") != "" {
+			h.keyEnv = h.gatewayEnv + "_KEY"
+		}
+	}
 	// Past both opt-ins a missing key is a misconfiguration, not a skip.
 	key := strings.TrimSpace(os.Getenv(h.keyEnv))
 	if key == "" {
@@ -73,7 +89,16 @@ func runRealModel(t *testing.T, h realModelHarness) {
 	imageFor := func(*testing.T, *cluster) taskImage {
 		return taskImage{image: image, memoryMB: 2048, cpuMillis: 2000}
 	}
-	rf := startRun(t, imageFor, profileName, profile, h.harness+"-"+randomSuffix(t)[:6])
+	deadline := 15 * time.Minute
+	if raw := os.Getenv("INTEGRATION_REAL_MODEL_DEADLINE"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			t.Fatalf("INTEGRATION_REAL_MODEL_DEADLINE: %v", err)
+		}
+		deadline = d
+	}
+	rf := startRun(t, imageFor, profileName, profile, h.harness+"-"+randomSuffix(t)[:6],
+		func(cfg *config.Config) { cfg.AX.RunDeadline = deadline })
 	m := rf.multicaServer
 
 	ref := kube.ModelCredentialRef(rf.cfg.Credentials.Namespace, profileName)

@@ -10,5 +10,6 @@ var Commit = "none"
 
 // MulticaCLI is the multica CLI version baked into the actor images (the
 // MULTICA_CLI_VERSION ARG of images/base/Dockerfile). The bridge reports it as
-// its runtime's cli_version, which Multica gates quick-create on.
-const MulticaCLI = "0.10.0"
+// cli_version, which Multica gates quick-create on, and doc discussions need
+// its `doc comment add`.
+const MulticaCLI = "0.13.0"

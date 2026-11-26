@@ -24,7 +24,7 @@ var requiredEnv = []string{
 	"AX_TASK_IMAGE=" + goodImage,
 }
 
-const profilesJSON = `"provider_profiles":{"p":{"model":"m"}},"default_profile":"p"`
+const profilesJSON = `"provider_profiles":{"p":{"model":"m"}}`
 
 // minimalDoc is a config file with one profile plus the given extra top-level
 // members (comma-prefixed when non-empty).
@@ -37,7 +37,7 @@ func minimalDoc(extra string) []byte {
 
 // profileDoc is a config file whose only profile "p" has the given body.
 func profileDoc(body string) []byte {
-	return []byte(`{"provider_profiles":{"p":` + body + `},"default_profile":"p"}`)
+	return []byte(`{"provider_profiles":{"p":` + body + `}}`)
 }
 
 // withEnv returns requiredEnv plus kv; later entries override earlier ones.
@@ -55,7 +55,6 @@ func TestLoadDefaults(t *testing.T) {
 	c, err := Load(requiredEnv, minimalDoc(""))
 	require.NoError(t, err)
 	require.Equal(t, "Multica AX", c.Multica.BridgeName)
-	require.Equal(t, DefaultMulticaProvider, c.Multica.Provider)
 	require.Equal(t, 3, c.Multica.MaxConcurrency)
 	require.Equal(t, 168*time.Hour, c.AX.TaskTTL)
 	require.Equal(t, time.Hour, c.AX.RunDeadline)
@@ -159,7 +158,7 @@ func TestLoadRejects(t *testing.T) {
 		{"unknown env backend", withEnv("JOURNAL_BACKEND=postgress"), minimalDoc(""), `journal.backend "postgress"`},
 		{"unknown file backend", requiredEnv, minimalDoc(`"journal":{"backend":"mysql"}`), `journal.backend "mysql"`},
 		{"postgres without DSN", withEnv("JOURNAL_BACKEND=postgres"), minimalDoc(""), "journal.postgres_url"},
-		{"unknown top-level key", nil, []byte(`{"provider_profiles":{},"default_profile":"x","bogus":1}`), `unknown config key "bogus"`},
+		{"unknown top-level key", nil, []byte(`{"provider_profiles":{},"bogus":1}`), `unknown config key "bogus"`},
 		{"unknown nested key", requiredEnv, minimalDoc(`"multica":{"server_url":"s","bogus":1}`), `unknown config key "bogus"`},
 		{"trailing object", requiredEnv, []byte(`{` + profilesJSON + `} {}`), "trailing data"},
 		{"trailing garbage", requiredEnv, []byte(`{` + profilesJSON + `} trailing`), ""},
@@ -169,11 +168,14 @@ func TestLoadRejects(t *testing.T) {
 		{"dsn in file", requiredEnv, minimalDoc(`"journal":{"postgres_url":"postgres://u:p@db/x"}`), "journal.postgres_url"},
 		{"empty dsn in file", requiredEnv, minimalDoc(`"journal":{"postgres_url":""}`), "journal.postgres_url"},
 		{"null dsn in file", requiredEnv, minimalDoc(`"journal":{"postgres_url":null}`), "journal.postgres_url"},
-		{"binding credential IP", requiredEnv, minimalDoc(`"agent_bindings":{"a":{"profile":"p","credentials":[{"host":"10.0.0.9"}]}}`), `agent "a" credential host "10.0.0.9" is not allowed`},
-		{"binding credential wildcard", requiredEnv, minimalDoc(`"agent_bindings":{"a":{"profile":"p","credentials":[{"host":"*.internal"}]}}`), `agent "a" credential host "*.internal" is not allowed`},
-		{"binding credential blank host", requiredEnv, minimalDoc(`"agent_bindings":{"a":{"profile":"p","credentials":[{"host":" "}]}}`), `agent "a" credential 0 has no host`},
-		{"unknown default profile", requiredEnv, []byte(`{"provider_profiles":{"p":{"model":"m"}},"default_profile":"nope"}`), "default_profile"},
-		{"unknown binding profile", requiredEnv, minimalDoc(`"agent_bindings":{"agent-9":{"profile":"nope"}}`), `agent_bindings: agent "agent-9" bound to unknown profile "nope"`},
+		{"binding credential IP", requiredEnv, minimalDoc(`"agent_bindings":{"a":{"credentials":[{"host":"10.0.0.9"}]}}`), `agent "a" credential host "10.0.0.9" is not allowed`},
+		{"binding credential wildcard", requiredEnv, minimalDoc(`"agent_bindings":{"a":{"credentials":[{"host":"*.internal"}]}}`), `agent "a" credential host "*.internal" is not allowed`},
+		{"binding credential blank host", requiredEnv, minimalDoc(`"agent_bindings":{"a":{"credentials":[{"host":" "}]}}`), `agent "a" credential 0 has no host`},
+		{"removed default_profile", requiredEnv, minimalDoc(`"default_profile":"p"`), `config key "default_profile" was removed: every claim runs with the profile of the runtime it arrived on`},
+		{"removed native_runtimes", requiredEnv, minimalDoc(`"multica":{"native_runtimes":true}`), `config key "multica.native_runtimes" was removed: every profile always registers its own runtime`},
+		{"removed legacy_runtime", requiredEnv, minimalDoc(`"multica":{"legacy_runtime":false}`), `config key "multica.legacy_runtime" was removed: the single runtime is gone; bind agents to the runtime of their profile`},
+		{"removed provider", requiredEnv, minimalDoc(`"multica":{"provider":"multica_ax"}`), `config key "multica.provider" was removed: each runtime is typed by its profile's harness`},
+		{"removed binding profile", requiredEnv, minimalDoc(`"agent_bindings":{"agent-9":{"profile":"p"}}`), `config key "agent_bindings.agent-9.profile" was removed: an agent runs with the profile of the runtime it is bound to`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -208,6 +210,24 @@ func TestLoadServerURLScheme(t *testing.T) {
 		} else {
 			require.ErrorContainsf(t, err, "MULTICA_SERVER_URL", "URL %q should be rejected", tt.url)
 		}
+	}
+}
+
+func TestLoopbackHost(t *testing.T) {
+	for host, want := range map[string]bool{
+		"localhost":         true,
+		"LOCALHOST":         true,
+		"foo.localhost":     true,
+		"Foo.LocalHost":     true,
+		"localhost.example": false,
+		"notlocalhost":      false,
+		"::1":               true,
+		"127.0.0.1":         true,
+		"127.0.0.2":         true,
+		"10.0.0.1":          false,
+		"m.example":         false,
+	} {
+		require.Equalf(t, want, LoopbackHost(host), "%s", host)
 	}
 }
 
@@ -276,17 +296,21 @@ func TestLoadRouterEndpoint(t *testing.T) {
 	}
 }
 
-// The server lowercases the provider and the client checks the registration
-// echo strictly, so the stored value must be normalized.
-func TestLoadProviderNormalization(t *testing.T) {
-	c, err := Load(withEnv("MULTICA_PROVIDER=My_Bridge"), minimalDoc(""))
-	require.NoError(t, err)
-	require.Equal(t, "my_bridge", c.Multica.Provider)
-
-	for _, v := range []string{" multica_ax ", "\tmultica", "multica\n"} {
-		_, err := Load(withEnv("MULTICA_PROVIDER="+v), minimalDoc(""))
-		require.ErrorContainsf(t, err, "must not contain whitespace", "MULTICA_PROVIDER %q", v)
+func TestNativeRuntimeIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		p              Profile
+		provider, name string
+	}{
+		{Profile{}, "opencode", "OpenCode (AX, p)"},
+		{Profile{Harness: HarnessClaudeCode}, "claude", "Claude Code (AX, p)"},
+		{Profile{Harness: HarnessCodex, RuntimeName: "Fast"}, "codex", "Fast"},
+	} {
+		require.Equal(t, tc.provider, tc.p.NativeProvider())
+		require.Equal(t, tc.name, tc.p.NativeRuntimeName("p"))
 	}
+	c, err := Load(requiredEnv, profileDoc(`{"model":"m","runtime_name":"  Named  "}`))
+	require.NoError(t, err)
+	require.Equal(t, "Named", c.Profiles["p"].RuntimeName)
 }
 
 func TestLoadJournalPostgres(t *testing.T) {
@@ -464,20 +488,46 @@ func TestLoadRejectsProfile(t *testing.T) {
 
 func TestLoadRejectsBindingCredentialCollision(t *testing.T) {
 	for _, tc := range []struct {
-		profile string
-		want    string
+		creds string
+		want  string
 	}{
-		{`{"model":"m","mcp_auth":{"c.internal.example":{}}}`, `declared twice (mcp_auth and agent_bindings credentials (agent "agent-1"))`},
-		{`{"model":"m","git_hosts":["c.internal.example"]}`, `declared twice (git_hosts and agent_bindings credentials (agent "agent-1"))`},
-		{`{"model":"m","extra_gateway_rules":[{"https":{"hostnames":["c.internal.example"]}}]}`, "never override a credential"},
+		{`[{"host":"c.internal.example"},{"host":"C.Internal.Example"}]`, `agent "agent-1" declares credentials for host "c.internal.example" twice`},
+		{`[{"host":"m.example"}]`, `agent "agent-1" credential host "m.example" is the Multica server host`},
 	} {
 		doc := `{
-			"provider_profiles": {"p": ` + tc.profile + `},
-			"agent_bindings": {"agent-1": {"profile":"p","credentials":[{"host":"c.internal.example"}]}},
-			"default_profile": "p"
+			"provider_profiles": {"p": {"model":"m"}},
+			"agent_bindings": {"agent-1": {"credentials":` + tc.creds + `}}
 		}`
 		_, err := Load(requiredEnv, []byte(doc))
 		require.ErrorContains(t, err, tc.want)
+	}
+}
+
+// Extra rules are never overridden, so an agent credential on one of their
+// hosts fails at load instead of at every claim.
+func TestLoadRejectsBindingCredentialOnExtraRuleHost(t *testing.T) {
+	doc := `{
+		"provider_profiles": {"p": {"model":"m"}, "q": {"model":"m","extra_gateway_rules":[{"https":{"hostnames":["C.internal.example"]}}]}},
+		"agent_bindings": {"agent-1": {"credentials":[{"host":"c.internal.example"}]}}
+	}`
+	_, err := Load(requiredEnv, []byte(doc))
+	require.ErrorContains(t, err, `agent "agent-1" credential host "c.internal.example" is selected by profile "q" extra_gateway_rules[0]`)
+}
+
+// An agent's credential replaces a profile's rule for its host on that
+// agent's tasks only, so it never collides with a profile's hosts at load.
+func TestLoadAcceptsBindingCredentialOnProfileHost(t *testing.T) {
+	for _, profile := range []string{
+		`{"model":"m","mcp_auth":{"c.internal.example":{}}}`,
+		`{"model":"m","git_hosts":["c.internal.example"]}`,
+		`{"model":"m","mcp_hosts":["c.internal.example"]}`,
+	} {
+		doc := `{
+			"provider_profiles": {"p": {"model":"m"}, "q": ` + profile + `},
+			"agent_bindings": {"agent-1": {"credentials":[{"host":"c.internal.example"}]}}
+		}`
+		_, err := Load(requiredEnv, []byte(doc))
+		require.NoError(t, err, profile)
 	}
 }
 
@@ -487,10 +537,9 @@ func TestLoadAcceptsSharedBindingCredentialHost(t *testing.T) {
 	doc := `{
 		"provider_profiles": {"p": {"model":"m"}},
 		"agent_bindings": {
-			"agent-1": {"profile":"p","credentials":[{"host":"c.internal.example"}]},
-			"agent-2": {"profile":"p","credentials":[{"host":"c.internal.example"}]}
-		},
-		"default_profile": "p"
+			"agent-1": {"credentials":[{"host":"c.internal.example"}]},
+			"agent-2": {"credentials":[{"host":"c.internal.example"}]}
+		}
 	}`
 	_, err := Load(requiredEnv, []byte(doc))
 	require.NoError(t, err)
@@ -602,27 +651,6 @@ func TestLoadProfileMCPServersSharingAuthHost(t *testing.T) {
 	require.Equal(t, HostAuth{}, p.MCPAuth["mcp.example.com"])
 }
 
-func TestProfileFor(t *testing.T) {
-	c, err := Load(requiredEnv, []byte(`{
-		"provider_profiles": {"default": {"model": "m1"}, "special": {"model": "m2"}},
-		"default_profile": "default",
-		"agent_bindings": {"agent-2": {"profile": "special"}}
-	}`))
-	require.NoError(t, err)
-
-	p, err := c.ProfileFor("agent-2")
-	require.NoError(t, err)
-	require.Equal(t, "m2", p.Model)
-
-	p, err = c.ProfileFor("agent-1")
-	require.NoError(t, err)
-	require.Equal(t, "m1", p.Model)
-
-	c.DefaultProfile = "nonexistent"
-	_, err = c.ProfileFor("agent-1")
-	require.ErrorContains(t, err, "agent-1")
-}
-
 func TestProfileModelHost(t *testing.T) {
 	for provider, want := range map[string]string{
 		"anthropic":              "api.anthropic.com",
@@ -667,7 +695,7 @@ func TestLoadProviderKeyAgreement(t *testing.T) {
 		return []byte(`{"provider_profiles":{
 			"a":{"model":"litellm/m1","model_provider":"gw1.internal"},
 			"b":` + b + `
-		},"default_profile":"a"}`)
+		}}`)
 	}
 	_, err := Load(requiredEnv, doc(`{"model":"litellm/m2","model_provider":"gw2.internal"}`))
 	require.ErrorContains(t, err, `disagrees with profile "a" on gateway for OpenCode provider "litellm"`)
@@ -693,7 +721,7 @@ func TestOpenCodeGateways(t *testing.T) {
 		"codex":{"model":"other/m","model_provider":"gw2.internal","harness":"codex"},
 		"proxied":{"model":"litellm/m3","model_provider":"proxy.internal","model_auth_header":"x-api-key"},
 		"bare":{"model":"noslash","model_provider":"gw3.internal"}
-	},"default_profile":"a"}`))
+	}}`))
 	require.NoError(t, err)
 	gateways, warnings, err := c.OpenCodeGateways()
 	require.NoError(t, err)

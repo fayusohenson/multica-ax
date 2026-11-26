@@ -54,15 +54,38 @@ AX in namespace `ax-it` (not AX's default `ax-system`, so nothing relies on a
 default endpoint), and builds and pushes the test images. Their digest-pinned
 references land in `.state/`; `INTEGRATION_{FIXTURE,OPENCODE_MOCK_MODEL,CLAUDE_CODE,CODEX}_IMAGE` override them.
 
+`kind-up` also installs a real Multica server, the published chart pinned by
+`MULTICA_CHART_VERSION` (`0.13.0`, app v0.13.0), into namespace `multica`
+(`INTEGRATION_MULTICA_NAMESPACE`) with Postgres, no ingress, no frontend replica
+and a fixed dev login code. `mise run kind-multica` (re)installs it alone into
+the existing cluster, and `INTEGRATION_MULTICA=0` skips it. The
+`TestRealMultica*` contract tests reach it through a loopback port-forward and
+check that the bridge registers one online cloud runtime per profile with the
+harness's provider, that an issue assigned to an agent on that runtime is
+claimed and run on the fixture image to a completed task with its transcript,
+usage and an `in_review` issue, and that deregistering takes the runtimes
+offline. The other tests use a fake Multica server.
+
 Useful settings: `KIND_CLUSTER_NAME`, `INTEGRATION_KUBE_CONTEXT`,
 `INTEGRATION_ATESPACE`, `INTEGRATION_CREDENTIAL_NAMESPACE`,
-`INTEGRATION_AX_NAMESPACE`, `INTEGRATION_WORKER_REPLICAS` and
+`INTEGRATION_AX_NAMESPACE`, `INTEGRATION_WORKER_REPLICAS`, `INTEGRATION_WORKER_CPU`
+(default 1), `INTEGRATION_WORKER_MEMORY` (default `2Gi`) and
 `INTEGRATION_EGRESS_URL` (default `https://httpbin.org/anything`).
 
 The `TestRealModel*` tests run the claude-code and codex images against a
 real model. They are opt-in: set `INTEGRATION_REAL_MODELS=1` and the model key
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`); `INTEGRATION_CLAUDE_CODE_MODEL` and
-`INTEGRATION_CODEX_MODEL` override the models.
+`INTEGRATION_CODEX_MODEL` override the models. To use one gateway such as a
+LiteLLM proxy for both, set `INTEGRATION_MODEL_GATEWAY` to its bare https
+hostname and `INTEGRATION_MODEL_GATEWAY_KEY` to its key; set the model
+variables to the gateway's model names. A harness can use its own gateway:
+`INTEGRATION_CLAUDE_CODE_MODEL_GATEWAY` (for an Anthropic-compatible host) and
+`INTEGRATION_CODEX_MODEL_GATEWAY` win over the shared one, each with an optional
+`_KEY` that wins over the shared key. Their tasks need 2 CPUs and 2048 MiB,
+more than the default worker, so create the cluster with
+`INTEGRATION_WORKER_CPU=3 INTEGRATION_WORKER_MEMORY=3Gi mise run kind-up`. Each run
+gets a 15-minute deadline (`INTEGRATION_REAL_MODEL_DEADLINE`), so pass `go test`
+a `-timeout` above twice that.
 
 When no cluster is reachable, the tests skip with a message that names the
 missing prerequisite. CI runs the suite on pushes to `main` that touch its

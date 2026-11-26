@@ -8,5 +8,9 @@
   "eventExecutionSucceeded": "session.execution.succeeded",
   "eventExecutionFailed": "session.execution.failed",
   "eventExecutionInterrupted": "session.execution.interrupted",
-  "eventPermissionAsked": "permission.asked"
+  "eventPermissionAsked": "permission.asked",
+  "eventStepStarted": "session.step.started",
+  "eventStepEnded": "session.step.ended",
+  "eventStepFailed": "session.step.failed",
+  "eventCompactionEnded": "session.compaction.ended"
 }

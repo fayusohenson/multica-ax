@@ -256,7 +256,7 @@ func TestHandleTask_ClearsTaskTokenOnFailure(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
-	task.RepoURL = ""
+	task.Repos = nil
 	h.mc.hydrateStatus = "todo"
 	h.mc.setStatusErr = errors.New("status write failed")
 

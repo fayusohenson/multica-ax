@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -161,7 +162,7 @@ func TestDeriveGatewayRules_TaskTokenSecretIsPerTask(t *testing.T) {
 
 func TestRunFingerprint_CoversProfileAndRepo(t *testing.T) {
 	fp := func(name string, p config.Profile, repo string) string {
-		return runFingerprint(name, p, config.Config{}, taskShape{}, nil, repo)
+		return runFingerprint(name, p, config.Config{}, taskShape{}, nil, []multicaclient.Repo{{URL: repo}})
 	}
 	base := config.Profile{Model: "m"}
 	f := fp("profile", base, "repo")
@@ -210,8 +211,8 @@ func TestRunFingerprint_CoversDerivedRules(t *testing.T) {
 
 	require.NotEqual(t, rulesHash(before), rulesHash(after))
 	require.NotEqual(t,
-		runFingerprint("default", p, h.cfg, shape, before, task.RepoURL),
-		runFingerprint("default", p, h.cfg, shape, after, task.RepoURL))
+		runFingerprint("default", p, h.cfg, shape, before, task.Repos),
+		runFingerprint("default", p, h.cfg, shape, after, task.Repos))
 }
 
 // Two concurrent tasks of one profile and binding each get their own gateway
@@ -372,6 +373,32 @@ func TestDeriveGatewayRules_BindingCredentialRuleEmitted(t *testing.T) {
 	require.True(t, found, "the binding credential's rule is derived")
 }
 
+// On a host the profile also authenticates, an agent's credential replaces
+// the profile's for that agent's tasks; other agents keep the profile's.
+func TestDeriveGatewayRules_BindingCredentialOverridesProfileHost(t *testing.T) {
+	h := newHarness(t, egressConfig())
+	orch := h.orchestrator(newRecAX())
+	require.NoError(t, h.creds.EnsureSecret(context.Background(),
+		"creds", kube.GitCredentialRef("creds", "default", "github.com").Secret, "token", "real-pat"))
+	p := h.cfg.Profiles["default"]
+	binding := config.Binding{Credentials: []config.HostCredential{{Host: "github.com"}}}
+
+	githubCredential := func(binding config.Binding, agentID string) string {
+		rules, err := orch.deriveGatewayRules(context.Background(), "multica-issue-issue-1", "default", p, binding, agentID)
+		require.NoError(t, err)
+		var uris []string
+		for _, rule := range rules {
+			if rule.GetHttps().GetHostnames()[0] == "github.com" {
+				uris = append(uris, rule.GetHttps().GetEffects().GetReplaceHeaders()[0].GetCredentialUri())
+			}
+		}
+		require.Len(t, uris, 1)
+		return uris[0]
+	}
+	require.Equal(t, "ate-secret://k8s.io/default/creds/multica-agent-cred-agent-1-github.com/token", githubCredential(binding, "agent-1"))
+	require.Equal(t, "ate-secret://k8s.io/default/creds/multica-default-git-github.com/token", githubCredential(config.Binding{}, "agent-2"))
+}
+
 // A credential read error fails the claim before the run is journaled; it is
 // never treated as "no usable credential".
 func TestHandleTask_DeriveFailureFailsClaimBeforeJournal(t *testing.T) {
@@ -491,7 +518,7 @@ func TestRunFingerprint_CoversHarnessAndTaskImage(t *testing.T) {
 		cfg.Profiles["default"] = p
 		shape, _, err := taskShapeFor(cfg, "default", nil)
 		require.NoError(t, err)
-		return runFingerprint("default", p, cfg, shape, nil, task.RepoURL)
+		return runFingerprint("default", p, cfg, shape, nil, task.Repos)
 	}
 
 	unchanged := fingerprint(func(*config.Profile) {})
@@ -541,6 +568,8 @@ func TestBuildTaskSpec_Labels(t *testing.T) {
 	require.Equal(t, map[string]string{"multica.io/kind": "chat", "multica.io/agent": "agent-1", "multica.io/chat-session": "chat-1"}, labels(chat))
 	squad := multicaclient.Task{Kind: "squad", AgentID: "agent/bad", TaskID: "task-1"}
 	require.Equal(t, map[string]string{"multica.io/kind": "squad", "multica.io/task": "task-1"}, labels(squad), "an invalid value is omitted")
+	require.Equal(t, map[string]string{"multica.io/kind": "autopilot", "multica.io/agent": "agent-1", "multica.io/task": "task-ap"}, labels(autopilotTask()))
+	require.Equal(t, map[string]string{"multica.io/kind": "doc", "multica.io/agent": "agent-1", "multica.io/doc": "doc-1"}, labels(docTask()))
 }
 
 // The reaper treats an already-deleted task and gateway as reaped and drops
@@ -583,4 +612,40 @@ func TestTTLReaper_InFlightRunKeepsTask(t *testing.T) {
 	require.NoError(t, orch.reapStaleTasks(context.Background()))
 	require.Equal(t, v1.TaskState_TASK_STATE_WORKING, taskState(t, sub, h.cfg, "busy-task"),
 		"the in-flight run's task is never deleted")
+}
+
+// The sweep prunes terminal runs older than the TTL, keeping a live task's
+// latest ready run.
+func TestTTLReaper_PrunesOldRuns(t *testing.T) {
+	cfg := testConfig()
+	cfg.AX.TaskTTL = 7 * 24 * time.Hour
+	h := newHarness(t, cfg)
+	orch := h.orchestrator(newRecAX())
+	ctx := context.Background()
+
+	old := time.Now().UTC().Add(-8 * 24 * time.Hour)
+	require.NoError(t, h.store.TouchActor(ctx, "reaped-task", old))
+	require.NoError(t, h.store.TouchActor(ctx, "live-task", time.Now().UTC()))
+	for _, r := range []journal.Run{
+		{ID: "run-reaped", ActorName: "reaped-task", Status: statusDone},
+		{ID: "run-live-old", ActorName: "live-task", Status: statusFailed, UpdatedAt: old},
+		{ID: "run-live-latest", ActorName: "live-task", Status: statusDone, UpdatedAt: old.Add(time.Minute)},
+	} {
+		r.TaskID, r.Kind, r.Profile, r.Fingerprint, r.Payload = "task-"+r.ID, "issue", "default", "fp", []byte(`{}`)
+		r.Deadline = old.Add(time.Hour)
+		if r.UpdatedAt.IsZero() {
+			r.UpdatedAt = old
+		}
+		require.NoError(t, h.store.CreateRun(ctx, r))
+	}
+
+	require.NoError(t, orch.reapStaleTasks(ctx))
+	for id, kept := range map[string]bool{"run-reaped": false, "run-live-old": false, "run-live-latest": true} {
+		_, err := h.store.Run(ctx, id)
+		if kept {
+			require.NoError(t, err, id)
+		} else {
+			require.ErrorIs(t, err, sql.ErrNoRows, id)
+		}
+	}
 }

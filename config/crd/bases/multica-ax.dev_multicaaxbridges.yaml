@@ -1,33 +1,28 @@
-{{- if .Values.crds.install }}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    helm.sh/resource-policy: keep
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: multicaruntimes.multica-ax.dev
+  name: multicaaxbridges.multica-ax.dev
 spec:
   group: multica-ax.dev
   names:
     categories:
     - multica
-    kind: MulticaRuntime
-    listKind: MulticaRuntimeList
-    plural: multicaruntimes
+    kind: MulticaAXBridge
+    listKind: MulticaAXBridgeList
+    plural: multicaaxbridges
     shortNames:
-    - mrt
-    singular: multicaruntime
+    - maxb
+    singular: multicaaxbridge
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .status.runtimeID
-      name: RuntimeID
-      type: string
     - jsonPath: .status.workspaceID
       name: WorkspaceID
       type: string
-    - jsonPath: .spec.runtimeClassName
+    - jsonPath: .spec.bridgeClassName
       name: Class
       type: string
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
@@ -43,9 +38,10 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          MulticaRuntime binds one Multica workspace to AX: the operator renders a
-          single worker Deployment for it from its MulticaRuntimeClass and the
-          MulticaAgentBindings and MulticaProfiles it adopts.
+          MulticaAXBridge connects one Multica workspace to AX: the operator renders
+          a single worker Deployment for it from its MulticaAXBridgeClass, the
+          MulticaAXProfiles it lists and the MulticaAXAgentCredentials in its
+          namespace.
         properties:
           apiVersion:
             description: |-
@@ -66,59 +62,9 @@ spec:
             type: object
           spec:
             description: |-
-              MulticaRuntimeSpec is the desired state of one workspace binding. The
-              install settings come from the MulticaRuntimeClass it names.
+              MulticaAXBridgeSpec is the desired state of one workspace's bridge. The
+              install settings come from the MulticaAXBridgeClass it names.
             properties:
-              agentBindingSelector:
-                description: |-
-                  AgentBindingSelector adopts the MulticaAgentBindings in this namespace
-                  whose labels match. Standard label-selector semantics: unset adopts
-                  none, {} adopts every binding in the namespace. The profiles the
-                  adopted bindings name are adopted with them.
-                properties:
-                  matchExpressions:
-                    description: matchExpressions is a list of label selector requirements.
-                      The requirements are ANDed.
-                    items:
-                      description: |-
-                        A label selector requirement is a selector that contains values, a key, and an operator that
-                        relates the key and values.
-                      properties:
-                        key:
-                          description: key is the label key that the selector applies
-                            to.
-                          type: string
-                        operator:
-                          description: |-
-                            operator represents a key's relationship to a set of values.
-                            Valid operators are In, NotIn, Exists and DoesNotExist.
-                          type: string
-                        values:
-                          description: |-
-                            values is an array of string values. If the operator is In or NotIn,
-                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
-                            the values array must be empty. This array is replaced during a strategic
-                            merge patch.
-                          items:
-                            type: string
-                          type: array
-                          x-kubernetes-list-type: atomic
-                      required:
-                      - key
-                      - operator
-                      type: object
-                    type: array
-                    x-kubernetes-list-type: atomic
-                  matchLabels:
-                    additionalProperties:
-                      type: string
-                    description: |-
-                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
-                      map is equivalent to an element of matchExpressions, whose key field is "key", the
-                      operator is "In", and the values array contains only "value". The requirements are ANDed.
-                    type: object
-                type: object
-                x-kubernetes-map-type: atomic
               agentServerPasswordSecretRef:
                 description: |-
                   AgentServerPasswordSecretRef selects the Secret holding the agent
@@ -148,26 +94,51 @@ spec:
                 maxLength: 63
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
-              bridgeName:
+              bridgeClassName:
                 description: |-
-                  BridgeName is the runtime display name the bridge registers as
-                  (MULTICA_BRIDGE_NAME). Default "Multica AX". It is part of the
-                  runtime's identity: changing it registers a new runtime.
+                  BridgeClassName names the cluster-scoped MulticaAXBridgeClass whose
+                  install settings (AX, atenet, tasks, worker image, journal) the worker
+                  uses.
+                maxLength: 253
                 minLength: 1
                 type: string
-              defaultProfileRef:
+              bridgeName:
                 description: |-
-                  DefaultProfileRef names the MulticaProfile agents without a binding
-                  run with (default_profile). It is adopted with the bindings' profiles.
-                  Required unless the adopted bindings all name the same profile.
+                  BridgeName is part of the runtimes' identity (MULTICA_BRIDGE_NAME,
+                  default "Multica AX"): changing it registers new runtimes; bind their
+                  agents to them.
+                minLength: 1
+                type: string
+              managed:
+                description: |-
+                  Managed connects with a multica-operator.dev MulticaToken; the operator
+                  declares a multica-operator.dev MulticaRuntime per registered runtime
+                  and never calls the Multica API itself.
                 properties:
-                  name:
-                    description: Name of the object.
-                    maxLength: 253
-                    minLength: 1
+                  tokenRef:
+                    description: |-
+                      TokenRef names a MulticaToken in this namespace. Its Secret supplies
+                      the token and workspace ID, and its server's status.publicURL the
+                      server URL.
+                    properties:
+                      name:
+                        description: Name of the object.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  visibility:
+                    description: |-
+                      Visibility is set on each MulticaRuntime the operator declares. Unset
+                      leaves it to Multica.
+                    enum:
+                    - Private
+                    - Public
                     type: string
                 required:
-                - name
+                - tokenRef
                 type: object
               maxConcurrency:
                 description: |-
@@ -176,24 +147,32 @@ spec:
                 format: int32
                 minimum: 1
                 type: integer
-              provider:
+              profiles:
                 description: |-
-                  Provider is the runtime identity (MULTICA_PROVIDER). Default
-                  "multica_ax". Changing it registers a new runtime; rebind its agents.
-                pattern: ^\S+$
-                type: string
-              runtimeClassName:
+                  Profiles are the MulticaAXProfiles in this namespace the bridge
+                  serves, one Multica runtime each.
+                items:
+                  description: |-
+                    LocalObjectReference names an object of the kind the referencing field
+                    documents, in the referencing resource's namespace.
+                  properties:
+                    name:
+                      description: Name of the object.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              runtimeIDsConfigMap:
                 description: |-
-                  RuntimeClassName names the cluster-scoped MulticaRuntimeClass whose
-                  install settings (AX, atenet, tasks, worker image, journal) the worker
-                  uses.
-                maxLength: 253
-                minLength: 1
-                type: string
-              runtimeIDConfigMap:
-                description: |-
-                  RuntimeIDConfigMap publishes status.runtimeID in a ConfigMap, so other
-                  controllers can reference it.
+                  RuntimeIDsConfigMap publishes status.runtimes in a ConfigMap, so other
+                  controllers can reference them.
                 properties:
                   name:
                     description: Name of the ConfigMap.
@@ -226,70 +205,83 @@ spec:
                 required:
                 - name
                 type: object
-              serverURL:
+              standalone:
                 description: |-
-                  ServerURL is the Multica instance's public HTTPS URL, with a publicly
-                  trusted certificate (MULTICA_SERVER_URL). http is accepted only on
-                  loopback, for local development.
-                minLength: 1
-                pattern: ^https?://[^\s]+$
-                type: string
-              tokenSecretRef:
-                description: |-
-                  TokenSecretRef selects the Multica user token (MULTICA_TOKEN); key
-                  defaults to "token". Any tool may write the Secret; it may also hold
-                  the workspace ID under "workspaceID".
+                  Standalone connects with a Multica token Secret; the operator finds
+                  the registered runtimes and sets their visibility through the Multica
+                  API.
                 properties:
-                  key:
-                    description: Key of the Secret to read. The default depends on
-                      the referencing field.
-                    maxLength: 253
+                  serverURL:
+                    description: |-
+                      ServerURL is the Multica instance's public HTTPS URL, with a publicly
+                      trusted certificate (MULTICA_SERVER_URL). http is accepted only on
+                      loopback, for local development.
+                    minLength: 1
+                    pattern: ^https?://[^\s]+$
+                    type: string
+                  tokenSecretRef:
+                    description: |-
+                      TokenSecretRef selects the Multica user token (MULTICA_TOKEN); key
+                      defaults to "token". Any tool may write the Secret; it may also hold
+                      the workspace ID under "workspaceID".
+                    properties:
+                      key:
+                        description: Key of the Secret to read. The default depends
+                          on the referencing field.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      name:
+                        description: Name of the Secret.
+                        maxLength: 253
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  visibility:
+                    default: Workspace
+                    description: |-
+                      Visibility is who may bind agents to the runtimes: any workspace
+                      member (Workspace) or only the token's account (Private).
+                    enum:
+                    - Workspace
+                    - Private
+                    type: string
+                  workspaceID:
+                    description: |-
+                      WorkspaceID is the Multica workspace this bridge serves
+                      (MULTICA_WORKSPACE_ID). One MulticaAXBridge per workspace. Unset: read
+                      from the tokenSecretRef Secret's "workspaceID" key. The resolved ID is
+                      recorded in status.workspaceID and must not change afterwards.
                     minLength: 1
                     type: string
-                  name:
-                    description: Name of the Secret.
-                    maxLength: 253
-                    minLength: 1
-                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                    type: string
+                    x-kubernetes-validations:
+                    - message: workspaceID is immutable (it keys the worker's runtime
+                        identity)
+                      rule: self == oldSelf
                 required:
-                - name
+                - serverURL
+                - tokenSecretRef
                 type: object
-              visibility:
-                default: Workspace
-                description: |-
-                  Visibility is who may bind agents to the runtime: any workspace member
-                  (Workspace) or only the token's account (Private).
-                enum:
-                - Workspace
-                - Private
-                type: string
-              workspaceID:
-                description: |-
-                  WorkspaceID is the Multica workspace this binding serves
-                  (MULTICA_WORKSPACE_ID). One MulticaRuntime per workspace. Unset: read
-                  from the tokenSecretRef Secret's "workspaceID" key. The resolved ID is
-                  recorded in status.workspaceID and must not change afterwards.
-                minLength: 1
-                type: string
-                x-kubernetes-validations:
-                - message: workspaceID is immutable (it keys the worker's runtime
-                    identity)
-                  rule: self == oldSelf
             required:
             - agentServerPasswordSecretRef
-            - runtimeClassName
-            - serverURL
-            - tokenSecretRef
+            - bridgeClassName
+            - profiles
             type: object
+            x-kubernetes-validations:
+            - message: exactly one of standalone and managed must be set
+              rule: has(self.standalone) != has(self.managed)
           status:
-            description: MulticaRuntimeStatus reports the rendered worker.
+            description: MulticaAXBridgeStatus reports the rendered worker and its
+              runtimes.
             properties:
               conditions:
                 description: |-
                   Conditions holds the Ready condition. Ready is True once the worker
-                  Deployment is available and the worker's runtime is registered with
-                  the declared visibility.
+                  Deployment is available and every profile's runtime is registered
+                  (standalone: with the declared visibility).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -353,10 +345,30 @@ spec:
                   reflects.
                 format: int64
                 type: integer
-              runtimeID:
-                description: RuntimeID is the Multica runtime the worker registered,
-                  once it has.
-                type: string
+              runtimes:
+                description: Runtimes are the registered runtimes, one per profile
+                  once known.
+                items:
+                  description: BridgeRuntime is a Multica runtime the bridge registered.
+                  properties:
+                    profile:
+                      description: Profile is the MulticaAXProfile the runtime serves.
+                      type: string
+                    provider:
+                      description: Provider is the runtime's Multica provider type.
+                      type: string
+                    runtimeID:
+                      description: RuntimeID is the Multica runtime ID.
+                      type: string
+                  required:
+                  - profile
+                  - provider
+                  - runtimeID
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - runtimeID
+                x-kubernetes-list-type: map
               workerDeployment:
                 description: WorkerDeployment points at the worker Deployment this
                   controller owns.
@@ -374,9 +386,9 @@ spec:
                 x-kubernetes-map-type: atomic
               workspaceID:
                 description: |-
-                  WorkspaceID is the workspace the runtime serves, from spec.workspaceID
-                  or the token Secret. Once recorded, a different value is rejected as
-                  InvalidSpec: it keys the worker's runtime identity.
+                  WorkspaceID is the workspace the bridge serves, from
+                  standalone.workspaceID or the token Secret. Once recorded, a different
+                  value is rejected as InvalidSpec: it keys the runtimes' identity.
                 type: string
             type: object
         type: object
@@ -384,4 +396,3 @@ spec:
     storage: true
     subresources:
       status: {}
-{{- end }}

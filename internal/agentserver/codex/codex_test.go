@@ -61,7 +61,7 @@ not json
 {"type":"item.completed","item":{"id":"ws_1","type":"web_search","query":"codex exec","action":{"type":"search","query":"codex exec"}}}
 {"type":"item.completed","item":{"id":"item_6","type":"error","message":"model rerouted"}}
 {"type":"item.completed","item":{"id":"item_7","type":"agent_message","text":"All done."}}
-{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}
+{"type":"turn.completed","usage":{"input_tokens":24763,"cached_input_tokens":24448,"cache_write_input_tokens":0,"output_tokens":122,"reasoning_output_tokens":64}}
 `
 
 func TestRunMapsJSONL(t *testing.T) {
@@ -101,7 +101,8 @@ func TestRunMapsJSONL(t *testing.T) {
 	}, got)
 	require.JSONEq(t, `{"command":"bash -lc ls"}`, string(events[1].Input))
 	require.JSONEq(t, `{"id":"MUL-1"}`, string(events[3].Input))
-	require.JSONEq(t, `{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}`, string(events[10].Raw))
+	require.JSONEq(t, `{"type":"turn.completed","usage":{"input_tokens":24763,"cached_input_tokens":24448,"cache_write_input_tokens":0,"output_tokens":122,"reasoning_output_tokens":64}}`, string(events[10].Raw))
+	require.Equal(t, []agentapi.Usage{{Model: "gpt-5.5-codex", InputTokens: 315, OutputTokens: 122, CacheReadTokens: 24448}}, events[10].Usage)
 
 	require.Equal(t, []string{
 		"exec", "--json", "--color", "never", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
@@ -221,6 +222,7 @@ func TestRunErrors(t *testing.T) {
 				require.Equal(t, 1, terminal, "a retried error must not end the turn early")
 				require.Equal(t, agentapi.EventError, events[len(events)-1].Kind)
 				require.Equal(t, tc.wantEvent, events[len(events)-1].Text)
+				require.Nil(t, events[len(events)-1].Usage, "only turn.completed reports usage")
 				return
 			}
 			require.ErrorContains(t, err, tc.wantErr)
@@ -343,6 +345,22 @@ func TestConfigureWebTools(t *testing.T) {
 	}
 }
 
+func TestConfigureThinkingLevelAndServiceTier(t *testing.T) {
+	h := Harness{StateDir: t.TempDir()}
+	require.NoError(t, h.Configure(context.Background(), "/w", agentapi.RunConfig{ThinkingLevel: "high", ServiceTier: "priority"}))
+	config, err := os.ReadFile(filepath.Join(h.codexHome("/w"), configFile))
+	require.NoError(t, err)
+	top, _, _ := strings.Cut(string(config), "\n[")
+	require.Contains(t, top, "\nmodel_reasoning_effort = \"high\"\n", "a top-level key, before the first table")
+	require.Contains(t, top, "\nservice_tier = \"priority\"\n")
+
+	require.NoError(t, h.Configure(context.Background(), "/w", agentapi.RunConfig{}))
+	config, err = os.ReadFile(filepath.Join(h.codexHome("/w"), configFile))
+	require.NoError(t, err)
+	require.NotContains(t, string(config), "model_reasoning_effort")
+	require.NotContains(t, string(config), "service_tier")
+}
+
 func TestConfigureRejectsBadServers(t *testing.T) {
 	tests := map[string]agentapi.MCPServer{
 		"no-command": {Type: "local"},
@@ -366,4 +384,11 @@ func TestConfigureRejectsBadServers(t *testing.T) {
 
 func TestTOMLString(t *testing.T) {
 	require.Equal(t, `"a\\b\"c\u000A\u0009é"`, tomlString("a\\b\"c\n\té"))
+}
+
+func TestUsageExcludesCachedInput(t *testing.T) {
+	p := &parser{model: "m"}
+	require.Equal(t, []agentapi.Usage{{Model: "m", InputTokens: 10, OutputTokens: 5, CacheReadTokens: 60, CacheWriteTokens: 30}},
+		p.usage(&usage{InputTokens: 100, CachedInputTokens: 60, CacheWriteInputTokens: 30, OutputTokens: 5}))
+	require.Zero(t, p.usage(&usage{InputTokens: 50, CachedInputTokens: 60})[0].InputTokens)
 }

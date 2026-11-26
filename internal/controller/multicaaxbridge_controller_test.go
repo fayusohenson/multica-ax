@@ -1,0 +1,891 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	multicavaxv1alpha1 "github.com/fayusohenson/multica-ax/api/v1alpha1"
+	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/kube"
+)
+
+const testNamespace = "multica-system"
+
+const testClassName = "standard"
+
+func testClass(mutate ...func(*multicavaxv1alpha1.MulticaAXBridgeClass)) *multicavaxv1alpha1.MulticaAXBridgeClass {
+	class := &multicavaxv1alpha1.MulticaAXBridgeClass{
+		ObjectMeta: metav1.ObjectMeta{Name: testClassName, Generation: 1},
+		Spec: multicavaxv1alpha1.MulticaAXBridgeClassSpec{
+			AX:     multicavaxv1alpha1.AXSpec{ServerEndpoint: "ax-server.ax-system:8080"},
+			Atenet: multicavaxv1alpha1.AtenetSpec{RouterEndpoint: "https://router.atenet.example:443"},
+			Tasks:  multicavaxv1alpha1.TasksSpec{Image: "ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:" + strings.Repeat("a", 64)},
+			Bridge: multicavaxv1alpha1.BridgeSpec{Image: "ghcr.io/fayusohenson/multica-ax@sha256:" + strings.Repeat("b", 64)},
+		},
+	}
+	for _, m := range mutate {
+		m(class)
+	}
+	return class
+}
+
+// testBridge is a standalone bridge serving the "main" profile.
+func testBridge(mutate ...func(*multicavaxv1alpha1.MulticaAXBridge)) *multicavaxv1alpha1.MulticaAXBridge {
+	br := &multicavaxv1alpha1.MulticaAXBridge{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "workspace-1",
+			Namespace:  testNamespace,
+			UID:        "bridge-uid",
+			Generation: 1,
+		},
+		Spec: multicavaxv1alpha1.MulticaAXBridgeSpec{
+			BridgeClassName: testClassName,
+			Standalone: &multicavaxv1alpha1.StandaloneConnection{
+				ServerURL:      "https://multica.example.com",
+				WorkspaceID:    "ws-demo-1",
+				TokenSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "workspace-token"},
+			},
+			AgentServerPasswordSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "workspace-server-password"},
+			Profiles:                     []multicavaxv1alpha1.LocalObjectReference{{Name: "main"}},
+		},
+		// What resolveSecrets records, for tests that render directly.
+		Status: multicavaxv1alpha1.MulticaAXBridgeStatus{WorkspaceID: "ws-demo-1"},
+	}
+	for _, m := range mutate {
+		m(br)
+	}
+	return br
+}
+
+func withProfiles(names ...string) func(*multicavaxv1alpha1.MulticaAXBridge) {
+	return func(br *multicavaxv1alpha1.MulticaAXBridge) {
+		br.Spec.Profiles = nil
+		for _, name := range names {
+			br.Spec.Profiles = append(br.Spec.Profiles, multicavaxv1alpha1.LocalObjectReference{Name: name})
+		}
+	}
+}
+
+func testSecret(name string, data map[string]string) *corev1.Secret {
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Data:       map[string][]byte{},
+	}
+	for k, v := range data {
+		s.Data[k] = []byte(v)
+	}
+	return s
+}
+
+// testSecrets are the Secrets testBridge references, with default keys.
+func testSecrets() []client.Object {
+	return []client.Object{
+		testSecret("workspace-token", map[string]string{"token": "pat-123"}),
+		testSecret("workspace-server-password", map[string]string{"password": "server-pw"}),
+	}
+}
+
+func testProfileCR(name string, mutate ...func(*multicavaxv1alpha1.MulticaAXProfile)) *multicavaxv1alpha1.MulticaAXProfile {
+	p := &multicavaxv1alpha1.MulticaAXProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec: multicavaxv1alpha1.MulticaAXProfileSpec{
+			Model:          "anthropic/claude-sonnet-4",
+			ModelProvider:  "gw.internal",
+			GitCredentials: []multicavaxv1alpha1.HostCredential{{Host: "github.com"}, {Host: "api.github.com"}},
+			NetworkProfile: multicavaxv1alpha1.NetworkProfileDeveloper,
+			AllowedHosts:   []string{"registry.npmjs.org"},
+			BlockedHosts:   []string{"evil.example.com"},
+			MCPServers:     map[string]multicavaxv1alpha1.MCPServerSpec{"refs": {URL: "https://mcp.internal.example"}},
+			MCPCredentials: []multicavaxv1alpha1.HostCredential{{
+				Host:      "mcp.internal.example",
+				Header:    "X-Api-Key",
+				SecretRef: &multicavaxv1alpha1.SecretKeySelector{Name: "mcp-cred", Key: "key"},
+			}},
+			AgentConfig: &apiextensionsv1.JSON{Raw: []byte(`{"theme":"dark"}`)},
+			ExtraGatewayRules: []apiextensionsv1.JSON{
+				{Raw: []byte(`{"https":{"hostnames":["db.internal.example"],"ports":{"numbers":[5432]}}}`)},
+			},
+		},
+	}
+	for _, m := range mutate {
+		m(p)
+	}
+	return p
+}
+
+func testAdoption() *adoptResult {
+	return &adoptResult{
+		Profiles: map[string]config.Profile{"main": configProfileFromCR(testProfileCR("main"))},
+		Bindings: map[string]config.Binding{"agent-1": {
+			Credentials: []config.HostCredential{{Host: "git.internal.example", Header: "X-Git-Token", Prefix: "Token "}},
+		}},
+	}
+}
+
+// testAdoptionWithProfile is testAdoption with the "main" profile CR mutated.
+func testAdoptionWithProfile(mutate ...func(*multicavaxv1alpha1.MulticaAXProfile)) *adoptResult {
+	adopted := testAdoption()
+	adopted.Profiles["main"] = configProfileFromCR(testProfileCR("main", mutate...))
+	return adopted
+}
+
+func testAdoptionWithModel(model string) *adoptResult {
+	adopted := testAdoption()
+	p := adopted.Profiles["main"]
+	p.Model = model
+	adopted.Profiles["main"] = p
+	return adopted
+}
+
+func testCredentialsCR(agentID string, mutate ...func(*multicavaxv1alpha1.MulticaAXAgentCredentials)) *multicavaxv1alpha1.MulticaAXAgentCredentials {
+	cr := &multicavaxv1alpha1.MulticaAXAgentCredentials{
+		ObjectMeta: metav1.ObjectMeta{Name: "cred-" + agentID, Namespace: testNamespace},
+		Spec: multicavaxv1alpha1.MulticaAXAgentCredentialsSpec{
+			AgentID: agentID,
+			Credentials: []multicavaxv1alpha1.HostCredential{{
+				Host:   "git.internal.example",
+				Header: "X-Git-Token",
+				Prefix: "Token ",
+			}},
+		},
+	}
+	for _, m := range mutate {
+		m(cr)
+	}
+	return cr
+}
+
+// testScheme registers the multica-ax.dev types and, unstructured, the
+// multica-operator.dev kinds a managed bridge uses.
+func testScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, multicavaxv1alpha1.AddToScheme(scheme))
+	for _, gvk := range []schema.GroupVersionKind{multicaTokenGVK, multicaServerGVK, multicaServiceAccountGVK, multicaAgentGVK, multicaRuntimeGVK} {
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
+	}
+	return scheme
+}
+
+// newTestReconciler builds a fake-client reconciler over objs plus the
+// Secrets testBridge references.
+func newTestReconciler(t *testing.T, objs ...client.Object) (*MulticaAXBridgeReconciler, client.Client) {
+	t.Helper()
+	scheme := testScheme(t)
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(statusKinds()...).
+		WithObjects(append(append(testSecrets(), testClass()), objs...)...).
+		Build()
+	r := &MulticaAXBridgeReconciler{
+		Client:           c,
+		Scheme:           scheme,
+		BridgeImage:      "manager-bridge:default",
+		DefaultTaskImage: "manager-task@sha256:" + strings.Repeat("c", 64),
+	}
+	return r, c
+}
+
+func statusKinds() []client.Object {
+	return []client.Object{
+		&multicavaxv1alpha1.MulticaAXBridge{}, &multicavaxv1alpha1.MulticaAXBridgeClass{},
+		&multicavaxv1alpha1.MulticaAXProfile{}, &multicavaxv1alpha1.MulticaAXAgentCredentials{}, &appsv1.Deployment{},
+	}
+}
+
+func reconcileOK(t *testing.T, r *MulticaAXBridgeReconciler, br *multicavaxv1alpha1.MulticaAXBridge) {
+	t.Helper()
+	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(br)})
+	require.NoError(t, err)
+}
+
+// updateObject re-reads obj, applies mutate and writes it back.
+func updateObject[T client.Object](t *testing.T, c client.Client, obj T, mutate func()) {
+	t.Helper()
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(obj), obj))
+	mutate()
+	require.NoError(t, c.Update(context.Background(), obj))
+}
+
+func envMap(t *testing.T, env []corev1.EnvVar) map[string]string {
+	t.Helper()
+	out := make(map[string]string, len(env))
+	for _, e := range env {
+		require.NotContains(t, out, e.Name)
+		out[e.Name] = e.Value
+	}
+	return out
+}
+
+func hash8(input string) string {
+	sum := sha256.Sum256([]byte(input))
+	return hex.EncodeToString(sum[:])[:8]
+}
+
+func TestReconcileCreatesWorker(t *testing.T) {
+	ctx := context.Background()
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"), testCredentialsCR("agent-1"))
+	reconcileOK(t, r, br)
+
+	dep := workerDeployment(t, c, br)
+	require.Equal(t, "multica-ax-workspace-1", dep.Name)
+	require.Equal(t, int32(1), *dep.Spec.Replicas)
+	require.Equal(t, appsv1.RecreateDeploymentStrategyType, dep.Spec.Strategy.Type)
+	require.Equal(t, dep.Spec.Selector.MatchLabels, dep.Spec.Template.Labels)
+	require.NotEmpty(t, dep.Spec.Template.Annotations[configHashAnnotation])
+	requireOwner(t, br, dep.OwnerReferences)
+
+	container := dep.Spec.Template.Spec.Containers[0]
+	require.Equal(t, testClass().Spec.Bridge.Image, container.Image)
+	require.Equal(t, []string{"--config", "/etc/multica-ax/config.json"}, container.Args)
+
+	env := workerEnv(t, c, br)
+	require.Equal(t, "ws-demo-1", env["MULTICA_WORKSPACE_ID"].Value)
+	require.Equal(t, testNamespace, env["CREDENTIAL_NAMESPACE"].Value)
+	for name, want := range map[string]string{
+		tokenEnvName:          "workspace-token/token",
+		serverPasswordEnvName: "workspace-server-password/password",
+	} {
+		e := env[name]
+		require.Empty(t, e.Value, "%s must not be rendered as a literal", name)
+		require.Equal(t, want, e.ValueFrom.SecretKeyRef.Name+"/"+e.ValueFrom.SecretKeyRef.Key)
+	}
+
+	var secret corev1.Secret
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: configSecretName(br.Name)}, &secret))
+	requireOwner(t, br, secret.OwnerReferences)
+	require.NotEmpty(t, secret.Data[configFileName])
+	require.NotContains(t, string(secret.Data[configFileName]), "pat-123")
+	require.NotContains(t, string(secret.Data[configFileName]), "server-pw")
+
+	got := currentBridge(t, c, br)
+	require.Equal(t, br.Generation, got.Status.ObservedGeneration)
+	require.Equal(t, dep.Name, got.Status.WorkerDeployment.Name)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message, "0/1 replicas ready")
+
+	dep.Status.ReadyReplicas = 1
+	require.NoError(t, c.Status().Update(ctx, dep))
+	reconcileOK(t, r, br)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message,
+		"waiting for the worker to register its runtimes (0 of 1 known)", "a ready Deployment is not Ready until the runtimes register")
+}
+
+func TestWorkspaceIDFromTokenSecret(t *testing.T) {
+	ctx := context.Background()
+	br := testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
+		br.Spec.Standalone.WorkspaceID = ""
+		br.Status = multicavaxv1alpha1.MulticaAXBridgeStatus{}
+	})
+	r, c := newTestReconciler(t, br, testProfileCR("main"))
+	reconcileOK(t, r, br)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonSecretUnavailable).Message,
+		`Secret "workspace-token" has no key "workspaceID"`)
+	err := c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: workerName(br.Name)}, &appsv1.Deployment{})
+	require.True(t, apierrors.IsNotFound(err), "no worker without a workspace ID")
+
+	token := testSecret("workspace-token", nil)
+	updateObject(t, c, token, func() { token.Data["workspaceID"] = []byte("ws-from-secret") })
+	reconcileOK(t, r, br)
+	require.Equal(t, "ws-from-secret", workerEnv(t, c, br)["MULTICA_WORKSPACE_ID"].Value)
+	require.Equal(t, "ws-from-secret", currentBridge(t, c, br).Status.WorkspaceID)
+
+	updateObject(t, c, token, func() { token.Data["workspaceID"] = []byte("ws-other") })
+	reconcileOK(t, r, br)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonInvalidSpec).Message,
+		`workspace ID changed from "ws-from-secret" to "ws-other"`)
+	require.Equal(t, "ws-from-secret", workerEnv(t, c, br)["MULTICA_WORKSPACE_ID"].Value, "the worker is not re-keyed")
+}
+
+// A reconcile that fails after reading the token Secret must not pin its
+// workspace ID: only an ensured worker records it.
+func TestFailedRenderDoesNotRecordWorkspaceID(t *testing.T) {
+	br := testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
+		br.Spec.Standalone.WorkspaceID = ""
+		br.Status = multicavaxv1alpha1.MulticaAXBridgeStatus{}
+	})
+	token := testSecret("workspace-token", nil)
+	r, c := newTestReconciler(t, br)
+	updateObject(t, c, token, func() { token.Data["workspaceID"] = []byte("ws-wrong") })
+	reconcileOK(t, r, br)
+	requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonProfileUnavailable)
+	require.Empty(t, currentBridge(t, c, br).Status.WorkspaceID)
+
+	updateObject(t, c, token, func() { token.Data["workspaceID"] = []byte("ws-right") })
+	require.NoError(t, c.Create(context.Background(), testProfileCR("main")))
+	reconcileOK(t, r, br)
+	require.Equal(t, "ws-right", currentBridge(t, c, br).Status.WorkspaceID)
+}
+
+func TestMissingClass(t *testing.T) {
+	br := testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.BridgeClassName = "ghost" })
+	r, c := newTestReconciler(t, br, testProfileCR("main"))
+	reconcileOK(t, r, br)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonClassUnavailable).Message,
+		`MulticaAXBridgeClass "ghost" not found`)
+}
+
+// The listed profiles render as provider profiles, one runtime each.
+func TestProfilesRenderRuntimes(t *testing.T) {
+	br := testBridge(withProfiles("main", "other"))
+	r, c := newTestReconciler(t, br, testProfileCR("main"), testProfileCR("unused"))
+	reconcileOK(t, r, br)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonProfileUnavailable).Message,
+		`spec.profiles names MulticaAXProfile "other", which does not exist`)
+
+	require.NoError(t, c.Create(context.Background(), testProfileCR("other", func(p *multicavaxv1alpha1.MulticaAXProfile) {
+		p.Spec.Harness = multicavaxv1alpha1.HarnessClaudeCode
+		p.Spec.ModelProvider = "anthropic"
+		p.Spec.AgentConfig = nil
+		p.Spec.RuntimeName = "Reviewer"
+	})))
+	reconcileOK(t, r, br)
+	cfg := workerConfig(t, c, br)
+	require.Equal(t, []string{"main", "other"}, slices.Sorted(maps.Keys(cfg.Profiles)))
+	require.Contains(t, string(cfg.Profiles["other"]), `"runtime_name":"Reviewer"`)
+}
+
+// TestInputErrorsLeaveWorkerUntouched: every user-fixable input error sets
+// Ready=False with its reason and never modifies an existing worker.
+func TestInputErrorsLeaveWorkerUntouched(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(br *multicavaxv1alpha1.MulticaAXBridge)
+		reason string
+		msg    string
+	}{
+		{
+			name:   "missing profile",
+			mutate: withProfiles("main", "ghost"),
+			reason: multicavaxv1alpha1.ReasonProfileUnavailable,
+			msg:    `spec.profiles names MulticaAXProfile "ghost", which does not exist`,
+		},
+		{
+			name:   "no profiles (object created before the field was required)",
+			mutate: withProfiles(),
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "spec.profiles must list at least one MulticaAXProfile",
+		},
+		{
+			name: "missing password ref (object created before the field was required)",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
+				br.Spec.AgentServerPasswordSecretRef = multicavaxv1alpha1.SecretKeySelector{}
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "spec.agentServerPasswordSecretRef.name is required",
+		},
+		{
+			name:   "missing Secret",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.AgentServerPasswordSecretRef.Name = "absent" },
+			reason: multicavaxv1alpha1.ReasonSecretUnavailable,
+			msg:    `Secret "absent" not found`,
+		},
+		{
+			name:   "missing key",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.AgentServerPasswordSecretRef.Key = "absent" },
+			reason: multicavaxv1alpha1.ReasonSecretUnavailable,
+			msg:    `has no key "absent"`,
+		},
+		{
+			name: "password resolves to the Multica token",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
+				br.Spec.AgentServerPasswordSecretRef = multicavaxv1alpha1.SecretKeySelector{Name: "workspace-token", Key: "token"}
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "same value as spec.standalone.tokenSecretRef",
+		},
+		{
+			name:   "no connection (object created before the rule was enforced)",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.Standalone = nil },
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "one of spec.standalone and spec.managed is required",
+		},
+		{
+			name: "plaintext server URL",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
+				br.Spec.Standalone.ServerURL = "http://multica.example.com"
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "spec.standalone.serverURL",
+		},
+		{
+			name: "loopback server URL",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
+				br.Spec.Standalone.ServerURL = "http://127.0.0.1:8080"
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "the bridge runs in a pod and needs a server URL it can reach",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			br := testBridge()
+			r, c := newTestReconciler(t, br, testProfileCR("main"))
+
+			fresh := testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Name = "fresh" })
+			tc.mutate(fresh)
+			require.NoError(t, c.Create(context.Background(), fresh))
+			reconcileOK(t, r, fresh)
+			ready := requireReady(t, c, fresh, metav1.ConditionFalse, tc.reason)
+			require.Contains(t, ready.Message, tc.msg)
+			var deps appsv1.DeploymentList
+			require.NoError(t, c.List(context.Background(), &deps, client.InNamespace(testNamespace)))
+			require.Empty(t, deps.Items, "no worker may be created from invalid input")
+
+			reconcileOK(t, r, br)
+			version := workerDeployment(t, c, br).ResourceVersion
+			updateObject(t, c, br, func() { tc.mutate(br) })
+			reconcileOK(t, r, br)
+			requireReady(t, c, br, metav1.ConditionFalse, tc.reason)
+			require.Equal(t, version, workerDeployment(t, c, br).ResourceVersion, "invalid input must not churn the worker")
+		})
+	}
+}
+
+// TestClassErrorsLeaveWorkerUntouched: an invalid class change is reported on
+// its runtimes without touching their workers.
+func TestClassErrorsLeaveWorkerUntouched(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*multicavaxv1alpha1.MulticaAXBridgeClass)
+		reason string
+		msg    string
+	}{
+		{
+			name: "postgres journal without its Secret",
+			mutate: func(c *multicavaxv1alpha1.MulticaAXBridgeClass) {
+				c.Spec.Journal = &multicavaxv1alpha1.JournalSpec{
+					Type:     multicavaxv1alpha1.JournalPostgres,
+					Postgres: &multicavaxv1alpha1.PostgresJournal{URLSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "journal-dsn"}},
+				}
+			},
+			reason: multicavaxv1alpha1.ReasonSecretUnavailable,
+			msg:    `spec.journal.postgres.urlSecretRef: Secret "journal-dsn" not found in namespace "multica-system"`,
+		},
+		{
+			name:   "unpinned task image",
+			mutate: func(c *multicavaxv1alpha1.MulticaAXBridgeClass) { c.Spec.Tasks.Image = "ghcr.io/x/actor:latest" },
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "must be pinned by a sha256 digest",
+		},
+		{
+			name: "zero run deadline",
+			mutate: func(c *multicavaxv1alpha1.MulticaAXBridgeClass) {
+				c.Spec.Tasks.RunDeadline = &metav1.Duration{}
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "spec.tasks.runDeadline must be positive",
+		},
+		{
+			name: "unsupported resource",
+			mutate: func(c *multicavaxv1alpha1.MulticaAXBridgeClass) {
+				c.Spec.Tasks.Resources = &multicavaxv1alpha1.TaskResources{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "only cpu and memory",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			br := testBridge()
+			r, c := newTestReconciler(t, br, testProfileCR("main"))
+			reconcileOK(t, r, br)
+			version := workerDeployment(t, c, br).ResourceVersion
+
+			class := testClass()
+			updateObject(t, c, class, func() { tc.mutate(class) })
+			reconcileOK(t, r, br)
+			require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, tc.reason).Message, tc.msg)
+			require.Equal(t, version, workerDeployment(t, c, br).ResourceVersion, "an invalid class must not churn the worker")
+		})
+	}
+}
+
+func TestInputChangesRollWorker(t *testing.T) {
+	ctx := context.Background()
+	profile := testProfileCR("main")
+	creds := testCredentialsCR("agent-1")
+	class := testClass()
+	br := testBridge()
+	r, c := newTestReconciler(t, br, profile, creds)
+	reconcileOK(t, r, br)
+
+	version := workerDeployment(t, c, br).ResourceVersion
+	statusVersion := currentBridge(t, c, br).ResourceVersion
+	reconcileOK(t, r, br)
+	require.Equal(t, version, workerDeployment(t, c, br).ResourceVersion, "an unchanged render must not write the Deployment")
+	require.Equal(t, statusVersion, currentBridge(t, c, br).ResourceVersion, "an unchanged status must not be written")
+
+	// The API server defaults pod template fields the render leaves unset;
+	// those defaults must not read as drift.
+	dep := workerDeployment(t, c, br)
+	dep.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways
+	dep.Spec.Template.Spec.Containers[0].TerminationMessagePath = "/dev/termination-log"
+	dep.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
+	require.NoError(t, c.Update(ctx, dep))
+	version = workerDeployment(t, c, br).ResourceVersion
+	reconcileOK(t, r, br)
+	require.Equal(t, version, workerDeployment(t, c, br).ResourceVersion, "server-defaulted fields must not churn the Deployment")
+
+	changes := map[string]func(){
+		"spec": func() { updateObject(t, c, br, func() { br.Spec.MaxConcurrency = 7 }) },
+		"class": func() {
+			updateObject(t, c, class, func() { class.Spec.Tasks.RunDeadline = &metav1.Duration{Duration: 2 * time.Hour} })
+		},
+		"profile": func() {
+			updateObject(t, c, profile, func() { profile.Spec.Model = "other/model" })
+		},
+		"credentials": func() {
+			updateObject(t, c, creds, func() { creds.Spec.Credentials[0].Host = "second.internal.example" })
+		},
+		"password": func() {
+			require.NoError(t, c.Update(ctx, testSecret("workspace-server-password", map[string]string{"password": "rotated"})))
+		},
+	}
+	for _, input := range []string{"spec", "class", "profile", "credentials", "password"} {
+		before := workerHash(t, c, br)
+		changes[input]()
+		reconcileOK(t, r, br)
+		require.NotEqual(t, before, workerHash(t, c, br), "a %s change must roll the worker", input)
+	}
+}
+
+// Every agent credentials object in the namespace applies, whichever form
+// names its agent; the bindings carry only credentials.
+func TestAgentCredentialsIdentities(t *testing.T) {
+	ctx := context.Background()
+	byConfigMap := testCredentialsCR("from-configmap", func(cr *multicavaxv1alpha1.MulticaAXAgentCredentials) {
+		cr.Spec.AgentID = ""
+		cr.Spec.AgentIDFrom = &multicavaxv1alpha1.AgentIDSource{ConfigMapKeyRef: multicavaxv1alpha1.ConfigMapKeySelector{Name: "reviewer"}}
+	})
+	byRef := testCredentialsCR("from-agent", func(cr *multicavaxv1alpha1.MulticaAXAgentCredentials) {
+		cr.Spec.AgentID = ""
+		cr.Spec.AgentRef = &multicavaxv1alpha1.LocalObjectReference{Name: "coder"}
+	})
+	elsewhere := testCredentialsCR("agent-9", func(cr *multicavaxv1alpha1.MulticaAXAgentCredentials) { cr.Namespace = "other" })
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"), testCredentialsCR("agent-1"), byConfigMap, byRef, elsewhere,
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "reviewer", Namespace: testNamespace}, Data: map[string]string{"agentID": "agent-2"}})
+
+	reconcileOK(t, r, br)
+	require.Equal(t, []string{"agent-1", "agent-2"}, bindingIDs(workerConfig(t, c, br)))
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message,
+		"agent credentials waiting for their agent: cred-from-agent")
+
+	agent := testMulticaObject(multicaAgentGVK, "coder", nil)
+	require.NoError(t, c.Create(ctx, agent))
+	reconcileOK(t, r, br)
+	require.Len(t, bindingIDs(workerConfig(t, c, br)), 2, "a MulticaAgent without status.agentID is not resolved")
+
+	updateObject(t, c, agent, func() { agent.Object["status"] = map[string]any{"agentID": "agent-3"} })
+	reconcileOK(t, r, br)
+	cfg := workerConfig(t, c, br)
+	require.Equal(t, []string{"agent-1", "agent-2", "agent-3"}, bindingIDs(cfg))
+	require.JSONEq(t, `{"credentials":[{"host":"git.internal.example","header":"X-Git-Token","prefix":"Token "}]}`, string(cfg.Bindings["agent-3"]),
+		"a binding carries only credentials")
+}
+
+func TestAgentConflict(t *testing.T) {
+	older := testCredentialsCR("agent-1", func(cr *multicavaxv1alpha1.MulticaAXAgentCredentials) {
+		cr.Name = "older"
+		cr.CreationTimestamp = metav1.NewTime(time.Unix(100, 0))
+	})
+	newer := testCredentialsCR("agent-1", func(cr *multicavaxv1alpha1.MulticaAXAgentCredentials) {
+		cr.Name = "newer"
+		cr.CreationTimestamp = metav1.NewTime(time.Unix(200, 0))
+		cr.Spec.Credentials = nil
+	})
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"), older, newer)
+	reconcileOK(t, r, br)
+	require.Equal(t, []string{"agent-1"}, bindingIDs(workerConfig(t, c, br)))
+	require.Contains(t, string(workerConfig(t, c, br).Bindings["agent-1"]), "git.internal.example", "the older credentials win")
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message,
+		"left out because older ones cover the same agent: newer")
+}
+
+func TestWatchMapping(t *testing.T) {
+	ctx := context.Background()
+	two := testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Name = "two" }, withProfiles("main", "extra"))
+	one := testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Name = "one" })
+	other := testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
+		br.Name, br.Namespace, br.Spec.BridgeClassName = "other", "other", "other-class"
+	})
+	r, _ := newTestReconciler(t, two, one, other)
+
+	requested := func(obj client.Object, matcher matcherFor) []string {
+		var names []string
+		namespace, match := matcher(obj)
+		for _, req := range r.requestsFor(ctx, namespace, match) {
+			names = append(names, req.Name)
+		}
+		return names
+	}
+	profileMatcher := func(obj client.Object) (string, bridgeMatcher) {
+		return obj.GetNamespace(), func(br *multicavaxv1alpha1.MulticaAXBridge) bool { return listsProfile(br, obj.GetName()) }
+	}
+	require.ElementsMatch(t, []string{"one", "two"}, requested(testProfileCR("main"), profileMatcher))
+	require.ElementsMatch(t, []string{"two"}, requested(testProfileCR("extra"), profileMatcher),
+		"a missing profile maps by name, so creating it unblocks the bridge")
+	require.Empty(t, requested(testProfileCR("unlisted"), profileMatcher))
+}
+
+func TestPostgresDSNIsSecretRef(t *testing.T) {
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"), testSecret("journal-dsn", map[string]string{"url": "postgres://u:p@db/x"}))
+	class := testClass()
+	updateObject(t, c, class, func() {
+		class.Spec.Journal = &multicavaxv1alpha1.JournalSpec{
+			Type:     multicavaxv1alpha1.JournalPostgres,
+			Postgres: &multicavaxv1alpha1.PostgresJournal{URLSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "journal-dsn"}},
+		}
+	})
+	reconcileOK(t, r, br)
+
+	env := workerEnv(t, c, br)
+	dsn := env[postgresURLEnvName]
+	require.Empty(t, dsn.Value)
+	require.Equal(t, "journal-dsn/url", dsn.ValueFrom.SecretKeyRef.Name+"/"+dsn.ValueFrom.SecretKeyRef.Key, `the key defaults to "url"`)
+	require.Equal(t, "postgres", env["JOURNAL_BACKEND"].Value)
+	require.NotContains(t, env, "JOURNAL_PATH")
+	require.False(t, slices.ContainsFunc(workerDeployment(t, c, br).Spec.Template.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == "journal" }))
+}
+
+func TestManagerDefaultImages(t *testing.T) {
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"))
+	class := testClass()
+	updateObject(t, c, class, func() {
+		class.Spec.Tasks.Image = ""
+		class.Spec.Bridge.Image = ""
+	})
+	reconcileOK(t, r, br)
+	require.Equal(t, "manager-bridge:default", workerDeployment(t, c, br).Spec.Template.Spec.Containers[0].Image)
+	require.Equal(t, r.DefaultTaskImage, workerEnv(t, c, br)["AX_TASK_IMAGE"].Value)
+
+	r.BridgeImage = ""
+	reconcileOK(t, r, br)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonInvalidSpec).Message, "no worker image")
+}
+
+// withProviderPolicy wires r to a fake credential provider in ate-system,
+// with its Deployment unless noDeployment.
+func withProviderPolicy(r *MulticaAXBridgeReconciler, noDeployment bool) *k8sfake.Clientset {
+	cs := k8sfake.NewClientset()
+	if !noDeployment {
+		cs = k8sfake.NewClientset(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ate-system", Name: "k8s-credential-provider"}})
+	}
+	r.NamespacePolicy = kube.NewK8sNamespacePolicy(cs, "ate-system")
+	r.ProviderRestarter = kube.NewK8sDeploymentRestarter(cs)
+	r.CredentialProvider = types.NamespacedName{Namespace: "ate-system", Name: "k8s-credential-provider"}
+	return cs
+}
+
+func providerRestarts(cs *k8sfake.Clientset) int {
+	n := 0
+	for _, a := range cs.Actions() {
+		if a.Matches("patch", "deployments") {
+			n++
+		}
+	}
+	return n
+}
+
+func requirePolicyGrants(t *testing.T, r *MulticaAXBridgeReconciler, atespace string, namespaces ...string) {
+	t.Helper()
+	got, err := r.NamespacePolicy.Allowed(context.Background(), atespace)
+	require.NoError(t, err)
+	require.Equal(t, namespaces, got)
+}
+
+func TestNamespacePolicyGrantedAndProviderRestartedOnce(t *testing.T) {
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"))
+	cs := withProviderPolicy(r, false)
+
+	reconcileOK(t, r, br)
+	requirePolicyGrants(t, r, deriveAtespace("ws-demo-1"), testNamespace)
+	require.Equal(t, 1, providerRestarts(cs))
+	requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending)
+
+	reconcileOK(t, r, br)
+	require.Equal(t, 1, providerRestarts(cs), "an unchanged policy must not restart the provider")
+}
+
+func TestNamespacePolicySharedByBridges(t *testing.T) {
+	shared := func(name, atespace string) *multicavaxv1alpha1.MulticaAXBridge {
+		return testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
+			br.Name, br.UID, br.Spec.Atespace = name, types.UID(name), atespace
+		})
+	}
+	a, b, other := shared("a", "shared"), shared("b", "shared"), shared("c", "other")
+	r, _ := newTestReconciler(t, a, b, other, testProfileCR("main"))
+	cs := withProviderPolicy(r, false)
+
+	reconcileOK(t, r, a)
+	reconcileOK(t, r, b)
+	require.Equal(t, 1, providerRestarts(cs), "a bridge sharing a granted atespace must not restart the provider")
+	reconcileOK(t, r, other)
+	require.Equal(t, 2, providerRestarts(cs))
+	requirePolicyGrants(t, r, "shared", testNamespace)
+	requirePolicyGrants(t, r, "other", testNamespace)
+}
+
+func TestNamespacePolicyReadOnly(t *testing.T) {
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"))
+	cs := withProviderPolicy(r, false)
+	r.PolicyReadOnly = true
+
+	reconcileOK(t, r, br)
+	msg := requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPolicyUnavailable).Message
+	require.Contains(t, msg, "allowedNamespaces: ["+testNamespace+"]")
+	for _, a := range cs.Actions() {
+		require.Equal(t, "get", a.GetVerb(), "a read-only policy must not be written or the provider restarted")
+	}
+
+	r.PolicyReadOnly = false
+	reconcileOK(t, r, br)
+	r.PolicyReadOnly = true
+	cs.ClearActions()
+	reconcileOK(t, r, br)
+	requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending)
+	require.Zero(t, providerRestarts(cs))
+}
+
+func TestNamespacePolicyFailures(t *testing.T) {
+	t.Run("grant denied", func(t *testing.T) {
+		br := testBridge()
+		r, c := newTestReconciler(t, br, testProfileCR("main"))
+		cs := withProviderPolicy(r, false)
+		cs.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "k8s-credential-provider-namespace-policy", nil)
+		})
+		reconcileOK(t, r, br)
+		require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPolicyUnavailable).Message, "forbidden")
+		require.Zero(t, providerRestarts(cs))
+	})
+	t.Run("restart failed is retried", func(t *testing.T) {
+		br := testBridge()
+		r, c := newTestReconciler(t, br, testProfileCR("main"))
+		cs := withProviderPolicy(r, true)
+		reconcileOK(t, r, br)
+		require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPolicyUnavailable).Message, "restarting the credential provider failed")
+
+		_, err := cs.AppsV1().Deployments("ate-system").Create(context.Background(),
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ate-system", Name: "k8s-credential-provider"}}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		cs.ClearActions()
+		reconcileOK(t, r, br)
+		requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending)
+		reconcileOK(t, r, br)
+		require.Equal(t, 1, providerRestarts(cs), "the failed restart is retried once")
+	})
+}
+
+func requireOwner(t *testing.T, br *multicavaxv1alpha1.MulticaAXBridge, refs []metav1.OwnerReference) {
+	t.Helper()
+	require.Len(t, refs, 1)
+	ref := refs[0]
+	require.Equal(t, "MulticaAXBridge", ref.Kind)
+	require.Equal(t, br.Name, ref.Name)
+	require.Equal(t, br.UID, ref.UID)
+	require.True(t, ptr.Deref(ref.Controller, false))
+	require.True(t, ptr.Deref(ref.BlockOwnerDeletion, false))
+}
+
+func currentBridge(t *testing.T, c client.Client, br *multicavaxv1alpha1.MulticaAXBridge) *multicavaxv1alpha1.MulticaAXBridge {
+	t.Helper()
+	var out multicavaxv1alpha1.MulticaAXBridge
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(br), &out))
+	return &out
+}
+
+func requireReady(t *testing.T, c client.Client, br *multicavaxv1alpha1.MulticaAXBridge, status metav1.ConditionStatus, reason string) *metav1.Condition {
+	t.Helper()
+	cond := meta.FindStatusCondition(currentBridge(t, c, br).Status.Conditions, multicavaxv1alpha1.ConditionReady)
+	require.NotNil(t, cond)
+	require.Equal(t, status, cond.Status, cond.Message)
+	require.Equal(t, reason, cond.Reason, cond.Message)
+	return cond
+}
+
+func workerDeployment(t *testing.T, c client.Client, br *multicavaxv1alpha1.MulticaAXBridge) *appsv1.Deployment {
+	t.Helper()
+	var dep appsv1.Deployment
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: br.Namespace, Name: workerName(br.Name)}, &dep))
+	return &dep
+}
+
+func workerHash(t *testing.T, c client.Client, br *multicavaxv1alpha1.MulticaAXBridge) string {
+	t.Helper()
+	return workerDeployment(t, c, br).Spec.Template.Annotations[configHashAnnotation]
+}
+
+func workerEnv(t *testing.T, c client.Client, br *multicavaxv1alpha1.MulticaAXBridge) map[string]corev1.EnvVar {
+	t.Helper()
+	env := map[string]corev1.EnvVar{}
+	for _, e := range workerDeployment(t, c, br).Spec.Template.Spec.Containers[0].Env {
+		env[e.Name] = e
+	}
+	return env
+}
+
+type renderedConfig struct {
+	Profiles map[string]json.RawMessage `json:"provider_profiles"`
+	Bindings map[string]json.RawMessage `json:"agent_bindings"`
+}
+
+func workerConfig(t *testing.T, c client.Client, br *multicavaxv1alpha1.MulticaAXBridge) renderedConfig {
+	t.Helper()
+	var secret corev1.Secret
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: br.Namespace, Name: configSecretName(br.Name)}, &secret))
+	var out renderedConfig
+	require.NoError(t, json.Unmarshal(secret.Data[configFileName], &out))
+	return out
+}
+
+// bindingIDs are the rendered agent IDs, sorted.
+func bindingIDs(cfg renderedConfig) []string {
+	return slices.Sorted(maps.Keys(cfg.Bindings))
+}
+
+// testMulticaObject is a multica-operator.dev object in the test namespace.
+func testMulticaObject(gvk schema.GroupVersionKind, name string, spec map[string]any) *unstructured.Unstructured {
+	u := newUnstructured(gvk)
+	u.SetName(name)
+	u.SetNamespace(testNamespace)
+	if spec != nil {
+		u.Object["spec"] = spec
+	}
+	return u
+}

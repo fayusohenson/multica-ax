@@ -23,7 +23,6 @@ func testConfig(serverURL string) config.Config {
 	cfg.Multica.Token = "pat-token"
 	cfg.Multica.WorkspaceID = "ws-1"
 	cfg.Multica.BridgeName = "Multica AX"
-	cfg.Multica.Provider = config.DefaultMulticaProvider
 	return cfg
 }
 
@@ -32,14 +31,13 @@ func newTestClient(t *testing.T) (*fixture, *client) {
 	t.Helper()
 	fx := newFixture(t)
 	c := New(testConfig(fx.url()), fx.httpClient()).(*client)
-	c.runtimeID = "rt-123"
+	c.runtimes = []RegisteredRuntime{{ID: "rt-123", Profile: "p", Provider: "opencode"}}
 	return fx, c
 }
 
 func taskClaim(id string) map[string]any {
 	return map[string]any{
 		"id":               id,
-		"task_id":          id,
 		"agent_id":         "agent-1",
 		"runtime_id":       "rt-123",
 		"workspace_id":     "ws-1",
@@ -117,60 +115,150 @@ func TestNewDefaultHTTPClientHasTransportTimeouts(t *testing.T) {
 	require.NotZero(t, tr.IdleConnTimeout)
 }
 
-func TestRegister(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		provider     string
-		daemonID     string
-		extraRuntime bool
-		wantDaemonID string
-		wantErr      bool
-	}{
-		{name: "explicit daemon id", provider: config.DefaultMulticaProvider, daemonID: "daemon-1", wantDaemonID: "daemon-1"},
-		{name: "derived daemon id", provider: config.DefaultMulticaProvider, wantDaemonID: DaemonID("ws-1", "Multica AX")},
-		// A configured provider re-registers onto that identity's runtime row.
-		{name: "configured provider", provider: "Custom_Provider", daemonID: "d", wantDaemonID: "d"},
-		{name: "unexpected runtime count", provider: config.DefaultMulticaProvider, daemonID: "d", extraRuntime: true, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fx := newFixture(t)
-			fx.registerExtraRuntime = tc.extraRuntime
-			cfg := testConfig(fx.url())
-			cfg.Multica.Provider = tc.provider
-			c := New(cfg, fx.httpClient())
-
-			id, err := c.Register(context.Background(), RegisterRequest{WorkspaceID: "ws-1", DaemonID: tc.daemonID, DeviceName: "dev"})
-			if tc.wantErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, "rt-123", id)
-			require.Equal(t, "rt-123", c.RuntimeID())
-			require.Equal(t, tc.wantDaemonID, fx.registerBody["daemon_id"])
-			require.Equal(t, version.MulticaCLI, fx.registerBody["cli_version"])
-			rt := fx.registerBody["runtimes"].([]any)[0].(map[string]any)
-			require.Equal(t, tc.provider, rt["type"])
-			require.Equal(t, "cloud", rt["runtime_mode"])
-		})
+// Each profile's runtime registers under its own daemon ID with its harness's
+// provider type.
+func TestRegisterRuntimes(t *testing.T) {
+	fx := newFixture(t)
+	cfg := testConfig(fx.url())
+	cfg.Profiles = map[string]config.Profile{
+		"claude": {Harness: config.HarnessClaudeCode},
+		"codex":  {Harness: config.HarnessCodex, RuntimeName: "Fast Codex"},
 	}
+	fx.registerIDs = map[string]string{
+		NativeDaemonID("ws-1", "Multica AX", "claude"): "rt-claude",
+		NativeDaemonID("ws-1", "Multica AX", "codex"):  "rt-codex",
+	}
+	c := New(cfg, fx.httpClient())
+
+	runtimes, err := RegisterRuntimes(context.Background(), c, cfg)
+	require.NoError(t, err)
+	want := []RegisteredRuntime{
+		{ID: "rt-claude", Profile: "claude", Provider: "claude"},
+		{ID: "rt-codex", Profile: "codex", Provider: "codex"},
+	}
+	require.Equal(t, want, runtimes)
+	require.Equal(t, want, c.Runtimes())
+	require.Equal(t, "rt-claude", c.RuntimeID())
+
+	require.Len(t, fx.registerBodies, 2)
+	daemonIDs := map[any]bool{}
+	for i, body := range fx.registerBodies {
+		daemonIDs[body["daemon_id"]] = true
+		require.Equal(t, "Multica AX", body["device_name"])
+		require.Equal(t, version.MulticaCLI, body["cli_version"])
+		rt := body["runtimes"].([]any)[0].(map[string]any)
+		require.Equal(t, want[i].Provider, rt["type"])
+		require.Equal(t, "cloud", rt["runtime_mode"])
+	}
+	require.Len(t, daemonIDs, 2, "every runtime needs its own daemon ID")
+	// The daemon ID is the runtime's identity in Multica, so it must not drift.
+	require.Equal(t, "multica-ax-c670ac5684dcec2702dad4b3f6a893c9", fx.registerBodies[0]["daemon_id"])
+	require.Equal(t, "Claude Code (AX, claude)", fx.registerBodies[0]["runtimes"].([]any)[0].(map[string]any)["name"])
+	require.Equal(t, "Fast Codex", fx.registerBodies[1]["runtimes"].([]any)[0].(map[string]any)["name"])
 }
 
-// The claim's `id` is the run ID; `task_id` routes the task lifecycle calls.
-func TestClaimLoopStartsAndHandlesTaskByTaskID(t *testing.T) {
+// A registration echoing another provider is rejected.
+func TestRegisterNativeValidatesProvider(t *testing.T) {
+	fx := newFixture(t)
+	fx.registerExtraRuntime = true
+	c := New(testConfig(fx.url()), fx.httpClient())
+
+	_, err := c.RegisterNative(context.Background(), RegisterRequest{WorkspaceID: "ws-1"}, []NativeRuntime{{Profile: "p", Name: "P", Provider: "codex"}})
+	require.ErrorContains(t, err, "invalid runtime registration response")
+	require.Empty(t, c.Runtimes())
+}
+
+// One round polls every runtime; a claim keeps its runtime, an empty one
+// gets the polled runtime's, and a claim for an unregistered runtime is
+// failed.
+func TestClaimLoopPollsEachRuntime(t *testing.T) {
 	fx, c := newTestClient(t)
-	payload := taskClaim("run-1")
-	payload["task_id"] = "task-9"
-	fx.claimQueue = []map[string]any{payload}
+	c.runtimes = append(c.runtimes, RegisteredRuntime{ID: "rt-a", Profile: "a", Provider: "codex"})
+	native := taskClaim("task-native")
+	native["runtime_id"] = "rt-a"
+	unrouted := taskClaim("task-unrouted")
+	delete(unrouted, "runtime_id")
+	unknown := taskClaim("task-unknown")
+	unknown["runtime_id"] = "rt-unknown"
+	fx.claimQueue = []map[string]any{native, unknown, unrouted}
+	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
+	handled, _ := startClaimLoop(t, c, nil)
+
+	require.Equal(t, "rt-a", recv(t, handled).RuntimeID)
+	got := recv(t, handled)
+	require.Equal(t, "task-unrouted", got.TaskID)
+	require.Equal(t, "rt-123", got.RuntimeID, "polled by rt-123 after the rejected claim on rt-a")
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	require.Equal(t, []string{
+		"/api/daemon/runtimes/rt-123/tasks/claim",
+		"/api/daemon/runtimes/rt-a/tasks/claim",
+		"/api/daemon/runtimes/rt-123/tasks/claim",
+	}, fx.claimPaths[:3])
+	require.Contains(t, fx.failed, "task-unknown")
+}
+
+// A deleted runtime ends the loop even while other runtimes remain, so the
+// restart re-registers every runtime.
+func TestClaimLoopEndsOnGoneRuntime(t *testing.T) {
+	fx, c := newTestClient(t)
+	c.runtimes = append(c.runtimes, RegisteredRuntime{ID: "rt-a", Profile: "a"})
+	fx.goneRuntimes = map[string]bool{"rt-a": true}
+	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
+	_, result := startClaimLoop(t, c, nil)
+
+	err := recv(t, result)
+	require.True(t, IsNotFound(err))
+	require.True(t, IsAccessLost(err))
+	require.ErrorContains(t, err, "rt-a")
+}
+
+// The claim's `id` is both the run ID and the task lifecycle routing key.
+func TestClaimLoopStartsAndHandlesTask(t *testing.T) {
+	fx, c := newTestClient(t)
+	fx.claimQueue = []map[string]any{taskClaim("run-1")}
 	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
 	handled, _ := startClaimLoop(t, c, nil)
 
 	task := recv(t, handled)
 	require.Equal(t, "run-1", task.RunID)
-	require.Equal(t, "task-9", task.TaskID)
+	require.Equal(t, "run-1", task.TaskID)
 	fx.mu.Lock()
 	defer fx.mu.Unlock()
-	require.Equal(t, []string{"task-9"}, fx.started)
+	require.Equal(t, []string{"run-1"}, fx.started)
+}
+
+// The start echoes runtime and dispatch time when the claim has them, and
+// stays empty otherwise.
+func TestStartTaskBody(t *testing.T) {
+	fx, c := newTestClient(t)
+	ctx := context.Background()
+
+	require.NoError(t, c.StartTask(ctx, &Task{TaskID: "task-1", DispatchedAt: "2026-11-25T10:00:00.123456789Z"}))
+	require.NoError(t, c.StartTask(ctx, &Task{TaskID: "task-2"}))
+	require.Equal(t, map[string]any{"runtime_id": "rt-123", "dispatched_at": "2026-11-25T10:00:00.123456789Z"}, fx.startBodies["task-1"])
+	require.Equal(t, map[string]any{}, fx.startBodies["task-2"])
+}
+
+// The start echoes the claim's own runtime, which may not be the first one.
+func TestStartTaskEchoesClaimRuntime(t *testing.T) {
+	fx, c := newTestClient(t)
+
+	require.NoError(t, c.StartTask(context.Background(), &Task{TaskID: "task-1", RuntimeID: "rt-a", DispatchedAt: "t"}))
+	require.Equal(t, "rt-a", fx.startBodies["task-1"]["runtime_id"])
+}
+
+func TestRequestsCarryClientCapabilities(t *testing.T) {
+	fx, c := newTestClient(t)
+	ctx := context.Background()
+
+	_, err := c.Heartbeat(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.StartTask(ctx, &Task{TaskID: "task-1"}))
+	_, err = c.UploadAttachment(ctx, Task{TaskID: "task-1", AuthToken: "mat_x"}, "a.txt", []byte("x"))
+	require.NoError(t, err)
+	want := "coalesced-comments-v1,skill-bundles-v1,source_context_quick_create_v1,doc-comment-v1,joined-wakeups-v1"
+	require.Equal(t, []string{want, want, want}, fx.capabilities)
 }
 
 // Only claim errors escalate the backoff: an empty poll or a rejected claim
@@ -218,12 +306,13 @@ func TestClaimLoopFailsTaskOnHandlerError(t *testing.T) {
 	fx.eventually(t, func() bool { return fx.failed["task-1"]["error"] == "handler explode" }, "FailTask after handler error")
 }
 
-// A /start 404 skips the task; any other /start failure fails it. Neither
-// runs the handler.
+// A /start 404 or 409 (another claim won) skips the task; any other /start
+// failure fails it. None runs the handler.
 func TestClaimLoopStartFailure(t *testing.T) {
 	fx, c := newTestClient(t)
-	fx.claimQueue = []map[string]any{taskClaim("task-gone"), taskClaim("task-bad"), taskClaim("task-good")}
+	fx.claimQueue = []map[string]any{taskClaim("task-gone"), taskClaim("task-stale"), taskClaim("task-bad"), taskClaim("task-good")}
 	fx.startStatusByTask["task-gone"] = http.StatusNotFound
+	fx.startStatusByTask["task-stale"] = http.StatusConflict
 	fx.startStatusByTask["task-bad"] = http.StatusInternalServerError
 	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
 	handled, _ := startClaimLoop(t, c, nil)
@@ -233,6 +322,7 @@ func TestClaimLoopStartFailure(t *testing.T) {
 	defer fx.mu.Unlock()
 	require.Contains(t, fx.failed["task-bad"]["error"], "start task:")
 	require.NotContains(t, fx.failed, "task-gone")
+	require.NotContains(t, fx.failed, "task-stale")
 }
 
 // A rejected claim cannot be fixed by re-polling, so it is failed (on the user
@@ -252,6 +342,23 @@ func TestClaimLoopFailsRejectedClaims(t *testing.T) {
 	defer fx.mu.Unlock()
 	require.Contains(t, fx.failed, "task-misrouted")
 	require.Contains(t, fx.failed, "task-badtoken")
+}
+
+// With the wake socket up, a rejected claim is followed by the next claim at
+// the short poll interval, not the stretched wake poll.
+func TestClaimLoopPollsPromptlyAfterRejectedClaim(t *testing.T) {
+	fx, c := newTestClient(t)
+	misrouted := taskClaim("task-misrouted")
+	misrouted["runtime_id"] = "rt-other"
+	fx.claimQueue = []map[string]any{misrouted, taskClaim("task-good")}
+	oldWakePoll := wakePollInterval
+	wakePollInterval = time.Hour
+	t.Cleanup(func() { wakePollInterval = oldWakePoll })
+	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
+	c.wakeUp.Store(true)
+	handled, _ := startClaimLoop(t, c, nil)
+
+	require.Equal(t, "task-good", recv(t, handled).TaskID)
 }
 
 func TestClaimLoopTerminatesOnAccessLoss(t *testing.T) {
@@ -308,7 +415,7 @@ func TestClaimLoopEmptyPollsUseFixedInterval(t *testing.T) {
 }
 
 func TestValidateClaimIdentity(t *testing.T) {
-	c := &client{runtimeID: "rt-1", wsID: "ws-1"}
+	c := &client{runtimes: []RegisteredRuntime{{ID: "rt-0", Profile: "o"}, {ID: "rt-1", Profile: "p"}}, wsID: "ws-1"}
 	for _, tc := range []struct {
 		task    Task
 		wantErr string
@@ -316,6 +423,7 @@ func TestValidateClaimIdentity(t *testing.T) {
 		{Task{RuntimeID: "rt-other", WorkspaceID: "ws-1"}, "runtime mismatch"},
 		{Task{RuntimeID: "rt-1", WorkspaceID: "ws-other"}, "workspace mismatch"},
 		{Task{RuntimeID: "rt-1", WorkspaceID: "ws-1"}, ""},
+		{Task{RuntimeID: "rt-0", WorkspaceID: "ws-1"}, ""},
 		{Task{}, ""},
 	} {
 		err := c.validateClaimIdentity(tc.task)
@@ -332,7 +440,7 @@ func TestAPIErrorOmitsBody(t *testing.T) {
 	fx, c := newTestClient(t)
 	fx.claimStatus = http.StatusUnauthorized
 
-	_, err := c.claim(context.Background())
+	_, err := c.claim(context.Background(), "rt-123")
 	var ae *APIError
 	require.ErrorAs(t, err, &ae)
 	require.Equal(t, http.StatusUnauthorized, ae.Status)
@@ -653,21 +761,77 @@ func TestTaskStatus(t *testing.T) {
 func TestHeartbeat(t *testing.T) {
 	fx, c := newTestClient(t)
 
-	ack, err := c.Heartbeat(context.Background())
+	beats, err := c.Heartbeat(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, HeartbeatAck{}, ack)
+	require.Equal(t, []RuntimeHeartbeat{{RuntimeID: "rt-123"}}, beats)
 
 	fx.pendingModelListID = "req-9"
-	fx.runtimeGone = true
-	ack, err = c.Heartbeat(context.Background())
+	beats, err = c.Heartbeat(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, "req-9", ack.PendingModelList.ID)
-	require.True(t, ack.RuntimeGone)
-	require.Equal(t, []string{"rt-123", "rt-123"}, fx.heartbeats)
+	require.Equal(t, "req-9", beats[0].Ack.PendingModelList.ID)
 
-	c.runtimeID = ""
+	fx.runtimeGone = true
+	beats, err = c.Heartbeat(context.Background())
+	require.NoError(t, err)
+	require.True(t, IsNotFound(beats[0].Err), "a deleted runtime must surface as 404, got %v", beats[0].Err)
+	require.Equal(t, []string{"rt-123", "rt-123", "rt-123"}, fx.heartbeats)
+
+	c.runtimes = nil
 	_, err = c.Heartbeat(context.Background())
 	require.Error(t, err)
+}
+
+// A stalled heartbeat times out on its own, so the runtimes after it still
+// heartbeat within the interval.
+func TestHeartbeatStalledRuntimeTimesOut(t *testing.T) {
+	orig := heartbeatTimeout
+	heartbeatTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { heartbeatTimeout = orig })
+	fx, c := newTestClient(t)
+	c.runtimes = append(c.runtimes, RegisteredRuntime{ID: "rt-a", Profile: "a"}, RegisteredRuntime{ID: "rt-b", Profile: "b"})
+	fx.stalledRuntimes = map[string]bool{"rt-a": true}
+
+	start := time.Now()
+	beats, err := c.Heartbeat(context.Background())
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.Len(t, beats, 3)
+	require.NoError(t, beats[0].Err)
+	require.ErrorIs(t, beats[1].Err, context.DeadlineExceeded)
+	require.NoError(t, beats[2].Err)
+	require.Equal(t, []string{"rt-123", "rt-a", "rt-b"}, fx.heartbeats)
+}
+
+// Each runtime heartbeats on its own, so a deleted one does not hide the
+// others' acks.
+func TestHeartbeatPerRuntime(t *testing.T) {
+	fx, c := newTestClient(t)
+	c.runtimes = append(c.runtimes, RegisteredRuntime{ID: "rt-a", Profile: "a"}, RegisteredRuntime{ID: "rt-b", Profile: "b"})
+	fx.pendingModelListID = "req-1"
+	fx.goneRuntimes = map[string]bool{"rt-a": true}
+
+	beats, err := c.Heartbeat(context.Background())
+	require.NoError(t, err)
+	require.Len(t, beats, 3)
+	require.Equal(t, []string{"rt-123", "rt-a", "rt-b"}, fx.heartbeats)
+	require.NoError(t, beats[0].Err)
+	require.Equal(t, "req-1", beats[0].Ack.PendingModelList.ID)
+	require.Equal(t, "rt-a", beats[1].RuntimeID)
+	require.True(t, IsNotFound(beats[1].Err))
+	require.NoError(t, beats[2].Err)
+	require.Equal(t, "req-1", beats[2].Ack.PendingModelList.ID)
+}
+
+func TestDeregister(t *testing.T) {
+	fx, c := newTestClient(t)
+	c.runtimes = append(c.runtimes, RegisteredRuntime{ID: "rt-a", Profile: "a"})
+
+	require.NoError(t, c.Deregister(context.Background()))
+	require.Equal(t, []any{"rt-123", "rt-a"}, fx.deregistered)
+
+	c.runtimes = nil
+	require.Error(t, c.Deregister(context.Background()))
+	require.Len(t, fx.deregistered, 2)
 }
 
 func TestReportModelList(t *testing.T) {
@@ -678,6 +842,11 @@ func TestReportModelList(t *testing.T) {
 		[]ModelEntry{{ID: "litellm/z-ai/glm-5.3-flash", Label: "GLM", Default: true}, {ID: "m2", Label: "M2"}}, true, ""))
 	require.NoError(t, c.ReportModelList(ctx, "rt-123", "req-2", nil, true, ""))
 	require.NoError(t, c.ReportModelList(ctx, "rt-123", "req-3", nil, false, "no agent"))
+	require.NoError(t, c.ReportModelList(ctx, "rt-123", "req-4", []ModelEntry{{
+		ID: "gpt-5", Label: "gpt-5",
+		Thinking:     &ThinkingCatalog{SupportedLevels: []ThinkingLevel{{Value: "low", Label: "Low"}, {Value: "high", Label: "High"}}},
+		ServiceTiers: []ServiceTier{{ID: "priority", Name: "Fast"}},
+	}}, true, ""))
 
 	require.Equal(t, []map[string]any{
 		{"status": "completed", "supported": true, "models": []any{
@@ -686,6 +855,14 @@ func TestReportModelList(t *testing.T) {
 		}},
 		{"status": "completed", "supported": true, "models": []any{}},
 		{"status": "failed", "supported": false, "error": "no agent"},
+		{"status": "completed", "supported": true, "models": []any{map[string]any{
+			"id": "gpt-5", "label": "gpt-5",
+			"thinking": map[string]any{"supported_levels": []any{
+				map[string]any{"value": "low", "label": "Low"},
+				map[string]any{"value": "high", "label": "High"},
+			}},
+			"service_tiers": []any{map[string]any{"id": "priority", "name": "Fast"}},
+		}}},
 	}, fx.modelReports)
 }
 

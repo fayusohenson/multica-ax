@@ -4,9 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
-	"slices"
 	"strings"
 
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -15,57 +13,39 @@ import (
 
 // credentialedRuleSources returns the hosts that get a derived credentialed
 // egress rule for the profile, each mapped to its source for error messages.
-// At most one credentialed source may claim a host within one gateway: the
-// profile's sources and one bound agent's credentials, since a gateway
-// carries only its own agent's.
-func (c *Config) credentialedRuleSources(profile string, p Profile) (map[string]string, error) {
+// At most one credentialed source may claim a host within one profile. Agent
+// credentials are not among them: on its own tasks an agent's credential
+// replaces the profile's rule for its host.
+func credentialedRuleSources(profile string, p Profile, multicaHost string) (map[string]string, error) {
 	sources := map[string]string{}
-	take := func(claimed map[string]string, host, what string) error {
+	take := func(host, what string) error {
 		if host == "" {
 			return nil
 		}
-		if prev, ok := claimed[host]; ok {
+		if prev, ok := sources[host]; ok {
 			return fmt.Errorf("provider_profiles: profile %q egress rule for host %q is declared twice (%s and %s); the gateway rejects two rules sharing a hostname",
 				profile, host, prev, what)
 		}
-		claimed[host] = what
+		sources[host] = what
 		return nil
 	}
 	for _, host := range p.GitHosts {
-		if err := take(sources, host, "git_hosts"); err != nil {
+		if err := take(host, "git_hosts"); err != nil {
 			return nil, err
 		}
 	}
-	if err := take(sources, p.ModelHost(), "model_provider"); err != nil {
+	if err := take(p.ModelHost(), "model_provider"); err != nil {
 		return nil, err
 	}
-	multicaHost, _ := MulticaEgressHost(c.Multica.ServerURL)
-	if err := take(sources, multicaHost, "the Multica server host"); err != nil {
+	if err := take(multicaHost, "the Multica server host"); err != nil {
 		return nil, err
 	}
 	for host := range p.MCPAuth {
 		if p.MCPShareModelHost && host == p.ModelHost() {
 			continue // covered by the model rule
 		}
-		if err := take(sources, host, "mcp_auth"); err != nil {
+		if err := take(host, "mcp_auth"); err != nil {
 			return nil, err
-		}
-	}
-	profileSources := maps.Clone(sources)
-	for _, agentID := range slices.Sorted(maps.Keys(c.Bindings)) {
-		b := c.Bindings[agentID]
-		if b.Profile != profile {
-			continue
-		}
-		gateway := maps.Clone(profileSources)
-		for _, cred := range b.Credentials {
-			host, what := NormalizeHost(cred.Host), fmt.Sprintf("agent_bindings credentials (agent %q)", agentID)
-			if err := take(gateway, host, what); err != nil {
-				return nil, err
-			}
-			if _, ok := sources[host]; !ok {
-				sources[host] = what
-			}
 		}
 	}
 	return sources, nil

@@ -51,8 +51,8 @@ const successStream = `{"type":"system","subtype":"init","session_id":"0b6e5c1a-
 not json
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"README.md"}]}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"plain"}]}}
-{"type":"assistant","message":{"content":[{"type":"text","text":"All done."}]}}
-{"type":"result","subtype":"success","is_error":false,"result":"All done."}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}
+{"type":"result","subtype":"success","is_error":false,"result":" All done. "}
 `
 
 func TestRunMapsStreamJSON(t *testing.T) {
@@ -76,7 +76,8 @@ func TestRunMapsStreamJSON(t *testing.T) {
 	require.JSONEq(t, `{"command":"ls"}`, string(events[1].Input))
 	require.Equal(t, "README.md", events[2].Text)
 	require.Equal(t, "plain", events[3].Text)
-	require.Equal(t, "All done.", events[4].Text)
+	require.Equal(t, "Done.", events[4].Text)
+	require.Equal(t, "All done.", events[5].Text)
 
 	args, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
@@ -85,6 +86,57 @@ func TestRunMapsStreamJSON(t *testing.T) {
 	stdin, err := os.ReadFile(stdinFile)
 	require.NoError(t, err)
 	require.Equal(t, "list files", string(stdin))
+}
+
+func TestRunReportsUsage(t *testing.T) {
+	const usage = `"usage":{"input_tokens":12,"cache_creation_input_tokens":2048,"cache_read_input_tokens":18432,"output_tokens":512,"server_tool_use":{"web_search_requests":0},"service_tier":"standard"}`
+	const modelUsage = `"modelUsage":{` +
+		`"claude-sonnet-4-5-20250929":{"inputTokens":12,"outputTokens":512,"cacheReadInputTokens":18432,"cacheCreationInputTokens":2048,"webSearchRequests":0,"costUSD":0.0187449,"contextWindow":200000,"maxOutputTokens":64000},` +
+		`"claude-haiku-4-5-20251001":{"inputTokens":3150,"outputTokens":96,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0.00363,"contextWindow":200000,"maxOutputTokens":64000}}`
+	sonnet := agentapi.Usage{Model: "claude-sonnet-4-5-20250929", InputTokens: 12, OutputTokens: 512, CacheReadTokens: 18432, CacheWriteTokens: 2048, CostUSDTicks: 187_449_000}
+	haiku := agentapi.Usage{Model: "claude-haiku-4-5-20251001", InputTokens: 3150, OutputTokens: 96, CostUSDTicks: 36_300_000}
+	tests := []struct {
+		name   string
+		result string
+		model  string
+		kind   agentapi.EventKind
+		want   []agentapi.Usage
+	}{
+		{
+			name:   "model usage per model",
+			result: `{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0223749,` + usage + `,` + modelUsage + `}`,
+			kind:   agentapi.EventTurnEnd,
+			want:   []agentapi.Usage{haiku, sonnet},
+		},
+		{
+			name:   "usage without model usage",
+			result: `{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0187449,` + usage + `}`,
+			model:  "claude-sonnet-4-5",
+			kind:   agentapi.EventTurnEnd,
+			want:   []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 12, OutputTokens: 512, CacheReadTokens: 18432, CacheWriteTokens: 2048, CostUSDTicks: 187_449_000}},
+		},
+		{
+			name:   "error result",
+			result: `{"type":"result","subtype":"error_max_turns","is_error":true,"total_cost_usd":0.0223749,` + usage + `,` + modelUsage + `,"errors":[]}`,
+			kind:   agentapi.EventError,
+			want:   []agentapi.Usage{haiku, sonnet},
+		},
+		{
+			name:   "no usage",
+			result: `{"type":"result","subtype":"success","result":""}`,
+			kind:   agentapi.EventTurnEnd,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, _, _ := fakeClaude(t, tc.result+"\n", 0)
+			events, _, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", Model: tc.model, Workdir: t.TempDir()})
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			require.Equal(t, tc.kind, events[0].Kind)
+			require.Equal(t, tc.want, events[0].Usage)
+		})
+	}
 }
 
 func TestRunResumesState(t *testing.T) {
@@ -180,7 +232,7 @@ func TestRunAbortInterruptsCLI(t *testing.T) {
 // written reads the MCP and settings files Configure wrote for workdir.
 func written(t *testing.T, h Harness, workdir string) (mcp, settings string) {
 	t.Helper()
-	mcpPath, settingsPath := h.configPaths(workdir)
+	mcpPath, settingsPath, _ := h.configPaths(workdir)
 	mcpData, err := os.ReadFile(mcpPath)
 	require.NoError(t, err)
 	settingsData, err := os.ReadFile(settingsPath)
@@ -308,6 +360,27 @@ func TestRunPassesConfigFlags(t *testing.T) {
 	require.NoError(t, err)
 	args, err = os.ReadFile(argsFile)
 	require.NoError(t, err)
-	mcpPath, settingsPath := h.configPaths(workdir)
+	mcpPath, settingsPath, _ := h.configPaths(workdir)
 	require.Contains(t, string(args), "--mcp-config\n"+mcpPath+"\n--settings\n"+settingsPath+"\n")
+	require.NotContains(t, string(args), "--effort")
+}
+
+func TestRunPassesEffort(t *testing.T) {
+	bin, argsFile, _ := fakeClaude(t, `{"type":"result","subtype":"success","result":""}`+"\n", 0)
+	h := newHarness(t, bin)
+	workdir := t.TempDir()
+
+	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{ThinkingLevel: "high", ServiceTier: "priority"}))
+	_, _, err := run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir})
+	require.NoError(t, err)
+	args, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.Contains(t, string(args), "--effort\nhigh\n")
+
+	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{}))
+	_, _, err = run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir})
+	require.NoError(t, err)
+	args, err = os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.NotContains(t, string(args), "--effort", "clearing the level drops the flag")
 }

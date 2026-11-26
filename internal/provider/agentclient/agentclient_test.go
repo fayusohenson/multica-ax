@@ -167,6 +167,28 @@ func TestHarnessErrorEndsTurn(t *testing.T) {
 	require.Contains(t, got[0].Text, "deadline exceeded")
 }
 
+func TestTerminalEventCarriesUsage(t *testing.T) {
+	ctx := context.Background()
+	usage := []agentapi.Usage{
+		{Model: "claude-opus-4-1", InputTokens: 12, OutputTokens: 340, CacheReadTokens: 5600, CacheWriteTokens: 780, CostUSDTicks: 412_345_000},
+		{Model: "claude-haiku-4-5", InputTokens: 900, OutputTokens: 30},
+	}
+	h := &scripted{fn: func(_ context.Context, _ agentserver.Turn, emit func(agentapi.Event)) (string, error) {
+		emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Usage: usage})
+		return "", nil
+	}}
+	sess, err := newProvider(t, h, t.TempDir()).Start(ctx, provider.SessionOpts{Workdir: "/w"})
+	require.NoError(t, err)
+	events, err := sess.Events(ctx, "")
+	require.NoError(t, err)
+	_, err = sess.SendPrompt(ctx, "x")
+	require.NoError(t, err)
+	got := collect(t, events)
+	require.Len(t, got, 1)
+	require.Equal(t, provider.EventTurnEnd, got[0].Kind)
+	require.Equal(t, usage, got[0].Usage)
+}
+
 func TestMissingSession(t *testing.T) {
 	ctx := context.Background()
 	p := newProvider(t, &scripted{}, t.TempDir())

@@ -62,6 +62,7 @@ const (
 // endpoints.
 type cluster struct {
 	client                 kubernetes.Interface
+	restCfg                *rest.Config
 	atespace               string
 	credentialNamespace    string
 	fixtureImage           string
@@ -104,6 +105,7 @@ func newCluster(t *testing.T) *cluster {
 
 	c := &cluster{
 		client:                 client,
+		restCfg:                restCfg,
 		atespace:               envOr("INTEGRATION_ATESPACE", defaultAtespace),
 		credentialNamespace:    envOr("INTEGRATION_CREDENTIAL_NAMESPACE", defaultCredentialNamespace),
 		fixtureImage:           stateImage(t, "INTEGRATION_FIXTURE_IMAGE", ".fixture-agent-image"),
@@ -112,9 +114,9 @@ func newCluster(t *testing.T) *cluster {
 	}
 	c.ensureCredentialPolicy(t)
 
-	c.axEndpoint = "grpc://127.0.0.1:" + c.forward(t, restCfg, axNamespace, "app.kubernetes.io/name=ax-server", 8080)
-	c.routerEndpoint = "https://127.0.0.1:" + c.forward(t, restCfg, ateSystem, "app=atenet-router", 8444)
-	c.ingressEndpoint = "https://127.0.0.1:" + c.forward(t, restCfg, ateSystem, "app=atenet-router", 8443)
+	c.axEndpoint = "grpc://127.0.0.1:" + c.forward(t, axNamespace, "app.kubernetes.io/name=ax-server", 8080)
+	c.routerEndpoint = "https://127.0.0.1:" + c.forward(t, ateSystem, "app=atenet-router", 8444)
+	c.ingressEndpoint = "https://127.0.0.1:" + c.forward(t, ateSystem, "app=atenet-router", 8443)
 
 	// The bridge's router dialer reads its TLS inputs from the environment.
 	c.caFile = c.writeTrustBundle(t)
@@ -319,7 +321,7 @@ func (c *cluster) writeTrustBundle(t *testing.T) string {
 
 // forward port-forwards a running pod's port until cleanup and returns the
 // local port.
-func (c *cluster) forward(t *testing.T, restCfg *rest.Config, namespace, selector string, podPort int) string {
+func (c *cluster) forward(t *testing.T, namespace, selector string, podPort int) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -340,7 +342,7 @@ func (c *cluster) forward(t *testing.T, restCfg *rest.Config, namespace, selecto
 
 	req := c.client.CoreV1().RESTClient().Post().
 		Resource("pods").Namespace(namespace).Name(podName).SubResource("portforward")
-	transport, upgrader, err := spdy.RoundTripperFor(restCfg)
+	transport, upgrader, err := spdy.RoundTripperFor(c.restCfg)
 	if err != nil {
 		t.Fatalf("build SPDY transport: %v", err)
 	}

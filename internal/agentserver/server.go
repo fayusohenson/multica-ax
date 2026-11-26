@@ -230,7 +230,10 @@ func (s *Server) prompt(w http.ResponseWriter, r *http.Request, sess *session) {
 // runTurn drives one harness turn and guarantees exactly one terminal event.
 func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Turn) {
 	defer cancel()
-	var answer strings.Builder
+	// The answer is the last text segment: a tool call ends a segment, and a
+	// harness turn_end text replaces it. An empty turn_end carries it.
+	var answer string
+	newSegment := false
 	terminated := false
 	var persistErr error
 	emit := func(e agentapi.Event) {
@@ -238,6 +241,12 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 		defer sess.mu.Unlock()
 		if terminated || persistErr != nil && !e.Terminal() {
 			return
+		}
+		if e.Kind == agentapi.EventTurnEnd {
+			if e.Text != "" {
+				answer = e.Text
+			}
+			e.Text = answer
 		}
 		if err := sess.appendEvent(e); err != nil {
 			// An unpublished event leaves a gap in the turn, so it fails it.
@@ -249,8 +258,17 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 			return
 		}
 		terminated = e.Terminal()
-		if e.Kind == agentapi.EventMessagePart {
-			answer.WriteString(e.Text)
+		switch {
+		case e.Kind == agentapi.EventToolCall:
+			newSegment = true
+		case e.Kind == agentapi.EventMessagePart && e.Text != "":
+			if newSegment {
+				answer, newSegment = "", false
+			}
+			if answer != "" {
+				answer += "\n"
+			}
+			answer += e.Text
 		}
 	}
 
@@ -280,8 +298,8 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 	if state != "" {
 		sess.meta.State = state
 	}
-	if answer.Len() > 0 {
-		if _, err := sess.appendMessage("assistant", answer.String()); err != nil {
+	if answer != "" {
+		if _, err := sess.appendMessage("assistant", answer); err != nil {
 			s.logger.Error("persist answer", "session", t.SessionID, "error", err)
 		}
 	}
@@ -296,6 +314,10 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 func (s *Server) configure(w http.ResponseWriter, r *http.Request, sess *session) {
 	var cfg agentapi.RunConfig
 	if !decode(w, http.MaxBytesReader(w, r.Body, maxPromptBytes), &cfg) {
+		return
+	}
+	if err := cfg.Validate(); err != nil {
+		http.Error(w, "configure: "+err.Error(), http.StatusUnprocessableEntity)
 		return
 	}
 	sess.mu.Lock()

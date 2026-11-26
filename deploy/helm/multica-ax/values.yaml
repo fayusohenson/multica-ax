@@ -127,6 +127,5 @@ config:
       # or --settings (claude-code); not supported by codex.
       # agent_config:
       #   websearch: false
-      # All profile options: deploy/README.md#profiles
+      # All profile options: docs/configuration.md#profiles
   agent_bindings: {}
-  default_profile: opencode-default

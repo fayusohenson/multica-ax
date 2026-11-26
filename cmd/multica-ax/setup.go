@@ -90,8 +90,8 @@ func formatReport(w io.Writer, report setup.Report) {
 	printf("  namespace policy: %s\n", report.NamespacePolicy.Action)
 	printf("  ax: %s\n", okStatus(report.AXOK))
 	printf("  workspace: %s\n", okStatus(report.WorkspaceOK))
-	if report.RuntimeID != "" {
-		printf("  runtime_id: %s\n", report.RuntimeID)
+	for _, rt := range report.Runtimes {
+		printf("  runtime_id: %s (profile %s, %s)\n", rt.ID, rt.Profile, rt.Provider)
 	}
 	for _, line := range report.AgentUpdateLines {
 		printf("  %s\n", line)

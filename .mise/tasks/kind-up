@@ -17,6 +17,11 @@ CREDENTIAL_NS="${INTEGRATION_CREDENTIAL_NAMESPACE:-multica-system}"
 WORKER_NS="${INTEGRATION_WORKER_NAMESPACE:-multica-it-workers}"
 WORKER_POOL="${INTEGRATION_WORKER_POOL:-multica-it}"
 WORKER_REPLICAS="${INTEGRATION_WORKER_REPLICAS:-2}"
+# Sized for the fixture suite on a CI runner; the real-model tests need workers
+# larger than their 2 CPU, 2048 MiB tasks (INTEGRATION_WORKER_CPU=3,
+# INTEGRATION_WORKER_MEMORY=3Gi).
+WORKER_CPU="${INTEGRATION_WORKER_CPU:-1}"
+WORKER_MEMORY="${INTEGRATION_WORKER_MEMORY:-2Gi}"
 # Not AX's default ax-system, so nothing can lean on a default endpoint.
 AX_NAMESPACE="${INTEGRATION_AX_NAMESPACE:-ax-it}"
 # Pinned commits: SUBSTRATE_REF (v1.0.0) must match go.ate.dev/substrate and
@@ -38,7 +43,7 @@ OPENCODE_ACTOR_IMAGE="${OPENCODE_ACTOR_IMAGE:-ghcr.io/fayusohenson/multica-ax-ac
 OPENCODE_MOCK_MODEL_IMAGE="${OPENCODE_MOCK_MODEL_REPO:-localhost:${REGISTRY_PORT}/multica-ax-opencode-mock-model}:${OPENCODE_MOCK_MODEL_TAG:-it}"
 CLAUDE_CODE_IMAGE="${CLAUDE_CODE_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-claude-code}:${CLAUDE_CODE_IMAGE_TAG:-it}"
 CODEX_IMAGE="${CODEX_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-codex}:${CODEX_IMAGE_TAG:-it}"
-# Workers the operator renders run as multica-ax-<runtime>; add them here.
+# Workers the operator renders run as multica-ax-<bridge>; add them here.
 INGRESS_SPIFFE_IDS="${INTEGRATION_INGRESS_SPIFFE_IDS:-spiffe://cluster.local/ns/${CREDENTIAL_NS}/sa/multica-ax,spiffe://cluster.local/ns/${AX_NAMESPACE}/sa/ax-server,spiffe://cluster.local/ns/ate-system/sa/atenet-client}"
 
 die() {
@@ -59,6 +64,9 @@ push_digest() {
 for tool in docker kind kubectl go; do
   command -v "${tool}" >/dev/null 2>&1 || die "${tool} is required but was not found on PATH"
 done
+if [[ "${INTEGRATION_MULTICA:-1}" != "0" ]]; then
+  command -v helm >/dev/null 2>&1 || die "helm is required for the Multica install (INTEGRATION_MULTICA=0 skips it)"
+fi
 docker info >/dev/null 2>&1 || die "Docker is not reachable; start Docker and re-run"
 # PodCertificateRequest and the chart's clusterTrustBundle projection need 1.37+.
 if [[ "${KIND_NODE_IMAGE}" =~ ^kindest/node:v1\.([0-9]+)\. ]] && ((BASH_REMATCH[1] < 37)); then
@@ -214,11 +222,11 @@ spec:
   template:
     resources:
       limits:
-        cpu: "1"
-        memory: 2Gi
+        cpu: "${WORKER_CPU}"
+        memory: ${WORKER_MEMORY}
       requests:
         cpu: 100m
-        memory: 2Gi
+        memory: ${WORKER_MEMORY}
 EOF
 # ate-controller creates the Deployment asynchronously.
 for _ in $(seq 1 60); do
@@ -245,6 +253,8 @@ ax_server_digest="$(cat "${AX_SRC}/bin/ax-server.digest")"
 echo "Installing AX in ${AX_NAMESPACE}..."
 "${AX_CLI}" --context "${CTX}" --namespace "${AX_NAMESPACE}" install \
   --server-image "${AX_IMAGE_REPO}/ax-server@${ax_server_digest}"
+
+INTEGRATION_KUBECONFIG="${KUBECONFIG_PATH}" "${ROOT}/.mise/tasks/kind-multica"
 
 echo "Building the fixture image..."
 docker build -f "${ROOT}/images/fixture/Dockerfile" -t "${FIXTURE_IMAGE}" "${ROOT}"
@@ -276,6 +286,7 @@ fixture image:       ${fixture_ref}
 opencode-mock-model image: ${opencode_mock_model_ref}
 claude-code image:   ${claude_code_ref}
 codex image:         ${codex_ref}
+multica backend:     $(cat "${ROOT}/.state/.multica-backend" 2>/dev/null || echo "not installed")
 
 Run the suite with:
 

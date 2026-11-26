@@ -33,8 +33,9 @@ const (
 )
 
 // materializeAgentConfig writes the claimed agent's skills into the
-// workspace and applies its MCP servers, skills and the profile's
-// agent_config to the session. It returns notices for dropped servers and
+// workspace and applies its MCP servers, skills, the profile's agent_config
+// and the claim's thinking level and, on Codex, service tier to the
+// session. It returns notices for dropped servers and
 // skipped skills.
 func (o *Orchestrator) materializeAgentConfig(ctx context.Context, task multicaclient.Task, sess provider.Session, p config.Profile) ([]string, error) {
 	servers, notices, err := agentMCPServers(task.AgentMCPConfig, p)
@@ -60,6 +61,7 @@ func (o *Orchestrator) materializeAgentConfig(ctx context.Context, task multicac
 		Settings:   p.AgentConfig,
 		WebTools:   p.WebTools,
 	}
+	cfg.ThinkingLevel, cfg.ServiceTier = reasoningConfig(task, p)
 	for name, entry := range servers {
 		cfg.MCPServers[name] = provider.MCPServer{
 			Type:    entry.Type,

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+#MISE description="Install a real Multica server into the integration kind cluster"
+# Installs the published Multica chart for the real-Multica contract tests
+# (test/integration/real_multica_test.go). kind-up runs it; on its own it
+# (re)installs into the existing cluster. INTEGRATION_MULTICA=0 skips it.
+set -o errexit -o nounset -o pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CTX="${INTEGRATION_KUBE_CONTEXT:-kind-${KIND_CLUSTER_NAME:-multica-it}}"
+NAMESPACE="${INTEGRATION_MULTICA_NAMESPACE:-multica}"
+# The pinned Multica release (chart 0.13.0 is app v0.13.0).
+MULTICA_CHART_VERSION="${MULTICA_CHART_VERSION:-0.13.0}"
+MULTICA_CHART="${MULTICA_CHART:-oci://ghcr.io/multica-ai/charts/multica}"
+RELEASE=multica
+SECRET=multica-secrets
+# Six digits; test/integration/real_multica_test.go logs in with it.
+VERIFICATION_CODE=246810
+STATE_FILE="${ROOT}/.state/.multica-backend"
+export KUBECONFIG="${INTEGRATION_KUBECONFIG:-${ROOT}/.state/.kubeconfig}"
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+k() { kubectl --context="${CTX}" "$@"; }
+
+# A stale state file would point the tests at a server that is not there.
+rm -f "${STATE_FILE}"
+if [[ "${INTEGRATION_MULTICA:-1}" == "0" ]]; then
+  echo "INTEGRATION_MULTICA=0: skipping the Multica install; the real-Multica tests will skip."
+  exit 0
+fi
+for tool in helm kubectl openssl; do
+  command -v "${tool}" >/dev/null 2>&1 || die "${tool} is required but was not found on PATH"
+done
+
+echo "Installing Multica chart ${MULTICA_CHART_VERSION} in ${NAMESPACE}..."
+k create namespace "${NAMESPACE}" --dry-run=client -o yaml | k apply -f - >/dev/null
+# Keep an existing Secret: postgres keeps the password it was initialized with.
+if ! k -n "${NAMESPACE}" get secret "${SECRET}" >/dev/null 2>&1; then
+  k -n "${NAMESPACE}" create secret generic "${SECRET}" \
+    --from-literal=JWT_SECRET="$(openssl rand -hex 32)" \
+    --from-literal=POSTGRES_PASSWORD="$(openssl rand -hex 16)" \
+    --from-literal=MULTICA_DEV_VERIFICATION_CODE="${VERIFICATION_CODE}" >/dev/null
+else
+  k -n "${NAMESPACE}" patch secret "${SECRET}" --type merge \
+    -p "{\"stringData\":{\"MULTICA_DEV_VERIFICATION_CODE\":\"${VERIFICATION_CODE}\"}}" >/dev/null
+fi
+# The tests reach the backend through a port-forward, so no ingress; the chart
+# cannot disable the frontend, so it runs no replicas. A non-production
+# APP_ENV lets the fixed verification code log in.
+helm upgrade --install "${RELEASE}" "${MULTICA_CHART}" --version "${MULTICA_CHART_VERSION}" \
+  --kube-context "${CTX}" --namespace "${NAMESPACE}" \
+  --set existingSecret="${SECRET}" \
+  --set ingress.enabled=false \
+  --set collab.enabled=false \
+  --set frontend.replicas=0 \
+  --set backend.config.appEnv=test \
+  --set-string backend.config.doNotTrack=1 \
+  --set backend.uploads.persistence.enabled=false \
+  --set postgres.persistence.size=1Gi \
+  --set backend.resources.requests.cpu=50m \
+  --set backend.resources.requests.memory=128Mi \
+  --set backend.resources.limits.memory=512Mi \
+  --set postgres.resources.requests.cpu=50m \
+  --set postgres.resources.requests.memory=128Mi \
+  --set postgres.resources.limits.memory=512Mi >/dev/null
+
+for component in postgres backend; do
+  if ! k -n "${NAMESPACE}" rollout status "deployment/${RELEASE}-${component}" --timeout=600s; then
+    k -n "${NAMESPACE}" get pods -o wide >&2 || true
+    k -n "${NAMESPACE}" logs "deployment/${RELEASE}-${component}" --tail=40 >&2 || true
+    k -n "${NAMESPACE}" get events --sort-by=.lastTimestamp >&2 || true
+    die "Multica ${component} rollout failed"
+  fi
+done
+echo "${NAMESPACE}/${RELEASE}-backend" >"${STATE_FILE}"
+echo "Multica backend ready: ${NAMESPACE}/${RELEASE}-backend"

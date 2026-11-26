@@ -1,8 +1,9 @@
-// Package controller implements the multica-ax operator. The MulticaRuntime
-// reconciler renders one worker Deployment and its config Secret from the CR
-// and the profiles and agent bindings it adopts. Beyond the Kubernetes API it
-// only reads and sets the visibility of the runtime its worker registers in
-// Multica, and it holds no run state.
+// Package controller implements the multica-ax operator. The MulticaAXBridge
+// reconciler renders one worker Deployment and its config Secret from the CR,
+// the profiles it lists and the agent credentials in its namespace. Beyond
+// the Kubernetes API it only reads and sets the visibility of the runtimes its
+// worker registers in Multica, or, in managed mode, declares them as
+// multica-operator.dev MulticaRuntimes; it holds no run state.
 package controller
 
 import (
@@ -26,6 +27,7 @@ import (
 	multicavaxv1alpha1 "github.com/fayusohenson/multica-ax/api/v1alpha1"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/kube"
+	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 )
 
 const (
@@ -67,17 +69,44 @@ func (s secretRef) envVar() corev1.EnvVar {
 	}}
 }
 
+// connection is how a bridge reaches Multica, from spec.standalone or
+// spec.managed.
+type connection struct {
+	ServerURL string
+	// ServerURLField and TokenField name the URL's and the token Secret's
+	// source, for messages.
+	ServerURLField string
+	TokenField     string
+	TokenRef       multicavaxv1alpha1.SecretKeySelector
+	// WorkspaceID is standalone.workspaceID; empty reads the token Secret.
+	WorkspaceID string
+	// RuntimeRefs are the MulticaToken's serverRef or accountRef and
+	// workspaceRef, copied into each MulticaRuntime; nil when standalone.
+	RuntimeRefs map[string]any
+}
+
+// standaloneConnection is the connection spec.standalone declares.
+func standaloneConnection(s *multicavaxv1alpha1.StandaloneConnection) *connection {
+	return &connection{
+		ServerURL:      s.ServerURL,
+		ServerURLField: "spec.standalone.serverURL",
+		TokenField:     "spec.standalone.tokenSecretRef",
+		TokenRef:       s.TokenSecretRef,
+		WorkspaceID:    s.WorkspaceID,
+	}
+}
+
 // secretRefs lists the worker's Secret-backed env vars in render order. All
-// of them, including the class's journal DSN, are read from the runtime's
+// of them, including the class's journal DSN, are read from the bridge's
 // namespace.
-func secretRefs(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1alpha1.MulticaRuntime) []secretRef {
+func secretRefs(class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multicavaxv1alpha1.MulticaAXBridge, conn *connection) []secretRef {
 	refs := []secretRef{
-		{field: "spec.tokenSecretRef", env: tokenEnvName, ref: rt.Spec.TokenSecretRef, defaultKey: "token"},
-		{field: "spec.agentServerPasswordSecretRef", env: serverPasswordEnvName, ref: rt.Spec.AgentServerPasswordSecretRef, defaultKey: "password"},
+		{field: conn.TokenField, env: tokenEnvName, ref: conn.TokenRef, defaultKey: "token"},
+		{field: "spec.agentServerPasswordSecretRef", env: serverPasswordEnvName, ref: br.Spec.AgentServerPasswordSecretRef, defaultKey: "password"},
 	}
 	if j := class.Spec.Journal; j != nil && j.Type == multicavaxv1alpha1.JournalPostgres && j.Postgres != nil {
 		refs = append(refs, secretRef{
-			field:      fmt.Sprintf("MulticaRuntimeClass %s spec.journal.postgres.urlSecretRef", class.Name),
+			field:      fmt.Sprintf("MulticaAXBridgeClass %s spec.journal.postgres.urlSecretRef", class.Name),
 			env:        postgresURLEnvName,
 			ref:        j.Postgres.URLSecretRef,
 			defaultKey: "url",
@@ -98,34 +127,42 @@ type workerRender struct {
 	ConfigJSON  []byte
 	Env         []corev1.EnvVar
 	Hash        string
+	// Runtimes are the runtimes the worker registers, sorted by profile.
+	Runtimes []nativeRuntime
 }
 
-// adoptResult is what a runtime adopts, in worker config form.
+// nativeRuntime is a runtime the worker registers, with its daemon ID.
+type nativeRuntime struct {
+	multicaclient.NativeRuntime
+	DaemonID string
+}
+
+// adoptResult is what a bridge serves, in worker config form.
 type adoptResult struct {
-	Profiles       map[string]config.Profile
-	Bindings       map[string]config.Binding
-	DefaultProfile string
-	// Waiting names bindings whose agentIDFrom has no agent ID yet. They are
-	// left out until it has: the agent may need this runtime registered first.
+	Profiles map[string]config.Profile
+	Bindings map[string]config.Binding
+	// Waiting names credentials whose agent is not resolved yet. They are
+	// left out until it is: the agent may need this bridge's runtimes
+	// registered first.
 	Waiting []string
-	// Conflicts names bindings left out because an older adopted binding
-	// binds the same agent.
+	// Conflicts names credentials left out because older ones cover the
+	// same agent.
 	Conflicts []string
 }
 
-func workerName(runtimeName string) string {
-	return kube.SanitizeSecretName(workerAppName + "-" + runtimeName)
+func workerName(bridgeName string) string {
+	return kube.SanitizeSecretName(workerAppName + "-" + bridgeName)
 }
 
 // credentialRoleName names the worker's Role and RoleBinding in a shared
 // credential namespace. Namespaces hold no dots, so the "." keeps distinct
-// namespace/runtime pairs apart.
-func credentialRoleName(rt *multicavaxv1alpha1.MulticaRuntime) string {
-	return kube.SanitizeSecretName(workerAppName + "-" + rt.Namespace + "." + rt.Name)
+// namespace/bridge pairs apart.
+func credentialRoleName(br *multicavaxv1alpha1.MulticaAXBridge) string {
+	return kube.SanitizeSecretName(workerAppName + "-" + br.Namespace + "." + br.Name)
 }
 
-func configSecretName(runtimeName string) string {
-	return kube.SanitizeSecretName(workerName(runtimeName) + "-config")
+func configSecretName(bridgeName string) string {
+	return kube.SanitizeSecretName(workerName(bridgeName) + "-config")
 }
 
 // deriveAtespace maps a workspace ID onto a lowercase RFC 1123 label. When
@@ -162,18 +199,18 @@ func deriveAtespace(workspaceID string) string {
 	return base + suffix
 }
 
-// runtimeAtespace is spec.atespace, or else derived from the recorded
+// bridgeAtespace is spec.atespace, or else derived from the recorded
 // workspace ID.
-func runtimeAtespace(rt *multicavaxv1alpha1.MulticaRuntime) string {
-	if rt.Spec.Atespace != "" {
-		return rt.Spec.Atespace
+func bridgeAtespace(br *multicavaxv1alpha1.MulticaAXBridge) string {
+	if br.Spec.Atespace != "" {
+		return br.Spec.Atespace
 	}
-	return deriveAtespace(rt.Status.WorkspaceID)
+	return deriveAtespace(br.Status.WorkspaceID)
 }
 
 // credentialNamespace is the namespace of the worker's egress credentials.
-func credentialNamespace(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1alpha1.MulticaRuntime) string {
-	return cmp.Or(class.Spec.CredentialNamespace, rt.Namespace)
+func credentialNamespace(class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multicavaxv1alpha1.MulticaAXBridge) string {
+	return cmp.Or(class.Spec.CredentialNamespace, br.Namespace)
 }
 
 const mebibyte = 1 << 20
@@ -209,16 +246,16 @@ func taskLimits(tasks multicavaxv1alpha1.TasksSpec) (memoryMB, cpuMillis int64, 
 
 // renderEnv builds the worker environment. Optional values are rendered only
 // when set so the worker's own defaults apply.
-func renderEnv(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1alpha1.MulticaRuntime, taskImage string) ([]corev1.EnvVar, error) {
+func renderEnv(class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multicavaxv1alpha1.MulticaAXBridge, conn *connection, taskImage string) ([]corev1.EnvVar, error) {
 	cs := &class.Spec
 	env := []corev1.EnvVar{
-		{Name: "MULTICA_SERVER_URL", Value: rt.Spec.ServerURL},
-		{Name: "MULTICA_WORKSPACE_ID", Value: rt.Status.WorkspaceID},
+		{Name: "MULTICA_SERVER_URL", Value: conn.ServerURL},
+		{Name: "MULTICA_WORKSPACE_ID", Value: br.Status.WorkspaceID},
 		{Name: "AX_SERVER_ENDPOINT", Value: cs.AX.ServerEndpoint},
-		{Name: "AX_ATESPACE", Value: runtimeAtespace(rt)},
+		{Name: "AX_ATESPACE", Value: bridgeAtespace(br)},
 		{Name: "AX_TASK_IMAGE", Value: taskImage},
 		{Name: "ATENET_ROUTER_ENDPOINT", Value: cs.Atenet.RouterEndpoint},
-		{Name: "CREDENTIAL_NAMESPACE", Value: credentialNamespace(class, rt)},
+		{Name: "CREDENTIAL_NAMESPACE", Value: credentialNamespace(class, br)},
 	}
 	optional := func(name, value string) {
 		if value != "" {
@@ -245,9 +282,8 @@ func renderEnv(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1al
 	if err != nil {
 		return nil, err
 	}
-	optional("MULTICA_BRIDGE_NAME", rt.Spec.BridgeName)
-	optional("MULTICA_PROVIDER", rt.Spec.Provider)
-	positive("MAX_CONCURRENCY", int64(rt.Spec.MaxConcurrency))
+	optional("MULTICA_BRIDGE_NAME", br.Spec.BridgeName)
+	positive("MAX_CONCURRENCY", int64(br.Spec.MaxConcurrency))
 	positive("AX_TASK_MEMORY_MB", memoryMB)
 	positive("AX_TASK_CPU_MILLIS", cpuMillis)
 	if err := duration("AX_TASK_TTL", "spec.tasks.ttl", cs.Tasks.TTL); err != nil {
@@ -273,7 +309,7 @@ func renderEnv(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1al
 		return nil, fmt.Errorf("spec.journal.sqlite.path %q needs at least three components: its directory's parent is the journal volume", journalPath)
 	}
 	optional("JOURNAL_PATH", journalPath)
-	for _, s := range secretRefs(class, rt) {
+	for _, s := range secretRefs(class, br, conn) {
 		env = append(env, s.envVar())
 	}
 	return env, nil
@@ -283,10 +319,9 @@ func renderEnv(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1al
 // keys, so the output is byte-stable and so is the config hash.
 func renderConfigJSON(adopted *adoptResult) ([]byte, error) {
 	out, err := json.Marshal(struct {
-		Profiles       map[string]config.Profile `json:"provider_profiles"`
-		Bindings       map[string]config.Binding `json:"agent_bindings"`
-		DefaultProfile string                    `json:"default_profile"`
-	}{adopted.Profiles, adopted.Bindings, adopted.DefaultProfile})
+		Profiles map[string]config.Profile `json:"provider_profiles"`
+		Bindings map[string]config.Binding `json:"agent_bindings"`
+	}{adopted.Profiles, adopted.Bindings})
 	if err != nil {
 		return nil, fmt.Errorf("render worker config: %w", err)
 	}
@@ -318,10 +353,11 @@ var (
 	}
 )
 
-func configProfileFromCR(p *multicavaxv1alpha1.MulticaProfile) config.Profile {
+func configProfileFromCR(p *multicavaxv1alpha1.MulticaAXProfile) config.Profile {
 	out := config.Profile{
 		// Unknown values pass through for the worker's loader to reject.
 		Harness:           cmp.Or(wireHarness[p.Spec.Harness], string(p.Spec.Harness)),
+		RuntimeName:       p.Spec.RuntimeName,
 		TaskImage:         p.Spec.TaskImage,
 		Model:             p.Spec.Model,
 		Agents:            p.Spec.Agents,
@@ -371,9 +407,11 @@ func configProfileFromCR(p *multicavaxv1alpha1.MulticaProfile) config.Profile {
 	return out
 }
 
-func configBindingFromCR(b *multicavaxv1alpha1.MulticaAgentBinding) config.Binding {
-	out := config.Binding{Profile: b.Spec.ProfileRef.Name}
-	for _, cred := range b.Spec.Credentials {
+// configBindingFromCR renders agent credentials as a binding without a
+// profile: the agent runs with the profile of the runtime it is bound to.
+func configBindingFromCR(cr *multicavaxv1alpha1.MulticaAXAgentCredentials) config.Binding {
+	var out config.Binding
+	for _, cred := range cr.Spec.Credentials {
 		auth := hostAuth(cred)
 		out.Credentials = append(out.Credentials, config.HostCredential{
 			Host:       cred.Host,
@@ -389,7 +427,7 @@ func configBindingFromCR(b *multicavaxv1alpha1.MulticaAgentBinding) config.Bindi
 // validateRendered runs the render through the worker's own config loader, so
 // anything the worker would reject at startup fails the reconcile instead.
 // Secret-backed variables get placeholders: their presence is what matters.
-func validateRendered(env []corev1.EnvVar, configJSON []byte) error {
+func validateRendered(env []corev1.EnvVar, configJSON []byte) (config.Config, error) {
 	placeholders := map[string]string{
 		tokenEnvName:          "placeholder",
 		serverPasswordEnvName: "placeholder",
@@ -403,10 +441,11 @@ func validateRendered(env []corev1.EnvVar, configJSON []byte) error {
 		}
 		pairs = append(pairs, e.Name+"="+value)
 	}
-	if _, err := config.Load(pairs, configJSON); err != nil {
-		return fmt.Errorf("rendered worker config is invalid: %w", err)
+	cfg, err := config.Load(pairs, configJSON)
+	if err != nil {
+		return config.Config{}, fmt.Errorf("rendered worker config is invalid: %w", err)
 	}
-	return nil
+	return cfg, nil
 }
 
 func writeField(h hash.Hash, parts ...string) {
@@ -431,59 +470,73 @@ func configHash(configJSON []byte, env []corev1.EnvVar, image, secretsDigest str
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// renderWorker renders the worker from its class, the runtime and what the
-// runtime adopts, and validates it with the worker's config loader.
-func renderWorker(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1alpha1.MulticaRuntime, adopted *adoptResult, defaults imageDefaults, secretsDigest string) (*workerRender, error) {
+// renderWorker renders the worker from its class, the bridge, its connection
+// and what it serves, and validates it with the worker's config loader.
+func renderWorker(class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multicavaxv1alpha1.MulticaAXBridge, conn *connection, adopted *adoptResult, defaults imageDefaults, secretsDigest string) (*workerRender, error) {
 	taskImage := cmp.Or(class.Spec.Tasks.Image, defaults.Task)
 	if taskImage == "" {
-		return nil, fmt.Errorf("no AX task image: set spec.tasks.image on MulticaRuntimeClass %s or the manager's -default-task-image", class.Name)
+		return nil, fmt.Errorf("no AX task image: set spec.tasks.image on MulticaAXBridgeClass %s or the manager's -default-task-image", class.Name)
 	}
 	if !config.ValidDigest(taskImage) {
 		return nil, fmt.Errorf("task image %q must be pinned by a sha256 digest (repository@sha256:<64 lowercase hex>): AX accepts no other form", taskImage)
 	}
 	bridgeImage := cmp.Or(class.Spec.Bridge.Image, defaults.Bridge)
 	if bridgeImage == "" {
-		return nil, fmt.Errorf("no worker image: set spec.bridge.image on MulticaRuntimeClass %s or the manager's -bridge-image", class.Name)
+		return nil, fmt.Errorf("no worker image: set spec.bridge.image on MulticaAXBridgeClass %s or the manager's -bridge-image", class.Name)
 	}
 	configJSON, err := renderConfigJSON(adopted)
 	if err != nil {
 		return nil, err
 	}
-	env, err := renderEnv(class, rt, taskImage)
+	env, err := renderEnv(class, br, conn, taskImage)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateRendered(env, configJSON); err != nil {
+	cfg, err := validateRendered(env, configJSON)
+	if err != nil {
 		return nil, err
+	}
+	var runtimes []nativeRuntime
+	for _, n := range multicaclient.NativeRuntimes(cfg) {
+		runtimes = append(runtimes, nativeRuntime{
+			NativeRuntime: n,
+			DaemonID:      multicaclient.NativeDaemonID(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName, n.Profile),
+		})
 	}
 	return &workerRender{
 		BridgeImage: bridgeImage,
 		ConfigJSON:  configJSON,
 		Env:         env,
 		Hash:        configHash(configJSON, env, bridgeImage, secretsDigest),
+		Runtimes:    runtimes,
 	}, nil
 }
 
-// placeholderRuntime stands in for a runtime when a class or profile is
-// validated on its own.
-func placeholderRuntime() *multicavaxv1alpha1.MulticaRuntime {
-	return &multicavaxv1alpha1.MulticaRuntime{
+// placeholderBridge and placeholderConnection stand in for a bridge when a
+// class or profile is validated on its own.
+func placeholderBridge() *multicavaxv1alpha1.MulticaAXBridge {
+	return &multicavaxv1alpha1.MulticaAXBridge{
 		ObjectMeta: metav1.ObjectMeta{Name: "validate", Namespace: "validate"},
-		Spec: multicavaxv1alpha1.MulticaRuntimeSpec{
-			ServerURL:                    "https://multica.invalid",
-			TokenSecretRef:               multicavaxv1alpha1.SecretKeySelector{Name: "validate"},
+		Spec: multicavaxv1alpha1.MulticaAXBridgeSpec{
 			AgentServerPasswordSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "validate"},
 		},
-		Status: multicavaxv1alpha1.MulticaRuntimeStatus{WorkspaceID: "validate"},
+		Status: multicavaxv1alpha1.MulticaAXBridgeStatus{WorkspaceID: "validate"},
 	}
+}
+
+func placeholderConnection() *connection {
+	return standaloneConnection(&multicavaxv1alpha1.StandaloneConnection{
+		ServerURL:      "https://multica.invalid",
+		TokenSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "validate"},
+	})
 }
 
 // placeholderClass stands in for a class when a profile is validated on its
 // own.
-func placeholderClass() *multicavaxv1alpha1.MulticaRuntimeClass {
-	return &multicavaxv1alpha1.MulticaRuntimeClass{
+func placeholderClass() *multicavaxv1alpha1.MulticaAXBridgeClass {
+	return &multicavaxv1alpha1.MulticaAXBridgeClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "validate"},
-		Spec: multicavaxv1alpha1.MulticaRuntimeClassSpec{
+		Spec: multicavaxv1alpha1.MulticaAXBridgeClassSpec{
 			AX:     multicavaxv1alpha1.AXSpec{ServerEndpoint: "ax.invalid:443"},
 			Atenet: multicavaxv1alpha1.AtenetSpec{RouterEndpoint: "https://router.invalid"},
 			Tasks:  multicavaxv1alpha1.TasksSpec{Image: "task.invalid@sha256:" + strings.Repeat("0", 64)},
@@ -492,34 +545,35 @@ func placeholderClass() *multicavaxv1alpha1.MulticaRuntimeClass {
 	}
 }
 
-// validateClass checks a class on its own: it renders a placeholder runtime
+// validateClass checks a class on its own: it renders a placeholder bridge
 // with a placeholder profile through the worker's loader.
-func validateClass(class *multicavaxv1alpha1.MulticaRuntimeClass, defaults imageDefaults) error {
-	adopted := &adoptResult{
-		Profiles:       map[string]config.Profile{"validate": {Model: "validate/model"}},
-		DefaultProfile: "validate",
-	}
-	_, err := renderWorker(class, placeholderRuntime(), adopted, defaults, "")
+func validateClass(class *multicavaxv1alpha1.MulticaAXBridgeClass, defaults imageDefaults) error {
+	adopted := &adoptResult{Profiles: map[string]config.Profile{"validate": {Model: "validate/model"}}}
+	_, err := renderWorker(class, placeholderBridge(), placeholderConnection(), adopted, defaults, "")
 	return err
 }
 
-// validateProfile checks a profile on its own, as the default profile of a
-// placeholder runtime and class.
-func validateProfile(p *multicavaxv1alpha1.MulticaProfile) error {
-	adopted := &adoptResult{
-		Profiles:       map[string]config.Profile{p.Name: configProfileFromCR(p)},
-		DefaultProfile: p.Name,
-	}
-	_, err := renderWorker(placeholderClass(), placeholderRuntime(), adopted, imageDefaults{}, "")
+// validateProfile checks a profile on its own, as the only profile of a
+// placeholder bridge and class.
+func validateProfile(p *multicavaxv1alpha1.MulticaAXProfile) error {
+	adopted := &adoptResult{Profiles: map[string]config.Profile{p.Name: configProfileFromCR(p)}}
+	_, err := renderWorker(placeholderClass(), placeholderBridge(), placeholderConnection(), adopted, imageDefaults{}, "")
 	return err
 }
 
-func managedLabels(runtimeName string) map[string]string {
+// bridgeLabel carries the name of the bridge an object belongs to.
+const bridgeLabel = "multica-ax.dev/bridge"
+
+// legacyBridgeLabel is bridgeLabel's name before the rename; objects carrying
+// it are adopted and relabelled.
+const legacyBridgeLabel = "multica-ax.dev/runtime"
+
+func managedLabels(bridgeName string) map[string]string {
 	return map[string]string{
 		"app.kubernetes.io/name":       workerAppName,
-		"app.kubernetes.io/instance":   runtimeName,
+		"app.kubernetes.io/instance":   bridgeName,
 		"app.kubernetes.io/managed-by": "multica-ax-operator",
-		"multica-ax.dev/runtime":       runtimeName,
+		bridgeLabel:                    bridgeName,
 	}
 }
 
@@ -534,7 +588,7 @@ func httpProbe(path string, period, failures int32) *corev1.Probe {
 }
 
 // journalType is the class's journal backend, SQLite by default.
-func journalType(class *multicavaxv1alpha1.MulticaRuntimeClass) multicavaxv1alpha1.JournalType {
+func journalType(class *multicavaxv1alpha1.MulticaAXBridgeClass) multicavaxv1alpha1.JournalType {
 	if j := class.Spec.Journal; j != nil && j.Type != "" {
 		return j.Type
 	}
@@ -543,7 +597,7 @@ func journalType(class *multicavaxv1alpha1.MulticaRuntimeClass) multicavaxv1alph
 
 // sqliteJournalPath is the worker's sqlite journal path, or "" for the
 // postgres journal. The default sits one directory below the volume.
-func sqliteJournalPath(class *multicavaxv1alpha1.MulticaRuntimeClass) string {
+func sqliteJournalPath(class *multicavaxv1alpha1.MulticaAXBridgeClass) string {
 	if journalType(class) != multicavaxv1alpha1.JournalSQLite {
 		return ""
 	}
@@ -555,12 +609,12 @@ func sqliteJournalPath(class *multicavaxv1alpha1.MulticaRuntimeClass) string {
 }
 
 // podIdentity reports whether the worker mounts its pod identity certificate.
-func podIdentity(class *multicavaxv1alpha1.MulticaRuntimeClass) bool {
+func podIdentity(class *multicavaxv1alpha1.MulticaAXBridgeClass) bool {
 	return class.Spec.Atenet.PodIdentity == nil || *class.Spec.Atenet.PodIdentity
 }
 
 // workerResources is spec.bridge.resources, or the bridge chart's defaults.
-func workerResources(class *multicavaxv1alpha1.MulticaRuntimeClass) corev1.ResourceRequirements {
+func workerResources(class *multicavaxv1alpha1.MulticaAXBridgeClass) corev1.ResourceRequirements {
 	if r := class.Spec.Bridge.Resources; r != nil {
 		return *r
 	}
@@ -570,16 +624,16 @@ func workerResources(class *multicavaxv1alpha1.MulticaRuntimeClass) corev1.Resou
 	}
 }
 
-func desiredDeployment(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multicavaxv1alpha1.MulticaRuntime, render *workerRender) *appsv1.Deployment {
+func desiredDeployment(class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multicavaxv1alpha1.MulticaAXBridge, render *workerRender) *appsv1.Deployment {
 	podLabels := map[string]string{
 		"app.kubernetes.io/name":     workerAppName,
-		"app.kubernetes.io/instance": rt.Name,
+		"app.kubernetes.io/instance": br.Name,
 	}
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      workerName(rt.Name),
-			Namespace: rt.Namespace,
-			Labels:    managedLabels(rt.Name),
+			Name:      workerName(br.Name),
+			Namespace: br.Namespace,
+			Labels:    managedLabels(br.Name),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: new(int32(1)),
@@ -620,7 +674,7 @@ func desiredDeployment(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multic
 					}},
 					Volumes: []corev1.Volume{
 						{Name: "config", VolumeSource: corev1.VolumeSource{
-							Secret: &corev1.SecretVolumeSource{SecretName: configSecretName(rt.Name)},
+							Secret: &corev1.SecretVolumeSource{SecretName: configSecretName(br.Name)},
 						}},
 						{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 					},
@@ -629,7 +683,7 @@ func desiredDeployment(class *multicavaxv1alpha1.MulticaRuntimeClass, rt *multic
 		},
 	}
 	pod := &dep.Spec.Template.Spec
-	pod.ServiceAccountName = workerName(rt.Name)
+	pod.ServiceAccountName = workerName(br.Name)
 	if p := sqliteJournalPath(class); p != "" {
 		// The image's filesystem is not writable by the worker, and the worker
 		// must own the journal directory, so it creates it inside the volume.

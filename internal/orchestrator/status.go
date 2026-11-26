@@ -110,6 +110,8 @@ func (o *Orchestrator) finishRemoteRun(ctx context.Context, r *journal.Run, sess
 		next = statusFailed
 	}
 	transitioned := false
+	var usage []provider.Usage
+	var usageReported bool
 	if err := o.store.UpdateRun(tctx, r.ID, func(rr *journal.Run) error {
 		if isTerminalStatus(rr.Status) {
 			return nil
@@ -117,6 +119,7 @@ func (o *Orchestrator) finishRemoteRun(ctx context.Context, r *journal.Run, sess
 		rr.Status = next
 		rr.PendingSubmit = nil
 		transitioned = true
+		usage, usageReported = rr.Usage, rr.UsageReported
 		return nil
 	}); err != nil {
 		return errors.Join(cause,
@@ -129,6 +132,8 @@ func (o *Orchestrator) finishRemoteRun(ctx context.Context, r *journal.Run, sess
 	o.metrics.IncRunState(string(next))
 	r.Status = next
 	r.PendingSubmit = nil
+	r.Usage, r.UsageReported = usage, usageReported
+	o.reportUsage(tctx, r, runTask(r), usage)
 
 	if ack {
 		if err := o.multica.CancelAck(tctx, runTask(r)); err != nil {

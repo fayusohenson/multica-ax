@@ -24,6 +24,12 @@ const (
 	eventExecutionFailed      = "session.execution.failed"
 	eventExecutionInterrupted = "session.execution.interrupted"
 	eventPermissionAsked      = "permission.asked"
+	// Step events carry the usage of one model request; only started names
+	// the model.
+	eventStepStarted     = "session.step.started"
+	eventStepEnded       = "session.step.ended"
+	eventStepFailed      = "session.step.failed"
+	eventCompactionEnded = "session.compaction.ended"
 )
 
 // eventEnvelope is the common event envelope.
@@ -166,6 +172,79 @@ func mapEnvelope(envelope eventEnvelope) (agentapi.Event, bool, error) {
 		return agentapi.Event{}, false, nil
 	}
 	return event, true, nil
+}
+
+// usageTracker sums a turn's step and compaction usage per model.
+type usageTracker struct {
+	// models maps assistant message IDs to the model of their step.
+	models map[string]string
+	usage  []agentapi.Usage
+}
+
+// observe records envelope if it is a usage event and reports whether it
+// was. Usage is best effort: malformed data is skipped, not fatal.
+func (u *usageTracker) observe(envelope eventEnvelope) bool {
+	switch envelope.Type {
+	case eventStepStarted, eventStepEnded, eventStepFailed, eventCompactionEnded:
+	default:
+		return false
+	}
+	var data struct {
+		AssistantMessageID string    `json:"assistantMessageID"`
+		Model              *modelRef `json:"model"`
+		Cost               float64   `json:"cost"`
+		Tokens             *struct {
+			Input     float64 `json:"input"`
+			Output    float64 `json:"output"`
+			Reasoning float64 `json:"reasoning"`
+			Cache     struct {
+				Read  float64 `json:"read"`
+				Write float64 `json:"write"`
+			} `json:"cache"`
+		} `json:"tokens"`
+	}
+	if json.Unmarshal(envelope.Data, &data) != nil {
+		return true
+	}
+	model := u.models[data.AssistantMessageID]
+	if data.Model != nil {
+		model = data.Model.ProviderID + "/" + data.Model.ID
+	}
+	if envelope.Type == eventStepStarted {
+		if u.models == nil {
+			u.models = map[string]string{}
+		}
+		u.models[data.AssistantMessageID] = model
+		return true
+	}
+	if data.Tokens == nil {
+		return true
+	}
+	// OpenCode's input excludes cache reads and writes, and its output
+	// excludes reasoning, which is billed as output.
+	u.add(agentapi.Usage{
+		Model:            model,
+		InputTokens:      int64(data.Tokens.Input),
+		OutputTokens:     int64(data.Tokens.Output + data.Tokens.Reasoning),
+		CacheReadTokens:  int64(data.Tokens.Cache.Read),
+		CacheWriteTokens: int64(data.Tokens.Cache.Write),
+		CostUSDTicks:     agentapi.USDTicks(data.Cost),
+	})
+	return true
+}
+
+func (u *usageTracker) add(usage agentapi.Usage) {
+	for i := range u.usage {
+		if sum := &u.usage[i]; sum.Model == usage.Model {
+			sum.InputTokens += usage.InputTokens
+			sum.OutputTokens += usage.OutputTokens
+			sum.CacheReadTokens += usage.CacheReadTokens
+			sum.CacheWriteTokens += usage.CacheWriteTokens
+			sum.CostUSDTicks += usage.CostUSDTicks
+			return
+		}
+	}
+	u.usage = append(u.usage, usage)
 }
 
 func dataSessionID(envelope eventEnvelope) string {

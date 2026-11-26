@@ -37,10 +37,10 @@ rules:
 - apiGroups:
   - multica-ax.dev
   resources:
-  - multicaagentbindings
-  - multicaprofiles
-  - multicaruntimeclasses
-  - multicaruntimes
+  - multicaaxagentcredentials
+  - multicaaxbridgeclasses
+  - multicaaxbridges
+  - multicaaxprofiles
   verbs:
   - get
   - list
@@ -48,12 +48,35 @@ rules:
 - apiGroups:
   - multica-ax.dev
   resources:
-  - multicaagentbindings/status
-  - multicaprofiles/status
-  - multicaruntimeclasses/status
-  - multicaruntimes/status
+  - multicaaxagentcredentials/status
+  - multicaaxbridgeclasses/status
+  - multicaaxbridges/status
+  - multicaaxprofiles/status
   verbs:
   - update
+- apiGroups:
+  - multica-operator.dev
+  resources:
+  - multicaagents
+  - multicaservers
+  - multicaserviceaccounts
+  - multicatokens
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - multica-operator.dev
+  resources:
+  - multicaruntimes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:

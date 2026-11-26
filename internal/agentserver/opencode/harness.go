@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -50,6 +51,8 @@ type Harness struct {
 	child *child
 	// content is the OPENCODE_CONFIG_CONTENT the next child starts with.
 	content string
+	// thinkingLevel is the model variant new sessions get.
+	thinkingLevel string
 	// turns counts the turns running on child, which is restarted with new
 	// content only when none is.
 	turns int
@@ -68,7 +71,7 @@ func (h *Harness) Configure(_ context.Context, _ string, cfg agentapi.RunConfig)
 		return err
 	}
 	h.mu.Lock()
-	h.content = content
+	h.content, h.thinkingLevel = content, cfg.ThinkingLevel
 	h.mu.Unlock()
 	return nil
 }
@@ -229,7 +232,23 @@ func (h *Harness) session(ctx context.Context, hc *http.Client, t agentserver.Tu
 		}
 		h.logger().Warn("opencode session is gone; starting a new one", "session", t.SessionID, "opencode_session", t.State)
 	}
-	return createSession(ctx, hc, t.Workdir, t.Model, t.Agent)
+	return createSession(ctx, hc, t.Workdir, h.model(t.Model), t.Agent)
+}
+
+// model appends the thinking level as OpenCode's #variant, which it only
+// reads off a model reference; an explicit variant wins.
+func (h *Harness) model(model string) string {
+	h.mu.Lock()
+	level := h.thinkingLevel
+	h.mu.Unlock()
+	switch {
+	case level == "" || strings.Contains(model, "#"):
+		return model
+	case model == "":
+		h.logger().Warn("opencode thinking level needs a model; ignoring it", "thinking_level", level)
+		return model
+	}
+	return model + "#" + level
 }
 
 // settle optionally aborts the session, then waits for it to go idle. Both

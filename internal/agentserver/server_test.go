@@ -70,6 +70,14 @@ func TestCreateSessionValidation(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, request(t, hc, http.MethodPost, "/v1/sessions", `not json`).StatusCode)
 }
 
+func TestConfigureValidation(t *testing.T) {
+	hc := serve(t, blockingHarness{}, t.TempDir(), "secret")
+	path := "/v1/sessions/" + newSession(t, hc, "/w") + "/config"
+	require.Equal(t, http.StatusNoContent, request(t, hc, http.MethodPut, path, `{"thinking_level":"high","service_tier":"priority"}`).StatusCode)
+	require.Equal(t, http.StatusUnprocessableEntity, request(t, hc, http.MethodPut, path, `{"thinking_level":"high --x"}`).StatusCode)
+	require.Equal(t, http.StatusUnprocessableEntity, request(t, hc, http.MethodPut, path, `{"service_tier":"a\"b"}`).StatusCode)
+}
+
 func TestFilePathsStayInWorkdir(t *testing.T) {
 	workdir := filepath.Join(t.TempDir(), "w")
 	hc := serve(t, blockingHarness{}, t.TempDir(), "secret")
@@ -261,6 +269,55 @@ func TestLateAbortKeepsCompletedTurn(t *testing.T) {
 	defer sess.mu.Unlock()
 	require.Len(t, sess.events, 1)
 	require.Equal(t, agentapi.EventTurnEnd, sess.events[0].Kind)
+}
+
+func TestHistoryKeepsOnlyFinalAnswer(t *testing.T) {
+	part := func(text string) agentapi.Event { return agentapi.Event{Kind: agentapi.EventMessagePart, Text: text} }
+	tool := agentapi.Event{Kind: agentapi.EventToolCall, Tool: "read"}
+	result := agentapi.Event{Kind: agentapi.EventToolResult, Text: "ok"}
+	thinking := agentapi.Event{Kind: agentapi.EventThinking, Text: "hmm"}
+	end := agentapi.Event{Kind: agentapi.EventTurnEnd}
+	for name, tc := range map[string]struct {
+		events []agentapi.Event
+		want   string
+	}{
+		"text after the last tool call replaces earlier text": {
+			[]agentapi.Event{part("I'll look"), tool, result, part("final"), thinking, part("answer"), end}, "final\nanswer"},
+		"a turn ending on a tool call keeps the text before it": {
+			[]agentapi.Event{part("the reply"), tool, result, end}, "the reply"},
+		"turn_end text wins": {
+			[]agentapi.Event{part("I'll look"), tool, part("final"), {Kind: agentapi.EventTurnEnd, Text: "result"}}, "result"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := funcHarness(func(_ context.Context, _ Turn, emit func(agentapi.Event)) (string, error) {
+				for _, e := range tc.events {
+					emit(e)
+				}
+				return "", nil
+			})
+			srv, err := New(h, t.TempDir(), "secret", slog.New(slog.DiscardHandler))
+			require.NoError(t, err)
+			t.Cleanup(srv.Shutdown)
+			hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
+			id := newSession(t, hc, "/w")
+
+			require.Equal(t, http.StatusAccepted, request(t, hc, http.MethodPost, "/v1/sessions/"+id+"/prompt", `{"text":"x"}`).StatusCode)
+			waitIdle(t, hc, id)
+
+			sess := srv.sessions[id]
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			require.Equal(t, "assistant", sess.messages[len(sess.messages)-1].Role)
+			require.Equal(t, tc.want, sess.messages[len(sess.messages)-1].Text)
+			// The published and persisted turn_end carries the same answer.
+			last := sess.events[len(sess.events)-1]
+			require.Equal(t, agentapi.EventTurnEnd, last.Kind)
+			require.Equal(t, tc.want, last.Text)
+			var persisted []agentapi.Event
+			require.NoError(t, readJSONL(filepath.Join(sess.dir, "events.jsonl"), &persisted))
+			require.Equal(t, tc.want, persisted[len(persisted)-1].Text)
+		})
+	}
 }
 
 func TestOversizedPromptIs413(t *testing.T) {

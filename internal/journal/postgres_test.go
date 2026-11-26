@@ -333,6 +333,32 @@ func TestPostgresStaleActorsAndDeleteActorActivity(t *testing.T) {
 	require.Empty(t, stale)
 }
 
+func TestPostgresRunUsageAndTurnCompleted(t *testing.T) {
+	testRunUsageAndTurnCompletedRoundTrip(t, newTestPostgresStore(t, postgresTestURL(t)))
+}
+
+func TestPostgresPruneRuns(t *testing.T) {
+	testPruneRuns(t, newTestPostgresStore(t, postgresTestURL(t)))
+}
+
+func TestPostgresAddsColumnsMissingFromOlderJournal(t *testing.T) {
+	url := postgresTestURL(t)
+	ctx := context.Background()
+	s := newTestPostgresStore(t, url)
+	require.NoError(t, s.CreateRun(ctx, mkRun("pg-run-old", "done")))
+	_, err := s.db.ExecContext(ctx, `ALTER TABLE runs DROP COLUMN usage, DROP COLUMN turn_completed, DROP COLUMN usage_reported`)
+	require.NoError(t, err)
+
+	reopened, err := NewPostgres(ctx, url, "test-"+uniquePostgresInstanceID())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	got, err := reopened.Run(ctx, "pg-run-old")
+	require.NoError(t, err)
+	require.Nil(t, got.Usage)
+	require.False(t, got.TurnCompleted)
+	require.False(t, got.UsageReported)
+}
+
 func TestPostgresConcurrentSameRowUpdates(t *testing.T) {
 	url := postgresTestURL(t)
 	ctx := context.Background()

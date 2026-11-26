@@ -22,8 +22,9 @@ func quickCreateTask() multicaclient.Task {
 		RunID:             "run-qc",
 		WorkspaceID:       "ws-1",
 		AgentID:           "agent-1",
+		RuntimeID:         "rt-test",
 		QuickCreatePrompt: "login button is broken",
-		RepoURL:           "https://github.com/acme/repo.git",
+		Repos:             []multicaclient.Repo{{URL: "https://github.com/acme/repo.git", Name: "repo"}},
 		AuthToken:         "mat_supersecret",
 	}
 }
@@ -35,7 +36,7 @@ func TestHandleTask_QuickCreate(t *testing.T) {
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	task := quickCreateTask()
-	h.prov.sess.events = []provider.Event{msg("1", "Created MUL-9: Fix the login button"), turnEnd("2")}
+	h.prov.sess.events = []provider.Event{msg("1", "Created MUL-9: Fix the login button"), turnEndText("2", "Created MUL-9: Fix the login button")}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
@@ -89,19 +90,23 @@ func TestReconcile_FinalizingQuickCreateCompletes(t *testing.T) {
 	require.Equal(t, statusDone, got.Status)
 }
 
-// A re-delivered quick-create task never resumes the prior run's task state.
-func TestEnsureTask_QuickCreateAlwaysFresh(t *testing.T) {
-	h := newHarness(t, testConfig())
-	sub := newRecAX()
-	orch := h.orchestrator(sub)
-	task := quickCreateTask()
-	prior := task
-	prior.RunID = "run-qc-0"
-	fp, _, _ := h.runFingerprintFor(t, orch, "default", prior)
-	seedRun(t, h, prior, fp, "sess-qc-old")
-	seedTask(t, sub, h.cfg, taskName(prior))
+// A re-delivered quick-create or autopilot task never resumes the prior run's
+// task state.
+func TestEnsureTask_PerRunKindsAlwaysFresh(t *testing.T) {
+	for _, task := range []multicaclient.Task{quickCreateTask(), autopilotTask()} {
+		t.Run(task.Kind, func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			prior := task
+			prior.RunID += "-0"
+			fp, _, _ := h.runFingerprintFor(t, orch, "default", prior)
+			seedRun(t, h, prior, fp, "sess-old")
+			seedTask(t, sub, h.cfg, taskName(prior))
 
-	require.NoError(t, orch.HandleTask(context.Background(), task))
-	require.Equal(t, append(slices.Clone(recreateCalls), "SuspendTask"), sub.callSnapshot(),
-		"quick-create tasks are recreated even with a matching fingerprint")
+			require.NoError(t, orch.HandleTask(context.Background(), task))
+			require.Equal(t, append(slices.Clone(recreateCalls), "SuspendTask"), sub.callSnapshot(),
+				"per-run tasks are recreated even with a matching fingerprint")
+		})
+	}
 }

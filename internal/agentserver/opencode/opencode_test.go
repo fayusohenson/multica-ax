@@ -484,6 +484,67 @@ func TestEventsReasoningEnded(t *testing.T) {
 	require.Equal(t, "let me think", events[0].Text)
 }
 
+func TestEventsSumUsagePerModel(t *testing.T) {
+	sonnet := map[string]any{"providerID": "anthropic", "id": "claude-sonnet-4-5"}
+	haiku := map[string]any{"providerID": "anthropic", "id": "claude-haiku-4-5"}
+	tokens := func(input, output, reasoning, read, write int) map[string]any {
+		return map[string]any{"input": input, "output": output, "reasoning": reasoning, "cache": map[string]any{"read": read, "write": write}}
+	}
+	usageEvents := []string{
+		sseEvent(1, eventStepStarted, fixtureSessionID, map[string]any{"assistantMessageID": "msg_2", "agent": "build", "model": sonnet, "started": 1760000000001}),
+		sseEvent(2, eventTextEnded, fixtureSessionID, map[string]any{"assistantMessageID": "msg_2", "ordinal": 0, "text": "looking"}),
+		sseEvent(3, eventStepEnded, fixtureSessionID, map[string]any{"assistantMessageID": "msg_2", "finish": "tool-calls", "cost": 0.0123, "tokens": tokens(1500, 200, 50, 8000, 1200)}),
+		sseEvent(4, eventStepStarted, fixtureSessionID, map[string]any{"assistantMessageID": "msg_3", "agent": "build", "model": sonnet, "started": 1760000000004}),
+		sseEvent(5, eventStepFailed, fixtureSessionID, map[string]any{
+			"assistantMessageID": "msg_3", "error": map[string]any{"type": "APIError", "message": "overloaded"},
+			"cost": 0.0011, "tokens": tokens(300, 0, 0, 9200, 0),
+		}),
+		sseEvent(6, eventStepStarted, fixtureSessionID, map[string]any{"assistantMessageID": "msg_4", "agent": "build", "model": sonnet, "started": 1760000000006}),
+		sseEvent(7, eventStepFailed, fixtureSessionID, map[string]any{
+			"assistantMessageID": "msg_4", "error": map[string]any{"type": "APIError", "message": "reset before usage"},
+		}),
+		sseEvent(8, eventCompactionEnded, fixtureSessionID, map[string]any{"reason": "auto", "model": haiku, "text": "summary", "cost": 0.002, "tokens": tokens(12000, 400, 0, 0, 0)}),
+		sseEvent(9, eventStepEnded, "ses_other", map[string]any{"assistantMessageID": "msg_9", "finish": "stop", "cost": 1, "tokens": tokens(1, 1, 1, 1, 1)}),
+		sseEvent(10, eventStepEnded, fixtureSessionID, map[string]any{"assistantMessageID": "msg_5", "cost": "not a number"}),
+	}
+	want := []agentapi.Usage{
+		{Model: "anthropic/claude-sonnet-4-5", InputTokens: 1800, OutputTokens: 250, CacheReadTokens: 17200, CacheWriteTokens: 1200, CostUSDTicks: 134_000_000},
+		{Model: "anthropic/claude-haiku-4-5", InputTokens: 12000, OutputTokens: 400, CostUSDTicks: 20_000_000},
+	}
+	tests := []struct {
+		name     string
+		terminal string
+		kind     agentapi.EventKind
+	}{
+		{"succeeded", sseEvent(11, eventExecutionSucceeded, fixtureSessionID, nil), agentapi.EventTurnEnd},
+		{"failed", sseEvent(11, eventExecutionFailed, fixtureSessionID, map[string]any{"error": map[string]any{"type": "APIError", "message": "overloaded"}}), agentapi.EventError},
+		{"interrupted", sseEvent(11, eventExecutionInterrupted, fixtureSessionID, map[string]any{"reason": "user"}), agentapi.EventError},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.busEvents = append(append([]string(nil), usageEvents...), tc.terminal)
+			events := collect(t, mustEvents(t, startSession(t, f)))
+			require.Equal(t, []int64{2, 11}, eventSeqs(events), "usage events map to nothing themselves; a malformed one is skipped")
+			require.Nil(t, events[0].Usage)
+			require.Equal(t, tc.kind, events[1].Kind)
+			require.Equal(t, want, events[1].Usage)
+		})
+	}
+}
+
+func TestEventsTerminalUsageIsACopy(t *testing.T) {
+	out := make(chan agentapi.Event, 1)
+	r := &eventReader{sessionID: fixtureSessionID, out: out}
+	step := sseEvent(1, eventStepEnded, fixtureSessionID, map[string]any{
+		"assistantMessageID": "msg_1", "model": map[string]any{"providerID": "p", "id": "m"}, "tokens": map[string]any{"input": 10},
+	})
+	require.True(t, r.dispatch(t.Context(), step))
+	require.True(t, r.dispatch(t.Context(), sseEvent(2, eventExecutionSucceeded, fixtureSessionID, nil)))
+	require.True(t, r.dispatch(t.Context(), step))
+	require.Equal(t, []agentapi.Usage{{Model: "p/m", InputTokens: 10}}, (<-out).Usage)
+}
+
 func TestEventsHTTPError(t *testing.T) {
 	f := newFixture(t)
 	f.busStatus = http.StatusServiceUnavailable
@@ -715,7 +776,7 @@ func mergeData(sessionID string, data map[string]any) map[string]any {
 
 func TestMapEventUnknownTypes(t *testing.T) {
 	for _, eventType := range []string{
-		"session.step.started",
+		eventStepStarted,
 		"session.retry.scheduled",
 		"session.text.delta",
 	} {

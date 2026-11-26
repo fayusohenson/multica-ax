@@ -166,7 +166,7 @@ func TestRouterPartitionMidRunCompletes(t *testing.T) {
 	})
 	task := rf.task
 	task.TriggerCommentContent = fixture.SlowMarker
-	if err := rf.multica.StartTask(ctx, task); err != nil {
+	if err := rf.multica.StartTask(ctx, &task); err != nil {
 		t.Fatalf("StartTask: %v", err)
 	}
 	done := make(chan error, 1)
@@ -227,7 +227,7 @@ func TestWorkerLossMidRunReportedOnce(t *testing.T) {
 
 	task := rf.task
 	task.TriggerCommentContent = fixture.SlowMarker
-	if err := rf.multica.StartTask(ctx, task); err != nil {
+	if err := rf.multica.StartTask(ctx, &task); err != nil {
 		t.Fatalf("StartTask: %v", err)
 	}
 	done := make(chan error, 1)

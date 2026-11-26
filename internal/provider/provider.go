@@ -18,6 +18,9 @@ type RunConfig = agentapi.RunConfig
 // MCPServer is one MCP server in a RunConfig.
 type MCPServer = agentapi.MCPServer
 
+// Usage is the token usage of one model during a turn.
+type Usage = agentapi.Usage
+
 // ErrSessionClosed is returned by every Session method after Close.
 var ErrSessionClosed = errors.New("provider: session is closed")
 
@@ -74,6 +77,9 @@ type Event struct {
 	CallID string
 	// Input is the decoded tool input for EventToolCall.
 	Input any
+	// Usage lists per-model token usage on a terminal event, when the
+	// harness reports it.
+	Usage []Usage
 }
 
 // FileRef is one file a tool produced.

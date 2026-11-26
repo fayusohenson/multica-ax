@@ -24,11 +24,7 @@ func setupConfig() config.Config {
 			"beta":  {Model: "model-b", ModelProvider: "openai", GitHosts: []string{"github.com"}},
 			"gamma": {Model: "model-c", GitHosts: []string{"github.com"}},
 		},
-		DefaultProfile: "alpha",
-		Bindings: map[string]config.Binding{
-			"agent-b": {Profile: "gamma"},
-			"agent-a": {Profile: "alpha"},
-		},
+		Bindings: map[string]config.Binding{},
 	}
 	cfg.Multica.ServerURL = "https://multica.example.com"
 	cfg.Multica.WorkspaceID = "ws-1"
@@ -136,17 +132,23 @@ func (f *fakePolicy) EnsureAllowed(_ context.Context, atespace, namespace string
 
 type fakeMultica struct {
 	registered  []multicaclient.RegisterRequest
+	native      []multicaclient.NativeRuntime
 	readable    int
 	registerErr error
 	readableErr error
 }
 
-func (f *fakeMultica) Register(_ context.Context, req multicaclient.RegisterRequest) (string, error) {
+func (f *fakeMultica) RegisterNative(_ context.Context, req multicaclient.RegisterRequest, runtimes []multicaclient.NativeRuntime) ([]multicaclient.RegisteredRuntime, error) {
 	f.registered = append(f.registered, req)
 	if f.registerErr != nil {
-		return "", f.registerErr
+		return nil, f.registerErr
 	}
-	return "rt-1", nil
+	f.native = append(f.native, runtimes...)
+	var out []multicaclient.RegisteredRuntime
+	for _, n := range runtimes {
+		out = append(out, multicaclient.RegisteredRuntime{ID: "rt-" + n.Profile, Profile: n.Profile, Provider: n.Provider})
+	}
+	return out, nil
 }
 
 func (f *fakeMultica) WorkspaceReadable(context.Context) error {
@@ -274,12 +276,8 @@ func TestProvisionCreatesPlaceholdersPolicyAndRegisters(t *testing.T) {
 
 	require.Equal(t, []multicaclient.RegisterRequest{{WorkspaceID: "ws-1", DeviceName: "Bridge"}}, f.mc.registered)
 	require.Zero(t, f.mc.readable)
-	require.Equal(t, "rt-1", report.RuntimeID)
+	require.Len(t, report.Runtimes, 3)
 	require.True(t, report.WorkspaceOK)
-	require.Equal(t, []string{
-		"multica agent update agent-a --runtime-id rt-1",
-		"multica agent update agent-b --runtime-id rt-1",
-	}, report.AgentUpdateLines)
 	require.Contains(t, warnings(report), "placeholder")
 	require.Contains(t, warnings(report), "restart deployment")
 }
@@ -294,7 +292,7 @@ func TestProvisionAlreadyProvisioned(t *testing.T) {
 	require.Equal(t, NamespacePolicyStatus{Granted: true, Action: "granted"}, report.NamespacePolicy)
 	require.Empty(t, f.policy.ensured, "an existing grant is not rewritten")
 	require.Empty(t, report.Warnings)
-	require.Equal(t, "rt-1", report.RuntimeID)
+	require.Len(t, report.Runtimes, 3)
 }
 
 func TestProvisionDryRunPerformsZeroWrites(t *testing.T) {
@@ -315,7 +313,7 @@ func TestProvisionDryRunPerformsZeroWrites(t *testing.T) {
 	require.Equal(t, NamespacePolicyStatus{Granted: true, Action: "granted"}, report.NamespacePolicy)
 	require.True(t, report.AXOK)
 	require.True(t, report.WorkspaceOK)
-	require.Empty(t, report.RuntimeID)
+	require.Empty(t, report.Runtimes)
 	require.Empty(t, report.AgentUpdateLines)
 }
 
@@ -377,7 +375,7 @@ func TestProvisionHardFailures(t *testing.T) {
 			require.ErrorContains(t, err, tc.want)
 			require.Len(t, report.Secrets, 6, "the report is populated even on failure")
 			require.Empty(t, f.mc.registered, "a runtime is never registered after a hard failure")
-			require.Empty(t, report.RuntimeID)
+			require.Empty(t, report.Runtimes)
 			if !tc.dryRun {
 				require.Contains(t, warnings(report), "registration skipped")
 			}
@@ -392,7 +390,7 @@ func TestProvisionRegisterFailure(t *testing.T) {
 
 	report, err := f.provision(t, cfg, false)
 	require.ErrorContains(t, err, "register runtime: unauthorized")
-	require.Empty(t, report.RuntimeID)
+	require.Empty(t, report.Runtimes)
 	require.False(t, report.WorkspaceOK)
 }
 
@@ -492,7 +490,7 @@ func TestProvisionPlaceholderDoesNotClobberConcurrentCredential(t *testing.T) {
 
 func TestProvisionAgentAndMCPCredentials(t *testing.T) {
 	cfg := setupConfig()
-	cfg.Bindings["agent-a"] = config.Binding{Profile: "alpha", Credentials: []config.HostCredential{
+	cfg.Bindings["agent-a"] = config.Binding{Credentials: []config.HostCredential{
 		{Host: " API.Example.com "},
 		{Host: "other.example.com", SecretName: "agent-other", SecretKey: "key"},
 	}}
@@ -527,11 +525,27 @@ func TestCheckUnknownModelProviderIsHardError(t *testing.T) {
 	require.ErrorContains(t, err, `profile "gamma": model provider "unknownvendor" has no known host`)
 }
 
-func TestProvisionRegistrationPlaceholderWithoutBindings(t *testing.T) {
+// Each profile registers its own runtime, and the report lists the command
+// binding an agent to each.
+func TestProvisionRegistersRuntimePerProfile(t *testing.T) {
 	cfg := setupConfig()
-	cfg.Bindings = nil
+	cfg.Profiles["delta"] = config.Profile{Model: "model-d", Harness: config.HarnessCodex, GitHosts: []string{}}
+	f := newFixture("pw")
 
-	report, err := newFixture("pw").provision(t, cfg, false)
+	report, err := f.provision(t, cfg, false)
 	require.NoError(t, err)
-	require.Equal(t, []string{"multica agent update <agent-id> --runtime-id rt-1"}, report.AgentUpdateLines)
+	require.Equal(t, []multicaclient.RegisteredRuntime{
+		{ID: "rt-alpha", Profile: "alpha", Provider: "opencode"},
+		{ID: "rt-beta", Profile: "beta", Provider: "opencode"},
+		{ID: "rt-delta", Profile: "delta", Provider: "codex"},
+		{ID: "rt-gamma", Profile: "gamma", Provider: "opencode"},
+	}, report.Runtimes)
+	require.Equal(t, "Codex (AX, delta)", f.mc.native[2].Name)
+	require.Equal(t, []string{
+		"bind agents in Multica to the runtime of their profile:",
+		"  profile alpha: multica agent update <agent-id> --runtime-id rt-alpha",
+		"  profile beta: multica agent update <agent-id> --runtime-id rt-beta",
+		"  profile delta: multica agent update <agent-id> --runtime-id rt-delta",
+		"  profile gamma: multica agent update <agent-id> --runtime-id rt-gamma",
+	}, report.AgentUpdateLines)
 }

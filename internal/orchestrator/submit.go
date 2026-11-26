@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"errors"
 	"fmt"
 	"time"
 
@@ -21,10 +22,28 @@ var newPendingID = func() (string, error) {
 	return id.String(), nil
 }
 
+// errSubmitUnconfirmed reports a follow-up submission history never
+// confirmed; the agent may still have received it.
+var errSubmitUnconfirmed = errors.New("orchestrator: submission unconfirmed")
+
 // submitTurn submits the prompt with at-most-once semantics: the pending
 // submission is journaled before the send, and an ambiguous send failure is
 // resolved by searching session history, never by resending.
 func (o *Orchestrator) submitTurn(ctx context.Context, r *journal.Run, sess provider.Session, prompt string) error {
+	return o.submit(ctx, r, sess, prompt, o.expireSubmit)
+}
+
+// submitSupplementTurn is submitTurn for a follow-up turn: an unconfirmed
+// submission returns errSubmitUnconfirmed without failing the run, whose
+// completed turn still finalizes.
+func (o *Orchestrator) submitSupplementTurn(ctx context.Context, r *journal.Run, sess provider.Session, prompt string) error {
+	return o.submit(ctx, r, sess, prompt, expireUnconfirmed)
+}
+
+// expireUnconfirmed leaves the run as it is and returns errSubmitUnconfirmed.
+func expireUnconfirmed(context.Context, *journal.Run) error { return errSubmitUnconfirmed }
+
+func (o *Orchestrator) submit(ctx context.Context, r *journal.Run, sess provider.Session, prompt string, expire func(context.Context, *journal.Run) error) error {
 	pendingID, err := newPendingID()
 	if err != nil {
 		return fmt.Errorf("orchestrator: generate pending id: %w", err)
@@ -53,7 +72,7 @@ func (o *Orchestrator) submitTurn(ctx context.Context, r *journal.Run, sess prov
 	}
 	// Best effort: history recovery can still succeed without it.
 	_ = o.recordProviderMsgID(ctx, r, providerMsgID)
-	return o.recoverSubmit(ctx, r, sess, *pending, providerMsgID, o.submitWindow)
+	return o.recoverSubmit(ctx, r, sess, *pending, providerMsgID, o.submitWindow, expire)
 }
 
 // recordProviderMsgID stores the provider's message ID on the pending marker
@@ -96,8 +115,8 @@ func (o *Orchestrator) markStreaming(ctx context.Context, r *journal.Run, provid
 }
 
 // recoverSubmit polls session history for an ambiguous submission until the
-// attempt budget or window is exhausted, then fails the run.
-func (o *Orchestrator) recoverSubmit(ctx context.Context, r *journal.Run, sess provider.Session, pending journal.PendingSubmit, providerMsgID string, window time.Duration) error {
+// attempt budget or window is exhausted, then calls expire.
+func (o *Orchestrator) recoverSubmit(ctx context.Context, r *journal.Run, sess provider.Session, pending journal.PendingSubmit, providerMsgID string, window time.Duration, expire func(context.Context, *journal.Run) error) error {
 	start := time.Now()
 	for i := range max(o.submitAttempts, 1) {
 		if i > 0 && !sleepCtx(ctx, o.submitInterval) {
@@ -114,7 +133,7 @@ func (o *Orchestrator) recoverSubmit(ctx context.Context, r *journal.Run, sess p
 			break
 		}
 	}
-	return o.expireSubmit(ctx, r)
+	return expire(ctx, r)
 }
 
 // submitClockSkew bounds how far the agent server's clock may lag the

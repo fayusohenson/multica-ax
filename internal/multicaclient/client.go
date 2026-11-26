@@ -2,6 +2,7 @@ package multicaclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,10 +12,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/version"
@@ -27,15 +32,31 @@ const (
 	maxDrainBytes = 1 << 20
 )
 
+// heartbeatTimeout bounds each runtime's heartbeat, well under
+// HeartbeatInterval, so one stalled call cannot delay the others past the
+// server's stale threshold.
+var heartbeatTimeout = 10 * time.Second
+
+// clientCapabilities are sent as X-Client-Capabilities on every request: the
+// claim shapes (coalesced comments, skill refs, quick-create source context,
+// doc discussions, joined wakeups) the bridge understands.
+const clientCapabilities = "coalesced-comments-v1,skill-bundles-v1,source_context_quick_create_v1,doc-comment-v1,joined-wakeups-v1"
+
 type client struct {
 	base     string
 	token    string
 	wsID     string
 	name     string
-	provider string
 	hc       *http.Client
+	wsDialer *websocket.Dialer
 
-	runtimeID string
+	// runtimes are the registered runtimes, sorted by profile.
+	runtimes []RegisteredRuntime
+
+	// wake carries task_available hints to ClaimLoop; wakeUp reports
+	// whether the wake socket is connected.
+	wake   chan struct{}
+	wakeUp atomic.Bool
 }
 
 // newHTTPClient returns a client that bounds every transport phase but sets
@@ -75,8 +96,9 @@ func New(cfg config.Config, hc *http.Client) Client {
 		token:    cfg.Multica.Token,
 		wsID:     cfg.Multica.WorkspaceID,
 		name:     cfg.Multica.BridgeName,
-		provider: cfg.Multica.Provider,
 		hc:       hc,
+		wsDialer: newWakeDialer(),
+		wake:     make(chan struct{}, 1),
 	}
 }
 
@@ -104,6 +126,11 @@ func IsNotFound(err error) bool {
 	return apiStatus(err) == http.StatusNotFound
 }
 
+// IsConflict reports whether err is an HTTP 409.
+func IsConflict(err error) bool {
+	return apiStatus(err) == http.StatusConflict
+}
+
 // IsAccessLost reports whether err is an HTTP 401, 403 or 404: the runtime's
 // credential or task is gone.
 func IsAccessLost(err error) bool {
@@ -126,6 +153,7 @@ func (c *client) newRequest(ctx context.Context, method, path, token string, bod
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Client-Capabilities", clientCapabilities)
 	if c.wsID != "" {
 		req.Header.Set("X-Workspace-ID", c.wsID)
 	}
@@ -207,11 +235,23 @@ func issuePath(task Task) string {
 	return "/api/issues/" + url.PathEscape(task.IssueID)
 }
 
-func (c *client) Register(ctx context.Context, req RegisterRequest) (string, error) {
-	daemonID := req.DaemonID
-	if daemonID == "" {
-		daemonID = DaemonID(req.WorkspaceID, c.name)
+// RegisterNative registers each runtime under its own daemon ID, since
+// Multica keys runtime rows on (workspace, daemon, provider).
+func (c *client) RegisterNative(ctx context.Context, req RegisterRequest, runtimes []NativeRuntime) ([]RegisteredRuntime, error) {
+	out := make([]RegisteredRuntime, 0, len(runtimes))
+	for _, n := range runtimes {
+		id, err := c.register(ctx, req, NativeDaemonID(req.WorkspaceID, c.name, n.Profile), n.Name, n.Provider)
+		if err != nil {
+			return nil, fmt.Errorf("multica: register runtime of profile %q: %w", n.Profile, err)
+		}
+		out = append(out, RegisteredRuntime{ID: id, Profile: n.Profile, Provider: n.Provider})
 	}
+	c.runtimes = out
+	return out, nil
+}
+
+// register registers one cloud runtime and returns its ID.
+func (c *client) register(ctx context.Context, req RegisterRequest, daemonID, name, provider string) (string, error) {
 	body := map[string]any{
 		"workspace_id": req.WorkspaceID,
 		"daemon_id":    daemonID,
@@ -220,8 +260,8 @@ func (c *client) Register(ctx context.Context, req RegisterRequest) (string, err
 		// the cli_version Multica's feature gates must see.
 		"cli_version": version.MulticaCLI,
 		"runtimes": []map[string]string{{
-			"name":         c.name,
-			"type":         c.provider,
+			"name":         name,
+			"type":         provider,
 			"status":       "online",
 			"runtime_mode": "cloud",
 		}},
@@ -235,18 +275,17 @@ func (c *client) Register(ctx context.Context, req RegisterRequest) (string, err
 	if err := c.do(ctx, http.MethodPost, "/api/daemon/register", "", body, &out); err != nil {
 		return "", err
 	}
-	if len(out.Runtimes) != 1 || out.Runtimes[0].ID == "" || out.Runtimes[0].Provider != c.provider {
+	if len(out.Runtimes) != 1 || out.Runtimes[0].ID == "" || out.Runtimes[0].Provider != provider {
 		return "", errors.New("multica: invalid runtime registration response")
 	}
-	c.runtimeID = out.Runtimes[0].ID
-	return c.runtimeID, nil
+	return out.Runtimes[0].ID, nil
 }
 
-// claim performs one claim poll. It returns (nil, nil) for an empty poll and
-// the parsed task alongside an errClaimRejected error.
-func (c *client) claim(ctx context.Context) (*Task, error) {
+// claim performs one claim poll for runtimeID. It returns (nil, nil) for an
+// empty poll and the parsed task alongside an errClaimRejected error.
+func (c *client) claim(ctx context.Context, runtimeID string) (*Task, error) {
 	var raw json.RawMessage
-	if err := c.do(ctx, http.MethodPost, "/api/daemon/runtimes/"+url.PathEscape(c.runtimeID)+"/tasks/claim", "", map[string]any{}, &raw); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/daemon/runtimes/"+url.PathEscape(runtimeID)+"/tasks/claim", "", map[string]any{}, &raw); err != nil {
 		return nil, err
 	}
 	t, err := parseClaim(raw)
@@ -259,12 +298,16 @@ func (c *client) claim(ctx context.Context) (*Task, error) {
 	if t.TaskID == "" {
 		return nil, nil
 	}
+	// Profile resolution keys on the claim's runtime.
+	if t.RuntimeID == "" {
+		t.RuntimeID = runtimeID
+	}
 	return &t, c.validateClaimIdentity(t)
 }
 
 // validateClaimIdentity rejects a task routed to another runtime or workspace.
 func (c *client) validateClaimIdentity(t Task) error {
-	if t.RuntimeID != "" && c.runtimeID != "" && t.RuntimeID != c.runtimeID {
+	if t.RuntimeID != "" && len(c.runtimes) > 0 && !slices.ContainsFunc(c.runtimes, func(r RegisteredRuntime) bool { return r.ID == t.RuntimeID }) {
 		return fmt.Errorf("%w: runtime mismatch", errClaimRejected)
 	}
 	if t.WorkspaceID != "" && c.wsID != "" && t.WorkspaceID != c.wsID {
@@ -273,39 +316,58 @@ func (c *client) validateClaimIdentity(t Task) error {
 	return nil
 }
 
-// ClaimLoop backs off exponentially only on claim errors; every successful
-// round-trip (empty poll, rejected claim, task) resets the backoff.
+// ClaimLoop polls each registered runtime once per round. It backs off
+// exponentially only on rounds whose claims all failed or came back empty;
+// a round with a claimed task polls again at once.
 func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context, task Task) error) error {
+	if len(c.runtimes) == 0 {
+		return errors.New("multica: not registered")
+	}
 	errBackoff := claimBackoff
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		task, err := c.claim(ctx)
-		wait := pollInterval
-		switch {
-		case errors.Is(err, errClaimRejected):
-			// Fail it so it is not stranded in dispatched.
-			if task.TaskID != "" {
-				_ = c.FailTask(ctx, *task, err.Error())
-			}
-			errBackoff = claimBackoff
-		case err != nil:
-			if IsAccessLost(err) {
+		var claimed, rejected, failed bool
+		for _, rt := range c.runtimes {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			wait = errBackoff
+			task, err := c.claim(ctx, rt.ID)
+			switch {
+			case errors.Is(err, errClaimRejected):
+				// Fail it so it is not stranded in dispatched.
+				if task.TaskID != "" {
+					_ = c.FailTask(ctx, *task, err.Error())
+				}
+				rejected = true
+			case err != nil:
+				// A 404 means the runtime row was deleted; exiting lets the
+				// restart register every runtime again.
+				if IsAccessLost(err) {
+					return fmt.Errorf("claim for runtime %s (profile %s): %w", rt.ID, rt.Profile, err)
+				}
+				failed = true
+			case task != nil:
+				claimed = true
+				if err := c.runTask(ctx, *task, handle); err != nil {
+					return err
+				}
+			}
+		}
+		wait, sleep := pollInterval, c.waitPoll
+		switch {
+		case claimed:
+			errBackoff = claimBackoff
+			continue
+		case failed:
+			wait, sleep = errBackoff, sleepCtx
 			errBackoff = min(errBackoff*2, maxBackoff)
-		case task == nil:
+		case rejected:
+			// More claims may be queued, so skip the wake socket's stretched poll.
+			sleep = sleepCtx
 			errBackoff = claimBackoff
 		default:
 			errBackoff = claimBackoff
-			if err := c.runTask(ctx, *task, handle); err != nil {
-				return err
-			}
-			continue
 		}
-		if !sleepCtx(ctx, wait) {
+		if !sleep(ctx, wait) {
 			return ctx.Err()
 		}
 	}
@@ -314,10 +376,10 @@ func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context,
 // runTask acknowledges a claimed task and runs handle. It returns an error
 // only when runtime access is lost.
 func (c *client) runTask(ctx context.Context, task Task, handle func(ctx context.Context, task Task) error) error {
-	if err := c.StartTask(ctx, task); err != nil {
+	if err := c.StartTask(ctx, &task); err != nil {
 		switch {
-		case IsNotFound(err):
-			// The task is already gone.
+		case IsNotFound(err), IsConflict(err):
+			// The task is already gone, or another claim of it won.
 		case IsAccessLost(err):
 			return err
 		default:
@@ -343,8 +405,26 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (c *client) StartTask(ctx context.Context, task Task) error {
-	return c.taskDo(ctx, task, "/start", map[string]any{})
+// StartTask echoes the claim's runtime and dispatch time when it has one,
+// which makes the start replay-safe and a stale claim a 409. Issue and chat
+// runs offer the supplement capability; only the response commits it.
+func (c *client) StartTask(ctx context.Context, task *Task) error {
+	body := map[string]any{}
+	if task.DispatchedAt != "" {
+		body["runtime_id"] = cmp.Or(task.RuntimeID, c.RuntimeID())
+		body["dispatched_at"] = task.DispatchedAt
+	}
+	if task.Kind == KindIssue || task.Kind == KindChat {
+		body["capabilities"] = []string{supplementCapability}
+	}
+	var out struct {
+		SupplementCapability string `json:"supplement_capability"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/daemon/tasks/"+url.PathEscape(task.TaskID)+"/start", "", body, &out); err != nil {
+		return err
+	}
+	task.SupplementCapable = out.SupplementCapability == supplementCapability
+	return nil
 }
 
 // TaskStatus returns the task's status; a deleted task surfaces as a 404
@@ -571,20 +651,56 @@ type HeartbeatAck struct {
 	PendingModelList *struct {
 		ID string `json:"id"`
 	} `json:"pending_model_list"`
-	// RuntimeGone reports that the server has deleted the runtime.
-	RuntimeGone bool `json:"runtime_gone"`
 }
 
-func (c *client) Heartbeat(ctx context.Context) (HeartbeatAck, error) {
-	if c.runtimeID == "" {
-		return HeartbeatAck{}, errors.New("multica: not registered")
+// RuntimeHeartbeat is one runtime's heartbeat result; Err is a 404 APIError
+// once the server deleted that runtime.
+type RuntimeHeartbeat struct {
+	RuntimeID string
+	Ack       HeartbeatAck
+	Err       error
+}
+
+func (c *client) Heartbeat(ctx context.Context) ([]RuntimeHeartbeat, error) {
+	if len(c.runtimes) == 0 {
+		return nil, errors.New("multica: not registered")
 	}
-	var ack HeartbeatAck
-	err := c.do(ctx, http.MethodPost, "/api/daemon/heartbeat", "", map[string]any{"runtime_id": c.runtimeID}, &ack)
-	return ack, err
+	beats := make([]RuntimeHeartbeat, 0, len(c.runtimes))
+	for _, rt := range c.runtimes {
+		b := RuntimeHeartbeat{RuntimeID: rt.ID}
+		hctx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
+		b.Err = c.do(hctx, http.MethodPost, "/api/daemon/heartbeat", "", map[string]any{"runtime_id": rt.ID}, &b.Ack)
+		cancel()
+		beats = append(beats, b)
+	}
+	return beats, nil
 }
 
-func (c *client) RuntimeID() string { return c.runtimeID }
+// Deregister marks the runtimes offline right away instead of after the
+// server's heartbeat timeout.
+func (c *client) Deregister(ctx context.Context) error {
+	if len(c.runtimes) == 0 {
+		return errors.New("multica: not registered")
+	}
+	return c.do(ctx, http.MethodPost, "/api/daemon/deregister", "", map[string]any{"runtime_ids": c.runtimeIDs()}, nil)
+}
+
+func (c *client) RuntimeID() string {
+	if len(c.runtimes) == 0 {
+		return ""
+	}
+	return c.runtimes[0].ID
+}
+
+func (c *client) Runtimes() []RegisteredRuntime { return slices.Clone(c.runtimes) }
+
+func (c *client) runtimeIDs() []string {
+	ids := make([]string, len(c.runtimes))
+	for i, rt := range c.runtimes {
+		ids[i] = rt.ID
+	}
+	return ids
+}
 
 func (c *client) WorkspaceReadable(ctx context.Context) error {
 	return c.do(ctx, http.MethodGet, "/api/working-agents", "", nil, nil)

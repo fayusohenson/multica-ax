@@ -1,6 +1,6 @@
 # An OpenAI-compatible gateway with a custom auth header and a raw egress rule.
 apiVersion: multica-ax.dev/v1alpha1
-kind: MulticaProfile
+kind: MulticaAXProfile
 metadata:
   name: openai-gateway
   namespace: multica-system

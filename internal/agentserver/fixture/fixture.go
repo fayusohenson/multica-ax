@@ -3,7 +3,8 @@
 // EgressPrefix prompt, which makes one outbound request from inside the
 // sandbox so the suite can exercise the egress gateway, a prompt holding
 // ExitMarker, which exits the agent server mid-turn, and a prompt holding
-// SlowMarker, which streams progress for SlowTurn before answering. Configure records the
+// SlowMarker, which streams progress for SlowTurn before answering. An
+// answered turn ends with a turn_end carrying Usage. Configure records the
 // RunConfig at ConfigFile so the suite can assert what the bridge sent.
 package fixture
 
@@ -52,6 +53,16 @@ const (
 	maxBodyBytes      = 1 << 20
 	trustBundle       = "/run/ate/egress-trust-bundle/trust-bundle.pem"
 )
+
+// Usage is what every answered turn reports on its turn_end.
+var Usage = agentapi.Usage{
+	Model:            "fixture-model",
+	InputTokens:      1200,
+	OutputTokens:     80,
+	CacheReadTokens:  3400,
+	CacheWriteTokens: 560,
+	CostUSDTicks:     123_456_789,
+}
 
 // EgressRequest asks for one GET to URL with Header set to a placeholder.
 type EgressRequest struct {
@@ -128,6 +139,7 @@ func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi
 		text = string(encoded)
 	}
 	emit(agentapi.Event{Kind: agentapi.EventMessagePart, Text: text})
+	emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Usage: []agentapi.Usage{Usage}})
 	return "", nil
 }
 

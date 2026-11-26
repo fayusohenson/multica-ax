@@ -1,6 +1,6 @@
 apiVersion: v2
 name: multica-ax-operator
-description: "Operator for multica-ax workers: MulticaRuntime CRDs and controller"
+description: "Operator for multica-ax workers: MulticaAXBridge CRDs and controller"
 type: application
 version: 0.1.0
 appVersion: dev

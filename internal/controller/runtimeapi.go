@@ -16,11 +16,12 @@ import (
 type RegisteredRuntime struct {
 	ID         string `json:"id"`
 	DaemonID   string `json:"daemon_id"`
+	Provider   string `json:"provider"`
 	Visibility string `json:"visibility"`
 }
 
 // RuntimeAPI is the part of the Multica REST API the controller uses to find
-// and configure the runtime its worker registered.
+// and configure the runtimes its worker registered.
 type RuntimeAPI interface {
 	// OwnRuntimes lists the token owner's runtimes in a workspace.
 	OwnRuntimes(ctx context.Context, workspaceID string) ([]RegisteredRuntime, error)

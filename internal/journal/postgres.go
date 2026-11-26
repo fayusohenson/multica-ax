@@ -83,6 +83,9 @@ func NewPostgres(ctx context.Context, dsn, instanceID string) (_ *PostgresStore,
 	if err := checkSchemaVersion(version); err != nil {
 		return nil, err
 	}
+	if err := addMissingRunColumns(ctx, db, "ALTER TABLE runs ADD COLUMN IF NOT EXISTS "); err != nil {
+		return nil, err
+	}
 
 	// A dedicated connection holds the lock so pool churn cannot release it.
 	lockConn, err := db.Conn(ctx)
@@ -155,14 +158,14 @@ func (s *PostgresStore) Close() error {
 
 // CreateRun implements Store.
 func (s *PostgresStore) CreateRun(ctx context.Context, r Run) error {
-	pending, err := prepareRun(&r)
+	enc, err := prepareRun(&r)
 	if err != nil {
 		return err
 	}
 	if err := s.revalidateAdvisoryLock(ctx); err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, pgStmts.insert, runArgs(&r, pending)...); err != nil {
+	if _, err := s.db.ExecContext(ctx, pgStmts.insert, runArgs(&r, enc)...); err != nil {
 		return fmt.Errorf("journal: create run: %w", err)
 	}
 	return nil
@@ -196,6 +199,14 @@ func (s *PostgresStore) TouchActor(ctx context.Context, actorName string, at tim
 		return err
 	}
 	return touchActor(ctx, s.db, actorName, at, dollarPh)
+}
+
+// PruneRuns implements Store.
+func (s *PostgresStore) PruneRuns(ctx context.Context, before time.Time, terminal ...RunStatus) (int, error) {
+	if err := s.revalidateAdvisoryLock(ctx); err != nil {
+		return 0, err
+	}
+	return pruneRuns(ctx, s.db, dollarPh, before, terminal)
 }
 
 // DeleteActorActivity implements Store.

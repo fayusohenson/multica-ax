@@ -87,6 +87,9 @@ func NewSQLite(path string) (_ *SQLiteStore, err error) {
 	if err := checkSchemaVersion(version); err != nil {
 		return nil, err
 	}
+	if err := addMissingRunColumns(context.Background(), db, "ALTER TABLE runs ADD COLUMN "); err != nil {
+		return nil, err
+	}
 	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 		return nil, fmt.Errorf("journal: set schema version: %w", err)
 	}
@@ -189,11 +192,11 @@ func runInImmediateTx(ctx context.Context, db *sql.DB, op string, fn func(conn *
 
 // CreateRun implements Store.
 func (s *SQLiteStore) CreateRun(ctx context.Context, r Run) error {
-	pending, err := prepareRun(&r)
+	enc, err := prepareRun(&r)
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.ExecContext(ctx, sqliteStmts.insert, runArgs(&r, pending)...); err != nil {
+	if _, err := s.db.ExecContext(ctx, sqliteStmts.insert, runArgs(&r, enc)...); err != nil {
 		return fmt.Errorf("journal: create run: %w", err)
 	}
 	return nil
@@ -209,6 +212,11 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, id string, fn func(r *Run) 
 // TouchActor implements Store.
 func (s *SQLiteStore) TouchActor(ctx context.Context, actorName string, at time.Time) error {
 	return touchActor(ctx, s.db, actorName, at, questionPh)
+}
+
+// PruneRuns implements Store.
+func (s *SQLiteStore) PruneRuns(ctx context.Context, before time.Time, terminal ...RunStatus) (int, error) {
+	return pruneRuns(ctx, s.db, questionPh, before, terminal)
 }
 
 // DeleteActorActivity implements Store.

@@ -59,9 +59,11 @@ func TestReplyAndRecordedConfig(t *testing.T) {
 	sess := start(t, Harness{StateDir: filepath.Join(workdir, ".state")}, workdir)
 
 	cfg := agentapi.RunConfig{
-		MCPServers: map[string]agentapi.MCPServer{"docs": {Type: "remote", URL: "https://mcp.example/mcp"}},
-		SkillDirs:  []string{"/workspace/.multica-skills-1", "/opt/multica/skills"},
-		Settings:   json.RawMessage(`{"k":"v"}`),
+		MCPServers:    map[string]agentapi.MCPServer{"docs": {Type: "remote", URL: "https://mcp.example/mcp"}},
+		SkillDirs:     []string{"/workspace/.multica-skills-1", "/opt/multica/skills"},
+		Settings:      json.RawMessage(`{"k":"v"}`),
+		ThinkingLevel: "high",
+		ServiceTier:   "priority",
 	}
 	require.NoError(t, sess.Configure(t.Context(), cfg))
 	raw, err := sess.FileContent(t.Context(), ConfigFile)
@@ -78,6 +80,7 @@ func TestReplyAndRecordedConfig(t *testing.T) {
 	require.Equal(t, provider.EventMessagePart, events[0].Kind)
 	require.Equal(t, Reply, events[0].Text)
 	require.Equal(t, provider.EventTurnEnd, events[1].Kind)
+	require.Equal(t, []provider.Usage{Usage}, events[1].Usage)
 
 	history, err := sess.History(t.Context())
 	require.NoError(t, err)

@@ -1,8 +1,8 @@
 //go:build integration
 
 // Package integration runs the bridge against a real ax-server, atenet router
-// and egress gateway on kind (see .mise/tasks/kind-up). Only the Multica server
-// and the model are fakes.
+// and egress gateway on kind (see .mise/tasks/kind-up). Only the model and,
+// outside the TestRealMultica* tests, the Multica server are fakes.
 package integration
 
 import (
@@ -176,9 +176,6 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	c := newCluster(t)
 	img := imageFor(t, c)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	t.Cleanup(cancel)
-
 	multicaServer := newMulticaFixture(t)
 	cfg := c.config()
 	// Loopback: the bridge reaches it directly and derives no egress rule.
@@ -188,11 +185,12 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	cfg.AX.TaskMemoryMB = img.memoryMB
 	cfg.AX.TaskCPUMillis = img.cpuMillis
 	cfg.Profiles = map[string]config.Profile{profileName: profile}
-	cfg.DefaultProfile = profileName
 	cfg.AgentServerPassword = fixturePassword
 	for _, fn := range customize {
 		fn(&cfg)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), max(5*time.Minute, cfg.AX.RunDeadline+2*time.Minute))
+	t.Cleanup(cancel)
 
 	store, err := journal.NewSQLite(filepath.Join(t.TempDir(), "journal.db"))
 	if err != nil {
@@ -207,6 +205,9 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 		return agentclient.New(profile, c.actorClient(t, taskName, fixturePassword)), nil
 	}
 	multica := multicaclient.New(cfg, nil)
+	if _, err := multicaclient.RegisterRuntimes(ctx, multica, cfg); err != nil {
+		t.Fatalf("register runtime: %v", err)
+	}
 	axClient := c.axClient(ctx, t)
 	orch := orchestrator.New(orchestrator.Deps{
 		Store:       store,
@@ -217,7 +218,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 		Cfg:         cfg,
 	})
 
-	taskName, err := ax.TaskName(ax.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName, cfg.Multica.Provider), "issue", "agent-it-issue-"+suffix)
+	taskName, err := ax.TaskName(ax.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName), "issue", "agent-it-issue-"+suffix)
 	if err != nil {
 		t.Fatalf("derive task name: %v", err)
 	}
@@ -251,7 +252,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 // handle acks the claim like ClaimLoop does, then runs HandleTask.
 func (rf *runFixture) handle(t *testing.T) error {
 	t.Helper()
-	if err := rf.multica.StartTask(rf.ctx, rf.task); err != nil {
+	if err := rf.multica.StartTask(rf.ctx, &rf.task); err != nil {
 		t.Fatalf("StartTask: %v (multica calls: %s)", err, rf.multicaServer.summary())
 	}
 	return rf.orch.HandleTask(rf.ctx, rf.task)
@@ -388,7 +389,7 @@ func TestQuickCreateRun(t *testing.T) {
 	rf.task.Kind = multicaclient.KindQuickCreate
 	rf.task.IssueID, rf.task.IssueStatus = "", ""
 	rf.task.QuickCreatePrompt = "the login button is broken"
-	taskName, err := ax.TaskName(ax.RuntimeKey(rf.cfg.Multica.WorkspaceID, rf.cfg.Multica.BridgeName, rf.cfg.Multica.Provider), "quick-create", rf.task.TaskID)
+	taskName, err := ax.TaskName(ax.RuntimeKey(rf.cfg.Multica.WorkspaceID, rf.cfg.Multica.BridgeName), "quick-create", rf.task.TaskID)
 	if err != nil {
 		t.Fatalf("derive task name: %v", err)
 	}
@@ -435,7 +436,7 @@ func TestRecreatedTaskStartsPromptly(t *testing.T) {
 	})
 	task := rf.task
 	task.RunID, task.TaskID = task.RunID+"-2", task.TaskID+"-2"
-	if err := rf.multica.StartTask(rf.ctx, task); err != nil {
+	if err := rf.multica.StartTask(rf.ctx, &task); err != nil {
 		t.Fatalf("StartTask: %v", err)
 	}
 	start := time.Now()
@@ -455,16 +456,16 @@ func TestRecreatedTaskStartsPromptly(t *testing.T) {
 // also proves the session survived the suspend.
 func recordedRunConfig(t *testing.T, rf *runFixture) agentapi.RunConfig {
 	t.Helper()
-	sessionID := rf.run(t).ProviderSessionID
+	run := rf.run(t)
 	if _, err := rf.ax.ResumeTask(rf.ctx, rf.cfg.AX.Atespace, rf.taskName); err != nil {
 		t.Fatalf("ResumeTask: %v", err)
 	}
 	waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, "WORKING", 60*time.Second)
-	prov, err := rf.providerFor(rf.cfg.DefaultProfile, rf.taskName)
+	prov, err := rf.providerFor(run.Profile, rf.taskName)
 	if err != nil {
 		t.Fatalf("build provider: %v", err)
 	}
-	sess := attachEventually(rf.ctx, t, prov, sessionID)
+	sess := attachEventually(rf.ctx, t, prov, run.ProviderSessionID)
 	defer func() { _ = sess.Close(rf.ctx) }()
 	raw, err := sess.FileContent(rf.ctx, fixture.ConfigFile)
 	if err != nil {
@@ -728,6 +729,18 @@ func newMulticaFixture(t *testing.T) *multicaFixture {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/daemon/register", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Runtimes []struct {
+				Type string `json:"type"`
+			} `json:"runtimes"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || len(body.Runtimes) != 1 {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		writeFixtureJSON(w, map[string]any{"runtimes": []any{map[string]any{"id": m.runtimeID, "provider": body.Runtimes[0].Type}}})
+	})
 	mux.HandleFunc("GET /api/daemon/tasks/{id}/status", func(w http.ResponseWriter, _ *http.Request) {
 		writeFixtureJSON(w, map[string]any{"status": "running"})
 	})

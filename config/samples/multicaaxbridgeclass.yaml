@@ -1,7 +1,7 @@
-# The install settings every MulticaRuntime naming this class shares:
+# The install settings every MulticaAXBridge naming this class shares:
 # cluster-scoped, like a GatewayClass or StorageClass.
 apiVersion: multica-ax.dev/v1alpha1
-kind: MulticaRuntimeClass
+kind: MulticaAXBridgeClass
 metadata:
   name: standard
 spec:
@@ -19,7 +19,7 @@ spec:
         cpu: "2"
         memory: 4Gi
     runDeadline: 2h
-  # Omit for SQLite on an emptyDir. For Postgres, every runtime namespace
+  # Omit for SQLite on an emptyDir. For Postgres, every bridge namespace
   # holds the DSN Secret (key "url"):
   #   journal:
   #     type: Postgres

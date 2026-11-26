@@ -101,7 +101,7 @@ func (c *client) ResolveSkillBundle(ctx context.Context, task Task, ref SkillRef
 		Skills []skillWire `json:"skills"`
 	}
 	path := fmt.Sprintf("/api/daemon/runtimes/%s/tasks/%s/skill-bundles/resolve",
-		url.PathEscape(cmp.Or(task.RuntimeID, c.runtimeID)), url.PathEscape(task.TaskID))
+		url.PathEscape(cmp.Or(task.RuntimeID, c.RuntimeID())), url.PathEscape(task.TaskID))
 	if err := c.do(ctx, http.MethodPost, path, "", body, &out); err != nil {
 		return Skill{}, fmt.Errorf("multica: resolve skill bundle: %w", err)
 	}
@@ -114,9 +114,32 @@ func (c *client) ResolveSkillBundle(ctx context.Context, task Task, ref SkillRef
 // ModelEntry is one model in the runtime's catalog; ID is the "provider/model"
 // reference a claim may carry.
 type ModelEntry struct {
-	ID      string `json:"id"`
-	Label   string `json:"label"`
-	Default bool   `json:"default,omitempty"`
+	ID       string           `json:"id"`
+	Label    string           `json:"label"`
+	Default  bool             `json:"default,omitempty"`
+	Thinking *ThinkingCatalog `json:"thinking,omitempty"`
+	// ServiceTiers are offered only by the codex provider.
+	ServiceTiers []ServiceTier `json:"service_tiers,omitempty"`
+}
+
+// ThinkingCatalog lists the thinking levels a model accepts.
+type ThinkingCatalog struct {
+	SupportedLevels []ThinkingLevel `json:"supported_levels"`
+	DefaultLevel    string          `json:"default_level,omitempty"`
+}
+
+// ThinkingLevel is one selectable thinking level.
+type ThinkingLevel struct {
+	Value       string `json:"value"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// ServiceTier is one selectable service tier.
+type ServiceTier struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 func (c *client) ReportModelList(ctx context.Context, runtimeID, requestID string, models []ModelEntry, supported bool, errMsg string) error {

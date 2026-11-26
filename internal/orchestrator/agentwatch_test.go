@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -20,7 +21,7 @@ func TestStreamLoop_IdleWatchPersistsRecoveredTurn(t *testing.T) {
 	orch.idleWatch = 20 * time.Millisecond
 	orch.taskStatusInterval = 5 * time.Millisecond
 	task := issueTask()
-	task.RepoURL = ""
+	task.Repos = nil
 	r := streamingRun(t, h, task, "")
 
 	h.prov.sess.eventsCh = make(chan provider.Event)
@@ -73,7 +74,7 @@ func TestStreamLoop_IdleWatchKeepsRunningTurn(t *testing.T) {
 	orch.idleWatch = 20 * time.Millisecond
 	orch.taskStatusInterval = 5 * time.Millisecond
 	task := issueTask()
-	task.RepoURL = ""
+	task.Repos = nil
 	r := streamingRun(t, h, task, "")
 
 	// With waitIdle unset the fake WaitIdle blocks until the probe expires,
@@ -124,13 +125,27 @@ func TestSendHeartbeat_NoPendingRequestSkipsReport(t *testing.T) {
 	require.NotZero(t, orch.LastHeartbeat())
 }
 
-// A runtime_gone ack must not refresh LastHeartbeat, so readiness degrades.
+// A heartbeat 404 means the runtime row is gone; it clears LastHeartbeat, so
+// readiness degrades.
 func TestSendHeartbeat_RuntimeGoneIsNotAHeartbeatSuccess(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
-	h.mc.heartbeatAck = multicaclient.HeartbeatAck{RuntimeGone: true}
+	orch.sendHeartbeat(context.Background())
+	require.NotZero(t, orch.LastHeartbeat())
+	h.mc.heartbeatErr = &multicaclient.APIError{Status: http.StatusNotFound, Method: http.MethodPost, Path: "/api/daemon/heartbeat"}
 
 	orch.sendHeartbeat(context.Background())
+
+	require.Zero(t, orch.LastHeartbeat())
+}
+
+func TestMarkRuntimeGone_ClearsLastHeartbeat(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	orch.sendHeartbeat(context.Background())
+	require.NotZero(t, orch.LastHeartbeat())
+
+	orch.MarkRuntimeGone("rt-test")
 
 	require.Zero(t, orch.LastHeartbeat())
 }
@@ -141,11 +156,10 @@ func TestModelCatalog_DedupesAndSkipsEmpty(t *testing.T) {
 	dup := testConfig()
 	dup.Profiles["shared"] = config.Profile{Model: "model-a"}
 	dup.Profiles["empty"] = config.Profile{Model: ""}
-	dup.DefaultProfile = "shared"
 	orch.ReloadConfig(dup)
 
-	models := orch.modelCatalog()
+	models := orch.modelCatalog("rt-test")
 	require.Len(t, models, 1)
 	require.Equal(t, "model-a", models[0].ID)
-	require.True(t, models[0].Default, "the duplicate from the default profile still badges Default")
+	require.True(t, models[0].Default)
 }

@@ -302,7 +302,7 @@ func TestHandleTask_ChatDeliversArtifacts(t *testing.T) {
 		msg("1", "the report is ready"),
 		{ID: "2", Kind: provider.EventToolResult, Text: "ok",
 			Files: []provider.FileRef{{URI: "out.txt", MIME: "text/plain", Name: "out.txt"}}},
-		turnEnd("3"),
+		turnEndText("3", "the report is ready"),
 	}
 	h.prov.sess.fileContent = map[string][]byte{"out.txt": []byte("artifact body")}
 	h.mc.uploadID = "att-9"
@@ -329,13 +329,13 @@ func TestHandleTask_IssueDoesNotDeliverArtifacts(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
-	task.RepoURL = ""
+	task.Repos = nil
 
 	h.prov.sess.events = []provider.Event{
 		msg("1", "issue done"),
 		{ID: "2", Kind: provider.EventToolResult, Text: "ok",
 			Files: []provider.FileRef{{URI: "out.txt", MIME: "text/plain", Name: "out.txt"}}},
-		turnEnd("3"),
+		turnEndText("3", "issue done"),
 	}
 	h.prov.sess.fileContent = map[string][]byte{"out.txt": []byte("artifact body")}
 

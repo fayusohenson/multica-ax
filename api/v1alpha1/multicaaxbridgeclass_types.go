@@ -5,9 +5,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// MulticaRuntimeClassSpec is the install settings shared by every
-// MulticaRuntime that names the class.
-type MulticaRuntimeClassSpec struct {
+// MulticaAXBridgeClassSpec is the install settings shared by every
+// MulticaAXBridge that names the class.
+type MulticaAXBridgeClassSpec struct {
 	// AX locates the ax-server.
 	// +kubebuilder:validation:Required
 	AX AXSpec `json:"ax"`
@@ -31,11 +31,11 @@ type MulticaRuntimeClassSpec struct {
 	Journal *JournalSpec `json:"journal,omitempty"`
 
 	// CredentialNamespace is the namespace the workers' egress credential
-	// Secrets live in (CREDENTIAL_NAMESPACE). Default: each MulticaRuntime's
-	// own namespace. Every namespace with a runtime of this class can read
+	// Secrets live in (CREDENTIAL_NAMESPACE). Default: each MulticaAXBridge's
+	// own namespace. Every namespace with a bridge of this class can read
 	// and overwrite every Secret in it. A worker Role and RoleBinding in
-	// another namespace are not owned by the runtime: delete them by hand
-	// after deleting the runtime or changing this field.
+	// another namespace are not owned by the bridge: delete them by hand
+	// after deleting the bridge or changing this field.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +optional
@@ -64,7 +64,7 @@ type AtenetSpec struct {
 
 	// PodIdentity mounts the worker's pod identity certificate and the
 	// router CA and defaults routerCAFile and routerClientCertFile to them.
-	// The router must allowlist spiffe://cluster.local/ns/<namespace>/sa/multica-ax-<runtime>.
+	// The router must allowlist spiffe://cluster.local/ns/<namespace>/sa/multica-ax-<bridge>.
 	// +kubebuilder:default=true
 	// +optional
 	PodIdentity *bool `json:"podIdentity,omitempty"`
@@ -158,7 +158,7 @@ const (
 )
 
 // JournalSpec selects the journal backend (JOURNAL_BACKEND). Each worker is
-// its journal's single writer; Postgres journals of different runtimes may
+// its journal's single writer; Postgres journals of different bridges may
 // share a database (locks are keyed by runtime identity).
 // +kubebuilder:validation:XValidation:rule="(self.type == 'Postgres') == has(self.postgres)",message="postgres must be set exactly when type is Postgres"
 // +kubebuilder:validation:XValidation:rule="!has(self.sqlite) || self.type == 'SQLite'",message="sqlite may only be set when type is SQLite"
@@ -195,14 +195,14 @@ type SQLiteJournal struct {
 // PostgresJournal configures the Postgres journal.
 type PostgresJournal struct {
 	// URLSecretRef selects the DSN (JOURNAL_POSTGRES_URL); key defaults to
-	// "url". It is read from each MulticaRuntime's namespace; the operator
+	// "url". It is read from each MulticaAXBridge's namespace; the operator
 	// does not copy Secrets between namespaces.
 	// +kubebuilder:validation:Required
 	URLSecretRef SecretKeySelector `json:"urlSecretRef"`
 }
 
-// MulticaRuntimeClassStatus reports whether the class is usable.
-type MulticaRuntimeClassStatus struct {
+// MulticaAXBridgeClassStatus reports whether the class is usable.
+type MulticaAXBridgeClassStatus struct {
 	// ObservedGeneration is the metadata.generation the status reflects.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
@@ -217,29 +217,29 @@ type MulticaRuntimeClassStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Cluster,categories=multica,shortName=mrtc
+// +kubebuilder:resource:scope=Cluster,categories=multica,shortName=maxbc
 // +kubebuilder:printcolumn:name="AX",type="string",JSONPath=".spec.ax.serverEndpoint"
 // +kubebuilder:printcolumn:name="Journal",type="string",JSONPath=".spec.journal.type"
 // +kubebuilder:printcolumn:name="Accepted",type="string",JSONPath=".status.conditions[?(@.type=='Accepted')].status"
 // +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Accepted')].reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
-// MulticaRuntimeClass is a cluster-scoped set of install settings that
-// MulticaRuntimes select by spec.runtimeClassName, as Gateways select a
+// MulticaAXBridgeClass is a cluster-scoped set of install settings that
+// MulticaAXBridges select by spec.bridgeClassName, as Gateways select a
 // GatewayClass.
-type MulticaRuntimeClass struct {
+type MulticaAXBridgeClass struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   MulticaRuntimeClassSpec   `json:"spec,omitempty"`
-	Status MulticaRuntimeClassStatus `json:"status,omitempty"`
+	Spec   MulticaAXBridgeClassSpec   `json:"spec,omitempty"`
+	Status MulticaAXBridgeClassStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 
-// MulticaRuntimeClassList is a list of MulticaRuntimeClass objects.
-type MulticaRuntimeClassList struct {
+// MulticaAXBridgeClassList is a list of MulticaAXBridgeClass objects.
+type MulticaAXBridgeClassList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []MulticaRuntimeClass `json:"items"`
+	Items           []MulticaAXBridgeClass `json:"items"`
 }

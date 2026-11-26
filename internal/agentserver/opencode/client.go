@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -221,6 +222,7 @@ type eventReader struct {
 	// toolNames maps call IDs to the tool name seen on
 	// session.tool.input.started, so later tool events can carry it.
 	toolNames map[string]string
+	usage     usageTracker
 	out       chan<- agentapi.Event
 }
 
@@ -265,6 +267,9 @@ func (r *eventReader) dispatch(ctx context.Context, payload string) bool {
 		r.rememberTool(data.ID, data.Name)
 		return true
 	}
+	if r.usage.observe(envelope) {
+		return true
+	}
 	event, ok, err := mapEnvelope(envelope)
 	if err != nil {
 		r.emitError(ctx, fmt.Sprintf("invalid %s event payload: %v", envelope.Type, err))
@@ -273,8 +278,11 @@ func (r *eventReader) dispatch(ctx context.Context, payload string) bool {
 	if !ok {
 		return true
 	}
-	if event.Kind == agentapi.EventToolCall || event.Kind == agentapi.EventToolResult {
+	switch {
+	case event.Kind == agentapi.EventToolCall || event.Kind == agentapi.EventToolResult:
 		event.Tool = r.toolNames[event.CallID]
+	case event.Terminal():
+		event.Usage = slices.Clone(r.usage.usage)
 	}
 	select {
 	case r.out <- event:

@@ -218,29 +218,21 @@ func TestReloadConfig_SwapsProfilesAndBindings(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 
-	name, profile, _, _, err := orch.resolveProfile("agent-1")
+	_, profile, binding, _, err := orch.resolveProfile("agent-1", "rt-test")
 	require.NoError(t, err)
-	require.Equal(t, "default", name)
 	require.Equal(t, "model-a", profile.Model)
+	require.Empty(t, binding.Credentials)
 
 	next := testConfig()
-	next.Profiles = map[string]config.Profile{
-		"default": {Model: "model-a"},
-		"fast":    {Model: "model-b"},
-	}
-	next.DefaultProfile = "fast"
-	next.Bindings = map[string]config.Binding{"agent-2": {Profile: "default"}}
+	next.Profiles = map[string]config.Profile{"default": {Model: "model-b"}}
+	creds := []config.HostCredential{{Host: "api.example.com"}}
+	next.Bindings = map[string]config.Binding{"agent-1": {Credentials: creds}}
 	orch.ReloadConfig(next)
 
-	name, profile, _, _, err = orch.resolveProfile("agent-1")
+	_, profile, binding, _, err = orch.resolveProfile("agent-1", "rt-test")
 	require.NoError(t, err)
-	require.Equal(t, "fast", name)
 	require.Equal(t, "model-b", profile.Model)
-
-	name, profile, _, _, err = orch.resolveProfile("agent-2")
-	require.NoError(t, err)
-	require.Equal(t, "default", name)
-	require.Equal(t, "model-a", profile.Model)
+	require.Equal(t, creds, binding.Credentials)
 }
 
 func TestReloadConfig_RaceFreeConcurrentReaders(t *testing.T) {
@@ -249,7 +241,6 @@ func TestReloadConfig_RaceFreeConcurrentReaders(t *testing.T) {
 
 	next := testConfig()
 	next.Profiles = map[string]config.Profile{"default": {Model: "model-b"}}
-	next.DefaultProfile = "default"
 
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -262,7 +253,7 @@ func TestReloadConfig_RaceFreeConcurrentReaders(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 200 {
-				name, p, _, _, err := orch.resolveProfile("agent-1")
+				name, p, _, _, err := orch.resolveProfile("agent-1", "rt-test")
 				if err != nil {
 					errs <- err
 					return

@@ -1,5 +1,5 @@
 // Command multica-ax-operator runs the controller manager that renders one
-// multica-ax worker per MulticaRuntime.
+// multica-ax worker per MulticaAXBridge.
 package main
 
 import (
@@ -47,15 +47,15 @@ func run() int {
 	fs.StringVar(&watchNamespace, "watch-namespace", os.Getenv("MULTICA_AX_WATCH_NAMESPACE"),
 		"restrict the manager to one namespace (empty watches all; MULTICA_AX_WATCH_NAMESPACE supplies the default)")
 	fs.StringVar(&bridgeImage, "bridge-image", os.Getenv("MULTICA_AX_BRIDGE_IMAGE"),
-		"default worker (bridge) image, overridden per MulticaRuntimeClass by spec.bridge.image (MULTICA_AX_BRIDGE_IMAGE supplies the default)")
+		"default worker (bridge) image, overridden per MulticaAXBridgeClass by spec.bridge.image (MULTICA_AX_BRIDGE_IMAGE supplies the default)")
 	fs.StringVar(&defaultTaskImage, "default-task-image", os.Getenv("MULTICA_AX_TASK_IMAGE"),
-		"default digest-pinned AX task image, overridden per MulticaRuntimeClass by spec.tasks.image (MULTICA_AX_TASK_IMAGE supplies the default)")
+		"default digest-pinned AX task image, overridden per MulticaAXBridgeClass by spec.tasks.image (MULTICA_AX_TASK_IMAGE supplies the default)")
 	fs.StringVar(&provider.Namespace, "credential-provider-namespace", cmp.Or(os.Getenv("CREDENTIAL_PROVIDER_NAMESPACE"), "ate-system"),
 		"namespace of the credential provider Deployment and its namespace policy ConfigMap (CREDENTIAL_PROVIDER_NAMESPACE supplies the default)")
 	fs.StringVar(&provider.Name, "credential-provider-deployment", cmp.Or(os.Getenv("CREDENTIAL_PROVIDER_DEPLOYMENT"), "k8s-credential-provider"),
 		"credential provider Deployment, restarted after a namespace policy grant (CREDENTIAL_PROVIDER_DEPLOYMENT supplies the default)")
 	fs.BoolVar(&managePolicy, "manage-namespace-policy", true,
-		"grant runtimes in the credential provider's namespace policy; false only checks it, for a policy that Helm or GitOps owns")
+		"grant bridges in the credential provider's namespace policy; false only checks it, for a policy that Helm or GitOps owns")
 
 	opts := zap.Options{}
 	opts.BindFlags(fs)
@@ -81,7 +81,8 @@ func run() int {
 		// cluster. Secrets and ConfigMaps are read uncached, so user objects
 		// (referenced Secrets, agentIDFrom sources) are visible too; so are
 		// Roles and RoleBindings, which may live in a credential namespace
-		// outside --watch-namespace.
+		// outside --watch-namespace. The multica-operator.dev kinds are
+		// unstructured, which the client reads uncached by default.
 		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
 			&corev1.ConfigMap{}:      managed,
 			&corev1.ServiceAccount{}: managed,
@@ -113,7 +114,7 @@ func run() int {
 		ctrl.Log.Error(err, "cannot build the Kubernetes clientset")
 		return 1
 	}
-	reconciler := &controller.MulticaRuntimeReconciler{
+	reconciler := &controller.MulticaAXBridgeReconciler{
 		Client:             mgr.GetClient(),
 		Scheme:             mgr.GetScheme(),
 		BridgeImage:        bridgeImage,
@@ -125,15 +126,15 @@ func run() int {
 		PolicyReadOnly:     !managePolicy,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
-		ctrl.Log.Error(err, "cannot register the MulticaRuntime controller")
+		ctrl.Log.Error(err, "cannot register the MulticaAXBridge controller")
 		return 1
 	}
 	statusControllers := map[string]interface{ SetupWithManager(ctrl.Manager) error }{
-		"MulticaRuntimeClass": &controller.MulticaRuntimeClassReconciler{
+		"MulticaAXBridgeClass": &controller.MulticaAXBridgeClassReconciler{
 			Client: mgr.GetClient(), BridgeImage: bridgeImage, DefaultTaskImage: defaultTaskImage,
 		},
-		"MulticaProfile":      &controller.MulticaProfileReconciler{Client: mgr.GetClient()},
-		"MulticaAgentBinding": &controller.MulticaAgentBindingReconciler{Client: mgr.GetClient()},
+		"MulticaAXProfile":          &controller.MulticaAXProfileReconciler{Client: mgr.GetClient()},
+		"MulticaAXAgentCredentials": &controller.MulticaAXAgentCredentialsReconciler{Client: mgr.GetClient()},
 	}
 	for kind, c := range statusControllers {
 		if err := c.SetupWithManager(mgr); err != nil {

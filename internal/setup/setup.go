@@ -1,7 +1,7 @@
 // Package setup implements the idempotent `multica-ax setup` provisioning
 // flow and its `--check` dry run: placeholder credential Secrets, the
-// credential provider's namespace policy grant, an AX connectivity probe, and
-// runtime registration. It never logs or persists secret values.
+// credential provider's namespace policy grant, an AX connectivity probe,
+// and runtime registration. It never logs or persists secret values.
 package setup
 
 import (
@@ -27,7 +27,7 @@ type AX interface {
 
 // Multica is the Multica surface setup needs.
 type Multica interface {
-	Register(ctx context.Context, req multicaclient.RegisterRequest) (runtimeID string, err error)
+	multicaclient.Registrar
 	WorkspaceReadable(ctx context.Context) error
 }
 
@@ -67,7 +67,7 @@ type Report struct {
 	NamespacePolicy  NamespacePolicyStatus
 	WorkspaceOK      bool
 	AXOK             bool
-	RuntimeID        string
+	Runtimes         []multicaclient.RegisteredRuntime
 	AgentUpdateLines []string
 	Warnings         []string
 }
@@ -81,7 +81,7 @@ type credentialRef struct {
 
 // Provision checks the configured credential inputs and, unless dryRun,
 // creates missing placeholders, grants the namespace policy and registers the
-// runtime. A dry run performs no writes. Every hard failure in the sweep is
+// runtimes. A dry run performs no writes. Every hard failure in the sweep is
 // returned as one joined error.
 func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (Report, error) {
 	var report Report
@@ -169,18 +169,17 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 	case len(hard) > 0:
 		addWarning("runtime registration skipped because setup checks failed")
 	default:
-		runtimeID, err := deps.Multica.Register(ctx, multicaclient.RegisterRequest{
-			WorkspaceID: cfg.Multica.WorkspaceID,
-			DeviceName:  cfg.Multica.BridgeName,
-		})
+		runtimes, err := multicaclient.RegisterRuntimes(ctx, deps.Multica, cfg)
 		if err != nil {
 			addErr("register runtime: %v", err)
 			break
 		}
-		report.RuntimeID = runtimeID
+		report.Runtimes = runtimes
 		report.WorkspaceOK = true
-		report.AgentUpdateLines = agentUpdateLines(cfg.Bindings, runtimeID)
-		logger.Info("runtime registered", "runtime_id", runtimeID)
+		report.AgentUpdateLines = agentUpdateLines(runtimes)
+		for _, rt := range runtimes {
+			logger.Info("runtime registered", "runtime_id", rt.ID, "provider", rt.Provider, "profile", rt.Profile)
+		}
 	}
 
 	return report, errors.Join(hard...)
@@ -294,15 +293,12 @@ func provisionSecret(ctx context.Context, creds kube.Credentials, ref credential
 	}
 }
 
-// agentUpdateLines renders the command tying each bound agent to the runtime,
-// or a single template line when there are no bindings.
-func agentUpdateLines(bindings map[string]config.Binding, runtimeID string) []string {
-	if len(bindings) == 0 {
-		return []string{"multica agent update <agent-id> --runtime-id " + runtimeID}
-	}
-	var lines []string
-	for _, agentID := range slices.Sorted(maps.Keys(bindings)) {
-		lines = append(lines, fmt.Sprintf("multica agent update %s --runtime-id %s", agentID, runtimeID))
+// agentUpdateLines tells the operator to bind each agent to the runtime of
+// its profile, with the command per runtime.
+func agentUpdateLines(runtimes []multicaclient.RegisteredRuntime) []string {
+	lines := []string{"bind agents in Multica to the runtime of their profile:"}
+	for _, rt := range runtimes {
+		lines = append(lines, fmt.Sprintf("  profile %s: multica agent update <agent-id> --runtime-id %s", rt.Profile, rt.ID))
 	}
 	return lines
 }

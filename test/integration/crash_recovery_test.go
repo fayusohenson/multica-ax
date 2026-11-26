@@ -157,7 +157,7 @@ func TestCrashRecoveryReportsAtMostOnce(t *testing.T) {
 
 	gate := &crashGate{Store: rf.store, Client: rf.ax}
 	orch := newOrchestrator(gate, gate)
-	if err := rf.multica.StartTask(runCtx, rf.task); err != nil {
+	if err := rf.multica.StartTask(runCtx, &rf.task); err != nil {
 		t.Fatalf("StartTask: %v (multica calls: %s)", err, m.summary())
 	}
 	done := make(chan error, 1)
@@ -293,7 +293,7 @@ func TestAgentServerExitRecovers(t *testing.T) {
 
 			first := rf.task
 			first.TriggerCommentContent = fixture.ExitMarker
-			if err := rf.multica.StartTask(rf.ctx, first); err != nil {
+			if err := rf.multica.StartTask(rf.ctx, &first); err != nil {
 				t.Fatalf("StartTask: %v", err)
 			}
 			var client ax.Client = rf.ax
@@ -322,7 +322,7 @@ func TestAgentServerExitRecovers(t *testing.T) {
 			second := rf.task
 			second.RunID, second.TaskID = second.RunID+"-2", second.TaskID+"-2"
 			second.PriorSessionID = exitedSession // as Multica hands back the pinned session
-			if err := rf.multica.StartTask(rf.ctx, second); err != nil {
+			if err := rf.multica.StartTask(rf.ctx, &second); err != nil {
 				t.Fatalf("StartTask: %v", err)
 			}
 			if err := rf.orch.HandleTask(rf.ctx, second); err != nil {

@@ -49,7 +49,7 @@ var errStreamRecovered = errors.New("orchestrator: stream recovered from session
 
 // turnState accumulates one provider turn; it is owned by one run goroutine.
 type turnState struct {
-	// FinalText is the assistant text assembled from message_part events.
+	// FinalText is the turn's final answer, committed at turn_end.
 	FinalText string
 	// Files are the unique files successful tools returned, in first-seen
 	// order; chat runs deliver them as artifacts.
@@ -312,12 +312,6 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 
 			switch ev.Kind {
 			case provider.EventMessagePart:
-				if ev.Text != "" {
-					if turn.FinalText != "" {
-						turn.FinalText += "\n"
-					}
-					turn.FinalText += ev.Text
-				}
 				if err := o.postEventTranscript(sctx, r, ev, "text"); err != nil {
 					return joinStreamErr(err)
 				}
@@ -345,10 +339,25 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 				}
 
 			case provider.EventTurnEnd:
-				// Commit the terminal cursor, status and final text in one
-				// write: a crash after it leaves a finalizing run for
-				// reconciliation, a crash before it replays turn_end.
+				// Commit the terminal cursor, status, final text and usage in
+				// one write: a crash after it leaves a finalizing run for
+				// reconciliation, a crash before it replays turn_end, so the
+				// usage is journaled at most once.
 				terminal := ev.ID
+				turn.FinalText = ev.Text
+				// An older agent server leaves turn_end's text empty.
+				if turn.FinalText == "" {
+					if missed, err := o.missedTurnText(sctx, sess); err != nil {
+						o.logger.Warn("history read for an empty turn_end failed; completing without text", "run", r.ID, "error", err)
+					} else {
+						turn.FinalText = missed
+					}
+				}
+				// A follow-up turn without text keeps the completed turn's answer.
+				if turn.FinalText == "" && r.TurnCompleted {
+					turn.FinalText = r.FinalText
+				}
+				var usage []provider.Usage
 				fctx, fcancel := context.WithTimeout(context.WithoutCancel(ctx), cursorFlushTimeout)
 				werr := o.store.UpdateRun(fctx, r.ID, func(rr *journal.Run) error {
 					rr.Status = statusFinalizing
@@ -356,6 +365,9 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 						rr.EventCursor = terminal
 					}
 					rr.FinalText = turn.FinalText
+					rr.TurnCompleted = true
+					rr.Usage = append(rr.Usage, ev.Usage...)
+					usage = rr.Usage
 					return nil
 				})
 				fcancel()
@@ -367,21 +379,27 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 					persisted = terminal
 					r.EventCursor = terminal
 				}
-				r.Status = statusFinalizing
+				r.Status, r.FinalText, r.TurnCompleted, r.Usage = statusFinalizing, turn.FinalText, true, usage
 				return nil
 
 			case provider.EventError:
+				var postErr error
+				if !ev.Cancelled {
+					postErr = o.postEventTranscript(sctx, r, ev, "error")
+				}
+				// The turn already failed; a lost usage write must not change how.
+				if err := o.journalTerminalUsage(ctx, r, ev); err != nil {
+					o.logger.Warn("journal usage of a failed turn failed", "run", r.ID, "error", err)
+				} else {
+					turn.Cursor, persisted = maxCursor(turn.Cursor, r.EventCursor), r.EventCursor
+				}
 				// An interrupted turn is a cancellation, not a failure.
 				if ev.Cancelled {
 					return o.handleInterruptedTurn(sctx, r, sess)
 				}
-				postErr := o.postEventTranscript(sctx, r, ev, "error")
 				err := fmt.Errorf("orchestrator: provider error for run %q: %s", r.ID, ev.Text)
 				if postErr != nil {
 					return errors.Join(err, joinStreamErr(postErr))
-				}
-				if valid && seq > durableSeq {
-					turn.Cursor = ev.ID
 				}
 				return err
 
@@ -399,6 +417,33 @@ func (o *Orchestrator) streamLoop(ctx context.Context, r *journal.Run, sess prov
 			}
 		}
 	}
+}
+
+// journalTerminalUsage appends a terminal event's usage to the run in the
+// write that moves the cursor onto it; an event at or below the journaled
+// cursor was already counted, so a replay never counts it twice.
+func (o *Orchestrator) journalTerminalUsage(ctx context.Context, r *journal.Run, ev provider.Event) error {
+	seq, valid := parseEventSeq(ev.ID)
+	var usage []provider.Usage
+	cursor := r.EventCursor
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cursorFlushTimeout)
+	defer cancel()
+	if err := o.store.UpdateRun(fctx, r.ID, func(rr *journal.Run) error {
+		usage, cursor = rr.Usage, rr.EventCursor
+		if valid && seq <= cursorSeq(rr.EventCursor) {
+			return nil
+		}
+		rr.Usage = append(rr.Usage, ev.Usage...)
+		if valid {
+			rr.EventCursor = ev.ID
+		}
+		usage, cursor = rr.Usage, rr.EventCursor
+		return nil
+	}); err != nil {
+		return fmt.Errorf("orchestrator: journal usage of run %q: %w", r.ID, err)
+	}
+	r.Usage, r.EventCursor = usage, cursor
+	return nil
 }
 
 // ignoreStreamRecovered maps errStreamRecovered to nil: the run is durably
@@ -420,7 +465,7 @@ func (o *Orchestrator) probeIdleStream(ctx context.Context, r *journal.Run, sess
 	err := sess.WaitIdle(pctx)
 	switch {
 	case err == nil:
-		o.logger.Warn("provider event stream silent while the agent loop is idle; recovering the turn from session history", "run", r.ID)
+		o.logger.Warn("provider event stream silent while the agent loop is idle; recovering the turn", "run", r.ID)
 		if err := o.persistRecoveredTurn(ctx, r, sess, turn); err != nil {
 			return err
 		}
@@ -521,6 +566,12 @@ func parseEventSeq(id string) (int64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// cursorSeq is a cursor's sequence, 0 when it is not a valid event ID.
+func cursorSeq(cursor string) int64 {
+	seq, _ := parseEventSeq(cursor)
+	return seq
 }
 
 // maxCursor returns the numerically greater cursor; an invalid cursor loses,

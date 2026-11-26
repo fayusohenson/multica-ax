@@ -71,6 +71,10 @@ type Profile struct {
 	// `ax ssh` access can open a shell in the sandbox.
 	Debug bool `json:"debug,omitempty"`
 
+	// RuntimeName is the Multica display name of the profile's runtime;
+	// empty means "<harness label> (AX, <profile>)".
+	RuntimeName string `json:"runtime_name,omitempty"`
+
 	// NetworkProfile selects the pass-through egress preset: "developer"
 	// (default) or "locked".
 	NetworkProfile string `json:"network_profile,omitempty"`
@@ -105,11 +109,6 @@ const (
 	WebToolsOff     = agentapi.WebToolsOff
 )
 
-// DefaultMulticaProvider is the runtime identity the bridge registers as
-// when MULTICA_PROVIDER is unset. Multica keys runtimes on (workspace_id,
-// daemon_id, provider).
-const DefaultMulticaProvider = "multica_ax"
-
 // DefaultBridgeName is the runtime name when multica.bridge_name is unset.
 const DefaultBridgeName = "Multica AX"
 
@@ -143,9 +142,8 @@ type HostCredential struct {
 	SecretKey  string `json:"secret_key,omitempty"`
 }
 
-// Binding maps a Multica agent ID to a profile name.
+// Binding holds agent-scoped credentials for a Multica agent ID.
 type Binding struct {
-	Profile string `json:"profile"`
 	// Credentials apply only to runs of this agent.
 	Credentials []HostCredential `json:"credentials,omitempty"`
 }
@@ -158,9 +156,6 @@ type Config struct {
 		WorkspaceID    string `json:"workspace_id"`
 		BridgeName     string `json:"bridge_name"`     // default "Multica AX"
 		MaxConcurrency int    `json:"max_concurrency"` // default 3
-		// Provider is the registered runtime identity (MULTICA_PROVIDER).
-		// Multica keys runtimes on it, so changing it orphans bound agents.
-		Provider string `json:"provider"`
 	} `json:"multica"`
 	AX struct {
 		ServerEndpoint string        `json:"server_endpoint"` // AX_SERVER_ENDPOINT, host:port
@@ -193,7 +188,6 @@ type Config struct {
 	AgentServerPassword string             `json:"-"`
 	Profiles            map[string]Profile `json:"provider_profiles"` // required
 	Bindings            map[string]Binding `json:"agent_bindings"`
-	DefaultProfile      string             `json:"default_profile"` // required
 }
 
 // fileConfig mirrors Config with string and pointer fields so unset JSON keys
@@ -232,9 +226,8 @@ type fileConfig struct {
 		Path        string          `json:"path"`
 		PostgresURL json.RawMessage `json:"postgres_url"`
 	} `json:"journal"`
-	Profiles       map[string]Profile `json:"provider_profiles"`
-	Bindings       map[string]Binding `json:"agent_bindings"`
-	DefaultProfile string             `json:"default_profile"`
+	Profiles map[string]Profile `json:"provider_profiles"`
+	Bindings map[string]Binding `json:"agent_bindings"`
 }
 
 // topLevelKeys is the allowlist of top-level JSON config keys.
@@ -246,7 +239,6 @@ var topLevelKeys = map[string]bool{
 	"journal":           true,
 	"provider_profiles": true,
 	"agent_bindings":    true,
-	"default_profile":   true,
 }
 
 var defaultGitHosts = []string{"github.com", "api.github.com"}
@@ -270,7 +262,6 @@ var agentConfigReservedKeys = []string{"mcp", "skills"}
 func defaultConfig() Config {
 	cfg := Config{}
 	cfg.Multica.BridgeName = DefaultBridgeName
-	cfg.Multica.Provider = DefaultMulticaProvider
 	cfg.Multica.MaxConcurrency = 3
 	cfg.AX.TaskTTL = 168 * time.Hour
 	cfg.AX.RunDeadline = time.Hour
@@ -320,7 +311,6 @@ func (c *Config) applyEnv(env []string) error {
 		"MULTICA_TOKEN":                  &c.Multica.Token,
 		"MULTICA_WORKSPACE_ID":           &c.Multica.WorkspaceID,
 		"MULTICA_BRIDGE_NAME":            &c.Multica.BridgeName,
-		"MULTICA_PROVIDER":               &c.Multica.Provider,
 		"ATENET_ROUTER_ENDPOINT":         &c.Atenet.RouterEndpoint,
 		"ATENET_ROUTER_CA_FILE":          &c.Atenet.RouterCAFile,
 		"ATENET_ROUTER_CLIENT_CERT_FILE": &c.Atenet.RouterClientCertFile,
@@ -389,6 +379,9 @@ func (c *Config) applyFile(data []byte) error {
 	// errors elsewhere in the document.
 	var top map[string]json.RawMessage
 	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&top); err != nil {
+		return err
+	}
+	if err := checkRemovedKeys(top); err != nil {
 		return err
 	}
 	for k := range top {
@@ -471,7 +464,38 @@ func (c *Config) applyFile(data []byte) error {
 	if fc.Bindings != nil {
 		c.Bindings = fc.Bindings
 	}
-	override(&c.DefaultProfile, fc.DefaultProfile)
+	return nil
+}
+
+// checkRemovedKeys rejects a key dropped with the single legacy runtime,
+// naming what replaced it. Malformed sections are left for the strict decode.
+func checkRemovedKeys(top map[string]json.RawMessage) error {
+	removed := func(key, replacement string) error {
+		return fmt.Errorf("config key %q was removed: %s", key, replacement)
+	}
+	if _, ok := top["default_profile"]; ok {
+		return removed("default_profile", "every claim runs with the profile of the runtime it arrived on")
+	}
+	var multica map[string]json.RawMessage
+	if json.Unmarshal(top["multica"], &multica) == nil {
+		for _, k := range []struct{ key, replacement string }{
+			{"native_runtimes", "every profile always registers its own runtime"},
+			{"legacy_runtime", "the single runtime is gone; bind agents to the runtime of their profile"},
+			{"provider", "each runtime is typed by its profile's harness (opencode, claude, codex)"},
+		} {
+			if _, ok := multica[k.key]; ok {
+				return removed("multica."+k.key, k.replacement)
+			}
+		}
+	}
+	var bindings map[string]map[string]json.RawMessage
+	if json.Unmarshal(top["agent_bindings"], &bindings) == nil {
+		for _, agentID := range slices.Sorted(maps.Keys(bindings)) {
+			if _, ok := bindings[agentID]["profile"]; ok {
+				return removed("agent_bindings."+agentID+".profile", "an agent runs with the profile of the runtime it is bound to")
+			}
+		}
+	}
 	return nil
 }
 
@@ -575,6 +599,7 @@ func (p Profile) normalized() Profile {
 		p.Harness = HarnessOpenCode
 	}
 	p.TaskImage = strings.TrimSpace(p.TaskImage)
+	p.RuntimeName = strings.TrimSpace(p.RuntimeName)
 	if p.GitHosts == nil {
 		p.GitHosts = slices.Clone(defaultGitHosts)
 	}
@@ -614,7 +639,7 @@ func normalizeHostAuth(in map[string]HostAuth) map[string]HostAuth {
 	return out
 }
 
-// validate checks the config and normalizes Multica.Provider in place.
+// validate checks the config.
 func (c *Config) validate() error {
 	if c.Multica.ServerURL == "" {
 		return errors.New("missing required field MULTICA_SERVER_URL")
@@ -624,15 +649,6 @@ func (c *Config) validate() error {
 	}
 	if c.Multica.Token == "" {
 		return errors.New("missing required field MULTICA_TOKEN")
-	}
-	// The server lowercases the provider and the client strictly checks the
-	// registration echo, so store the normalized value.
-	if strings.ContainsAny(c.Multica.Provider, " \t\r\n") {
-		return fmt.Errorf("MULTICA_PROVIDER %q must not contain whitespace", c.Multica.Provider)
-	}
-	c.Multica.Provider = NormalizeHost(c.Multica.Provider)
-	if c.Multica.Provider == "" {
-		return errors.New("MULTICA_PROVIDER is empty")
 	}
 	if c.Multica.MaxConcurrency <= 0 {
 		return fmt.Errorf("multica.max_concurrency (MAX_CONCURRENCY) must be positive, got %d", c.Multica.MaxConcurrency)
@@ -691,12 +707,6 @@ func (c *Config) validate() error {
 	if len(c.Profiles) == 0 {
 		return errors.New("missing required field provider_profiles")
 	}
-	if c.DefaultProfile == "" {
-		return errors.New("missing required field default_profile")
-	}
-	if _, ok := c.Profiles[c.DefaultProfile]; !ok {
-		return fmt.Errorf("default_profile %q not found in provider_profiles", c.DefaultProfile)
-	}
 	switch c.Journal.Backend {
 	case "", "sqlite":
 		if strings.TrimSpace(c.Journal.Path) == "" {
@@ -709,17 +719,24 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("journal.backend %q must be \"\" (sqlite), sqlite, or postgres", c.Journal.Backend)
 	}
+	multicaHost, _ := MulticaEgressHost(c.Multica.ServerURL)
 	for agentID, b := range c.Bindings {
-		if _, ok := c.Profiles[b.Profile]; !ok {
-			return fmt.Errorf("agent_bindings: agent %q bound to unknown profile %q", agentID, b.Profile)
-		}
+		hosts := map[string]bool{}
 		for i, cred := range b.Credentials {
 			if isBlank(cred.Host) {
 				return fmt.Errorf("agent_bindings: agent %q credential %d has no host", agentID, i)
 			}
-			if reason := deniedRuleHost(NormalizeHost(cred.Host), true); reason != "" {
+			host := NormalizeHost(cred.Host)
+			if reason := deniedRuleHost(host, true); reason != "" {
 				return fmt.Errorf("agent_bindings: agent %q credential host %q is not allowed: %s", agentID, cred.Host, reason)
 			}
+			if hosts[host] {
+				return fmt.Errorf("agent_bindings: agent %q declares credentials for host %q twice; the gateway rejects two rules sharing a hostname", agentID, host)
+			}
+			if host == multicaHost {
+				return fmt.Errorf("agent_bindings: agent %q credential host %q is the Multica server host, which carries the task token", agentID, host)
+			}
+			hosts[host] = true
 		}
 	}
 	for name, p := range c.Profiles {
@@ -798,7 +815,8 @@ func (c *Config) validateProfile(name string, p Profile) ([]*ateapipb.EgressRule
 	if err != nil {
 		return nil, err
 	}
-	credentialed, err := c.credentialedRuleSources(name, p)
+	multicaHost, _ := MulticaEgressHost(c.Multica.ServerURL)
+	credentialed, err := credentialedRuleSources(name, p, multicaHost)
 	if err != nil {
 		return nil, err
 	}
@@ -816,7 +834,24 @@ func (c *Config) validateProfile(name string, p Profile) ([]*ateapipb.EgressRule
 				name, host, prev, what)
 		}
 	}
-	return extraGatewayRules(name, p.ExtraGatewayRules, credentialed)
+	rules, err := extraGatewayRules(name, p.ExtraGatewayRules, credentialed)
+	if err != nil {
+		return nil, err
+	}
+	// Extra rules are never overridden, so an agent's credential on one of
+	// their hosts would fail every claim of that agent on this profile.
+	for i, rule := range rules {
+		for _, h := range EgressRuleHostnames(rule) {
+			host := NormalizeHost(h)
+			for _, agentID := range slices.Sorted(maps.Keys(c.Bindings)) {
+				if slices.ContainsFunc(c.Bindings[agentID].Credentials, func(cred HostCredential) bool { return NormalizeHost(cred.Host) == host }) {
+					return nil, fmt.Errorf("agent_bindings: agent %q credential host %q is selected by profile %q extra_gateway_rules[%d]; extra rules extend the rule set but never override a credential",
+						agentID, host, name, i)
+				}
+			}
+		}
+	}
+	return rules, nil
 }
 
 // validateModelProvider checks that model_provider derives a usable model
@@ -942,6 +977,34 @@ func (p Profile) EffectiveHarness() string {
 		return HarnessOpenCode
 	}
 	return p.Harness
+}
+
+// NativeProvider is the Multica provider type native to the profile's
+// harness, so Multica offers that provider's model and thinking pickers.
+func (p Profile) NativeProvider() string {
+	switch p.EffectiveHarness() {
+	case HarnessClaudeCode:
+		return "claude"
+	case HarnessCodex:
+		return "codex"
+	default:
+		return "opencode"
+	}
+}
+
+// NativeRuntimeName is the display name of the native runtime of profile name.
+func (p Profile) NativeRuntimeName(name string) string {
+	if p.RuntimeName != "" {
+		return p.RuntimeName
+	}
+	label := "OpenCode"
+	switch p.EffectiveHarness() {
+	case HarnessClaudeCode:
+		label = "Claude Code"
+	case HarnessCodex:
+		label = "Codex"
+	}
+	return fmt.Sprintf("%s (AX, %s)", label, name)
 }
 
 // HarnessModel is the model reference the profile's harness expects: OpenCode
@@ -1164,27 +1227,15 @@ func (c HostCredential) AuthHeader() (header, prefix string) {
 	return AuthHeader(c.Header, c.Prefix)
 }
 
-// ProfileFor returns the profile for a Multica agent ID (explicit binding, else default).
-func (c Config) ProfileFor(agentID string) (Profile, error) {
-	if b, ok := c.Bindings[agentID]; ok {
-		if p, ok := c.Profiles[b.Profile]; ok {
-			return p, nil
-		}
-		return Profile{}, fmt.Errorf("agent %q bound to unknown profile %q", agentID, b.Profile)
-	}
-	if p, ok := c.Profiles[c.DefaultProfile]; ok {
-		return p, nil
-	}
-	return Profile{}, fmt.Errorf("no profile configured for agent %q", agentID)
-}
-
 func isBlank(s string) bool {
 	return strings.TrimSpace(s) == ""
 }
 
-// LoopbackHost reports whether host is localhost or a loopback IP.
+// LoopbackHost reports whether host is localhost, a localhost subdomain
+// (RFC 6761) or a loopback IP.
 func LoopbackHost(host string) bool {
-	if host == "localhost" {
+	host = strings.ToLower(host)
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)

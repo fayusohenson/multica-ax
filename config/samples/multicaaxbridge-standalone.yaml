@@ -1,0 +1,24 @@
+# A bridge that connects with a token Secret. It registers one Multica runtime
+# per listed profile and sets their visibility itself.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXBridge
+metadata:
+  name: workspace-ws-demo-1
+  namespace: multica-system
+spec:
+  bridgeClassName: standard
+  standalone:
+    serverURL: https://multica.example.com
+    # Secrets from token-secret.yaml. The key defaults to "token"; without
+    # workspaceID the token Secret's workspaceID key is used.
+    tokenSecretRef:
+      name: workspace-token
+  agentServerPasswordSecretRef:
+    name: workspace-server-password
+  profiles:
+    - name: anthropic-main
+    - name: openai-gateway
+    - name: claude-code
+  # Publishes each profile's runtime ID under the profile name.
+  runtimeIDsConfigMap:
+    name: workspace-ws-demo-1-runtime-ids

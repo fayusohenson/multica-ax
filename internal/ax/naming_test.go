@@ -52,16 +52,15 @@ func TestTaskName(t *testing.T) {
 	})
 }
 
-// Two runtimes on one workspace get distinct names for the same issue, and a
-// runtime's names are stable; a UUID issue ID still fits without hashing.
+// Two bridges on one workspace get distinct names for the same issue, and a
+// bridge's names are stable; a UUID issue ID still fits without hashing.
 func TestTaskNameRuntimeKey(t *testing.T) {
 	const issue = "0b6f3c2e-8d4a-4f5e-9a1b-2c3d4e5f6a7b"
-	a := RuntimeKey("ws-1", "Multica AX", "multica_ax")
-	require.Equal(t, a, RuntimeKey("ws-1", "Multica AX", "multica_ax"), "stable across restarts")
+	a := RuntimeKey("ws-1", "Multica AX")
+	require.Equal(t, a, RuntimeKey("ws-1", "Multica AX"), "stable across restarts")
 	for _, other := range []string{
-		RuntimeKey("ws-1", "Second", "multica_ax"),
-		RuntimeKey("ws-1", "Multica AX", "other"),
-		RuntimeKey("ws-2", "Multica AX", "multica_ax"),
+		RuntimeKey("ws-1", "Second"),
+		RuntimeKey("ws-2", "Multica AX"),
 	} {
 		require.NotEqual(t, a, other)
 		x, err := TaskName(a, "issue", issue)

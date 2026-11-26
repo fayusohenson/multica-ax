@@ -8,10 +8,12 @@ import (
 )
 
 // envNotes returns the prompt paragraph that makes the sandbox tooling, the
-// network preset and the Multica CLI discoverable. Only issue and squad runs
-// get it: chat runs have no issue to act on.
+// network preset and the Multica CLI discoverable. Chat and quick-create runs
+// get none.
 func envNotes(p config.Profile, kind string) string {
-	if kind != multicaclient.KindIssue && kind != multicaclient.KindSquad {
+	switch kind {
+	case multicaclient.KindIssue, multicaclient.KindSquad, multicaclient.KindAutopilot, multicaclient.KindDoc:
+	default:
 		return ""
 	}
 	var b strings.Builder
@@ -22,7 +24,11 @@ func envNotes(p config.Profile, kind string) string {
 	case config.NetworkProfileLocked:
 		// Registries are unreachable, so promise none.
 	}
-	b.WriteString(" You may call the Multica API with the multica CLI to comment on this issue or update its status; your Multica credentials are injected automatically, so never ask for a token.")
+	if kind == multicaclient.KindAutopilot || kind == multicaclient.KindDoc {
+		b.WriteString(" Your Multica credentials are injected automatically for the multica CLI, so never ask for a token.")
+	} else {
+		b.WriteString(" You may call the Multica API with the multica CLI to comment on this issue or update its status; your Multica credentials are injected automatically, so never ask for a token.")
+	}
 	return b.String()
 }
 

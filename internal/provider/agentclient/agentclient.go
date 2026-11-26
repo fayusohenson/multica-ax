@@ -238,6 +238,7 @@ func toProviderEvent(e agentapi.Event) provider.Event {
 		Cancelled: e.Cancelled,
 		Tool:      e.Tool,
 		CallID:    e.CallID,
+		Usage:     e.Usage,
 	}
 	for _, f := range e.Files {
 		out.Files = append(out.Files, provider.FileRef{URI: f.URI, MIME: f.MIME, Name: f.Name})

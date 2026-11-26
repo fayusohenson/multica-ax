@@ -8,6 +8,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/journal"
@@ -158,6 +160,10 @@ type Orchestrator struct {
 	gatewaysMu      sync.Mutex
 	gatewaysEnsured map[string]string
 
+	// supplements maps a polling task's ID to its supplement queue.
+	supplementsMu sync.Mutex
+	supplements   map[string]*supplementQueue
+
 	// Cadences and budgets; tests shorten them.
 	submitAttempts      int
 	submitInterval      time.Duration
@@ -168,6 +174,7 @@ type Orchestrator struct {
 	heartbeatInterval   time.Duration
 	cancelWait          time.Duration
 	taskStatusInterval  time.Duration
+	supplementInterval  time.Duration
 	ttlInterval         time.Duration
 	taskSettleInterval  time.Duration
 	resumeRetryBudget   time.Duration
@@ -272,7 +279,7 @@ func New(d Deps) *Orchestrator {
 		logger:              d.Logger,
 		multicaEgressHost:   multicaHost,
 		multicaEgressPort:   config.MulticaEgressPort(d.Cfg.Multica.ServerURL),
-		runtimeKey:          ax.RuntimeKey(d.Cfg.Multica.WorkspaceID, d.Cfg.Multica.BridgeName, d.Cfg.Multica.Provider),
+		runtimeKey:          ax.RuntimeKey(d.Cfg.Multica.WorkspaceID, d.Cfg.Multica.BridgeName),
 		submitAttempts:      defaultSubmitAttempts,
 		submitInterval:      defaultSubmitInterval,
 		submitWindow:        defaultSubmitWindow,
@@ -282,6 +289,7 @@ func New(d Deps) *Orchestrator {
 		heartbeatInterval:   multicaclient.HeartbeatInterval,
 		cancelWait:          defaultCancelWait,
 		taskStatusInterval:  defaultStatusPollInterval,
+		supplementInterval:  defaultSupplementPollInterval,
 		ttlInterval:         defaultTTLInterval,
 		taskSettleInterval:  defaultTaskSettleInterval,
 		resumeRetryBudget:   defaultResumeRetryBudget,
@@ -348,7 +356,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 
 	// Everything up to CreateRun is validation and derivation with no durable
 	// side effects, so bad server data fails the claim cleanly.
-	profileName, profile, binding, live, err := o.resolveProfile(task.AgentID)
+	profileName, profile, binding, live, err := o.resolveProfile(task.AgentID, task.RuntimeID)
 	if err != nil {
 		return err
 	}
@@ -356,9 +364,11 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	if err != nil {
 		return err
 	}
-	if err := validateRepoURL(task.RepoURL); err != nil {
+	repos, repoNotices, err := usableRepos(task.Repos)
+	if err != nil {
 		return err
 	}
+	task.Repos = repos
 	// A derivation error must fail the claim: an under-derived rule set would
 	// silently deny-all (or over-allow) the task.
 	rules, err := o.deriveGatewayRules(ctx, taskName, profileName, profile, binding, task.AgentID)
@@ -370,7 +380,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		return err
 	}
 
-	agentNotices := slices.Clone(envWarnings)
+	agentNotices := slices.Concat(envWarnings, repoNotices)
 	// Only models the runtime offers for this profile's harness may reach the
 	// provider; anything else falls back to the profile's model with a notice.
 	if task.AgentModel != "" && !modelOffered(live, profile, task.AgentModel) {
@@ -379,6 +389,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		agentNotices = append(agentNotices, fmt.Sprintf("model %q is not offered by this runtime; the profile's model is used", task.AgentModel))
 		task.AgentModel = ""
 	}
+	agentNotices = append(agentNotices, unsupportedFeatureNotices(task, profile)...)
 
 	// Hydrate before journaling so the issue revision marker is durable.
 	if task.Kind == journal.RunKindIssue {
@@ -398,7 +409,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		return fmt.Errorf("orchestrator: marshal task payload: %w", err)
 	}
 
-	currentFP := runFingerprint(profileName, profile, live, shape, rules, task.RepoURL)
+	currentFP := runFingerprint(profileName, profile, live, shape, rules, task.Repos)
 	unlockTask, err := o.taskLocks.lock(ctx, taskName)
 	if err != nil {
 		return fmt.Errorf("orchestrator: wait for task %q: %w", taskName, err)
@@ -491,7 +502,7 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 	agentNotices = append(agentNotices, notices...)
 
 	// A quick-create run only files an issue, so it skips the clone.
-	if fresh && task.RepoURL != "" && !r.BootstrapDone && r.Kind != journal.RunKindQuickCreate {
+	if fresh && len(task.Repos) > 0 && !r.BootstrapDone && r.Kind != journal.RunKindQuickCreate {
 		if err := o.bootstrapWorkspace(ctx, &r, sess, task); err != nil {
 			if !isRemoteTermination(err) {
 				o.markFailed(ctx, r.ID)
@@ -524,21 +535,113 @@ func (o *Orchestrator) HandleTask(ctx context.Context, task multicaclient.Task) 
 		return err
 	}
 
+	var supplements *supplementQueue
+	if task.SupplementCapable {
+		q, release := o.registerSupplements(task.TaskID)
+		defer release()
+		supplements = q
+	}
+	// Supplements claimed during a turn are delivered as one more turn of the
+	// same session; the run ends at a turn_end with none queued.
 	turn := &turnState{Cursor: r.EventCursor}
-	if err := o.streamLoop(ctx, &r, sess, turn); err != nil {
-		// A remote termination already persisted its terminal status.
-		if !isRemoteTermination(err) {
-			o.markFailed(ctx, r.ID)
+	var completed *turnState
+	// finalCtx finishes the run; keepCompletedTurn swaps it for a detached one
+	// once the run deadline has ended the follow-up.
+	finalCtx, cancelFinal := ctx, context.CancelFunc(func() {})
+	defer func() { cancelFinal() }()
+	for {
+		stopPoll := o.pollSupplements(ctx, &r, task, supplements)
+		err := o.streamLoop(ctx, &r, sess, turn)
+		stopPoll()
+		if err != nil {
+			o.ackSupplements(ctx, &r, task, supplements.drain(), false, multicaclient.SupplementTurnEnded)
+			// A failed follow-up keeps the completed turn unless the run was
+			// cancelled; a lost stream already posted its notice.
+			if completed != nil && !errors.Is(ctx.Err(), context.Canceled) && !isRemoteTermination(err) {
+				o.logger.Warn("supplement turn failed; finalizing the completed turn", "run", r.ID, "error", err)
+				notice := "The follow-up turn failed; the result below is from the turn completed before it."
+				if errors.Is(err, errStreamLost) {
+					notice = ""
+				}
+				var kept bool
+				finalCtx, cancelFinal, kept = o.keepCompletedTurn(ctx, &r, notice, "supplement-turn-failed")
+				if kept {
+					turn = completed
+					break
+				}
+			}
+			// A remote termination already persisted its terminal status and
+			// reported the usage.
+			if !isRemoteTermination(err) {
+				o.markFailed(ctx, r.ID)
+				o.reportUsage(ctx, &r, task, r.Usage)
+			}
+			return err
 		}
-		return err
+		// One more pass catches a supplement that arrived after the last poll.
+		if supplements != nil && !supplements.isUnavailable() {
+			o.claimSupplements(ctx, nil, &r, task, supplements)
+		}
+		batch := supplements.drain()
+		if len(batch) == 0 {
+			break
+		}
+		if err := o.submitSupplementTurn(ctx, &r, sess, supplementPrompt(batch)); err != nil {
+			// An unconfirmed submission may still have reached the agent.
+			reason := multicaclient.SupplementProviderRejected
+			if errors.Is(err, errSubmitUnconfirmed) {
+				reason = multicaclient.SupplementTimeout
+			}
+			o.ackSupplements(ctx, &r, task, batch, false, reason)
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				// The completed turn is durable, so an undelivered follow-up never fails the run.
+				o.logger.Warn("supplement submission failed; finalizing the completed turn", "run", r.ID, "error", err)
+				var kept bool
+				finalCtx, cancelFinal, kept = o.keepCompletedTurn(ctx, &r,
+					"A follow-up comment could not be delivered to the agent; it was recorded as undelivered.", "supplement-undelivered")
+				if kept {
+					break
+				}
+			}
+			o.markFailed(ctx, r.ID)
+			o.reportUsage(ctx, &r, task, r.Usage)
+			return err
+		}
+		o.ackSupplements(ctx, &r, task, batch, true, "")
+		done := *turn
+		completed = &done
+		turn = &turnState{Cursor: r.EventCursor, Files: slices.Clone(turn.Files)}
 	}
 
-	if err := o.finalize(ctx, &r, task, sess, turn); err != nil {
+	if err := o.finalize(finalCtx, &r, task, sess, turn); err != nil {
 		o.markFailed(ctx, r.ID)
 		return err
 	}
-	_ = sess.Close(ctx)
+	_ = sess.Close(finalCtx)
 	return nil
+}
+
+// completedTurnFinalizeTimeout bounds finalizing a completed turn after the
+// run deadline ended its follow-up.
+const completedTurnFinalizeTimeout = 2 * time.Minute
+
+// keepCompletedTurn makes the completed turn the run's outcome after a failed
+// follow-up: it restores the finalizing status the turn left, which the
+// follow-up's submission overwrote, and posts the notice, if any. It reports
+// false when the run is already terminal. The returned context finalizes the
+// run and is detached once the run deadline has passed.
+func (o *Orchestrator) keepCompletedTurn(ctx context.Context, r *journal.Run, notice, noticeKey string) (context.Context, context.CancelFunc, bool) {
+	fctx, cancel := ctx, context.CancelFunc(func() {})
+	if ctx.Err() != nil {
+		fctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), completedTurnFinalizeTimeout)
+	}
+	kept, err := o.restoreCompletedTurn(fctx, r, notice, noticeKey)
+	if err != nil {
+		// finalize still completes the durable turn and writes done.
+		o.logger.Warn("restore finalizing status failed", "run", r.ID, "error", err)
+		return fctx, cancel, true
+	}
+	return fctx, cancel, kept
 }
 
 // fullTurnPrompt is the task prompt plus its attachment blocks and the
@@ -676,60 +779,122 @@ func (o *Orchestrator) HeartbeatLoop(ctx context.Context) {
 	}
 }
 
-// sendHeartbeat performs one heartbeat and answers a pending model-list
+// sendHeartbeat heartbeats every runtime and answers each pending model-list
 // request right away: the server expires such requests 30s after creation.
+// Readiness advances only when no runtime is gone.
 func (o *Orchestrator) sendHeartbeat(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	ack, err := o.multica.Heartbeat(ctx)
+	beats, err := o.multica.Heartbeat(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
-			o.logger.Warn("heartbeat failed", "error", err)
+		o.logger.Warn("heartbeat failed", "error", err)
+		return
+	}
+	acked, gone := false, false
+	for _, beat := range beats {
+		switch {
+		case multicaclient.IsNotFound(beat.Err):
+			o.MarkRuntimeGone(beat.RuntimeID)
+			gone = true
+		case beat.Err != nil:
+			if ctx.Err() == nil {
+				o.logger.Warn("heartbeat failed", "runtime_id", beat.RuntimeID, "error", beat.Err)
+			}
+		default:
+			acked = true
+			if req := beat.Ack.PendingModelList; req != nil && req.ID != "" {
+				o.reportModelList(ctx, beat.RuntimeID, req.ID)
+			}
 		}
-		return
 	}
-	if ack.RuntimeGone {
-		// Not a success: readiness gates on LastHeartbeat, and a runtime whose
-		// server-side row was deleted receives no claims until setup re-registers it.
-		o.logger.Warn("multica reports the runtime row as gone; readiness degraded until setup re-registers this runtime")
-		return
-	}
-	o.lastHeartbeatNanos.Store(time.Now().UnixNano())
-	if ack.PendingModelList == nil || ack.PendingModelList.ID == "" {
-		return
-	}
-	runtimeID := o.multica.RuntimeID()
-	if runtimeID == "" {
-		return
-	}
-	hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer hcancel()
-	if err := o.multica.ReportModelList(hctx, runtimeID, ack.PendingModelList.ID, o.modelCatalog(), true, ""); err != nil {
-		o.logger.Warn("model list report failed", "request", ack.PendingModelList.ID, "error", err)
+	if acked && !gone {
+		o.lastHeartbeatNanos.Store(time.Now().UnixNano())
 	}
 }
 
-// modelCatalog lists each distinct non-empty profile model once, badging the
-// default profile's model as Default.
-func (o *Orchestrator) modelCatalog() []multicaclient.ModelEntry {
+// reportModelList answers one runtime's model-list request with its catalog.
+func (o *Orchestrator) reportModelList(ctx context.Context, runtimeID, requestID string) {
+	hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer hcancel()
+	models, errMsg := o.modelCatalog(runtimeID), ""
+	if models == nil {
+		errMsg = "the runtime's profile is not configured"
+	}
+	if err := o.multica.ReportModelList(hctx, runtimeID, requestID, models, errMsg == "", errMsg); err != nil {
+		o.logger.Warn("model list report failed", "runtime_id", runtimeID, "request", requestID, "error", err)
+	}
+}
+
+// modelCatalog is the catalog of runtimeID's profile: its model as the
+// default, then every other model it can route, each with the harness's
+// thinking levels and, for Codex, the service tiers. It is nil when the
+// runtime's profile is no longer configured.
+func (o *Orchestrator) modelCatalog(runtimeID string) []multicaclient.ModelEntry {
 	live := o.liveConfig()
-	models := make([]multicaclient.ModelEntry, 0, len(live.Profiles))
-	index := map[string]int{}
+	name, _ := o.runtimeProfile(runtimeID)
+	p, ok := live.Profiles[name]
+	if !ok {
+		return nil
+	}
+	models := []multicaclient.ModelEntry{{ID: p.Model, Label: p.Model, Default: true}}
 	for _, name := range slices.Sorted(maps.Keys(live.Profiles)) {
 		model := live.Profiles[name].Model
-		if model == "" {
+		if model == "" || slices.ContainsFunc(models, func(m multicaclient.ModelEntry) bool { return m.ID == model }) || !modelOffered(live, p, model) {
 			continue
 		}
-		isDefault := name == live.DefaultProfile
-		if i, ok := index[model]; ok {
-			models[i].Default = models[i].Default || isDefault
-			continue
+		models = append(models, multicaclient.ModelEntry{ID: model, Label: model})
+	}
+	harness := harnessOf(p)
+	thinking := &multicaclient.ThinkingCatalog{}
+	for _, level := range thinkingLevels[harness] {
+		thinking.SupportedLevels = append(thinking.SupportedLevels, multicaclient.ThinkingLevel{Value: level, Label: thinkingLabel(level)})
+	}
+	for i := range models {
+		models[i].Thinking = thinking
+		if harness == config.HarnessCodex {
+			models[i].ServiceTiers = codexServiceTiers
 		}
-		index[model] = len(models)
-		models = append(models, multicaclient.ModelEntry{ID: model, Label: model, Default: isDefault})
 	}
 	return models
+}
+
+func thinkingLabel(level string) string {
+	if level == "xhigh" {
+		return "Extra high"
+	}
+	return strings.ToUpper(level[:1]) + level[1:]
+}
+
+// thinkingLevels are the levels each harness's native provider accepts.
+var thinkingLevels = map[string][]string{
+	config.HarnessClaudeCode: {"low", "medium", "high", "xhigh", "max"},
+	config.HarnessCodex:      {"minimal", "low", "medium", "high", "xhigh"},
+	config.HarnessOpenCode:   {"low", "medium", "high"},
+}
+
+var codexServiceTiers = []multicaclient.ServiceTier{{ID: "priority", Name: "Fast"}, {ID: "default", Name: "Standard"}}
+
+// reasoningConfig is the claim's thinking level and service tier as the run
+// applies them: only values the harness accepts, the tier only on Codex.
+func reasoningConfig(task multicaclient.Task, p config.Profile) (thinking, tier string) {
+	harness := harnessOf(p)
+	if thinkingSupported(harness, task.ThinkingLevel) {
+		thinking = task.ThinkingLevel
+	}
+	if harness == config.HarnessCodex && agentapi.IsConfigWord(task.ServiceTier) {
+		tier = task.ServiceTier
+	}
+	return thinking, tier
+}
+
+// thinkingSupported reports whether harness accepts level. OpenCode takes any
+// variant its model defines, so only the wire format is checked.
+func thinkingSupported(harness, level string) bool {
+	if harness == config.HarnessOpenCode {
+		return agentapi.IsConfigWord(level)
+	}
+	return slices.Contains(thinkingLevels[harness], level)
 }
 
 // modelOffered reports whether a profile with the same harness as p offers
@@ -750,6 +915,35 @@ func modelOffered(live config.Config, p config.Profile, model string) bool {
 	return false
 }
 
+// unsupportedFeatureNotices names the claim's features the run ignores.
+func unsupportedFeatureNotices(task multicaclient.Task, p config.Profile) []string {
+	var notices []string
+	if task.PluginHookTools {
+		notices = append(notices, "plugin hook tools are not available on this runtime")
+	}
+	if task.RemoteMCPConnections {
+		notices = append(notices, "remote MCP connections are not available on this runtime")
+	}
+	if task.CustomEnv {
+		notices = append(notices, "the agent's custom environment variables are not passed on this runtime; declare credentials as agent credentials for egress")
+	}
+	if task.CustomArgs {
+		notices = append(notices, "the agent's custom CLI arguments are not passed on this runtime")
+	}
+	thinking, tier := reasoningConfig(task, p)
+	if task.ThinkingLevel != "" && thinking == "" {
+		notices = append(notices, fmt.Sprintf("thinking level %q is not supported by this runtime's harness; the default is used", task.ThinkingLevel))
+	}
+	switch {
+	case task.ServiceTier == "" || tier != "":
+	case harnessOf(p) != config.HarnessCodex:
+		notices = append(notices, fmt.Sprintf("service tier %q is not supported on this runtime", task.ServiceTier))
+	default:
+		notices = append(notices, fmt.Sprintf("service tier %q is not a valid service tier; the default is used", task.ServiceTier))
+	}
+	return notices
+}
+
 // harnessOf is the profile's harness; loaded profiles are normalized, but one
 // built in code may leave it empty, which means OpenCode.
 func harnessOf(p config.Profile) string {
@@ -757,6 +951,16 @@ func harnessOf(p config.Profile) string {
 		return config.HarnessOpenCode
 	}
 	return p.Harness
+}
+
+// MarkRuntimeGone degrades readiness after Multica reports a runtime row
+// deleted: readiness gates on LastHeartbeat, and such a runtime receives no
+// claims until setup re-registers it.
+func (o *Orchestrator) MarkRuntimeGone(runtimeID string) {
+	o.lastHeartbeatNanos.Store(0)
+	profile, _ := o.runtimeProfile(runtimeID)
+	o.logger.Warn("multica reports the runtime row as gone; readiness degraded until setup re-registers this runtime",
+		"runtime_id", runtimeID, "profile", profile)
 }
 
 // LastHeartbeat returns the time of the last successful heartbeat, or the zero
@@ -769,20 +973,20 @@ func (o *Orchestrator) LastHeartbeat() time.Time {
 	return time.Unix(0, n).UTC()
 }
 
-// ReloadConfig atomically swaps the reloadable configuration: profiles,
-// bindings and default_profile. In-flight runs keep the profile they resolved.
+// ReloadConfig atomically swaps the reloadable configuration: profiles and
+// bindings. In-flight runs keep the profile they resolved.
 func (o *Orchestrator) ReloadConfig(cfg config.Config) {
 	next := o.liveConfig()
 	next.Profiles = cfg.Profiles
 	next.Bindings = cfg.Bindings
-	next.DefaultProfile = cfg.DefaultProfile
 	o.liveCfg.Store(&next)
 }
 
 // finalize finishes a successful turn: surface semantics, chat artifact
-// delivery, CompleteTask, the done mark and the task suspend. The outcome was
-// committed durably when turn_end was observed, so reconciliation can finish a
-// finalizing run without replaying non-idempotent surface writes.
+// delivery, the usage report, CompleteTask, the done mark and the task
+// suspend. The outcome was committed durably when turn_end was observed, so
+// reconciliation can finish a finalizing run without replaying non-idempotent
+// surface writes.
 func (o *Orchestrator) finalize(ctx context.Context, r *journal.Run, task multicaclient.Task, sess provider.Session, turn *turnState) error {
 	if err := o.onFinalize(ctx, r, task, turn.FinalText); err != nil {
 		return err
@@ -797,6 +1001,7 @@ func (o *Orchestrator) finalize(ctx context.Context, r *journal.Run, task multic
 		output = delivered
 	}
 
+	o.reportUsage(ctx, r, task, r.Usage)
 	if err := o.multica.CompleteTask(ctx, task, output); err != nil {
 		return fmt.Errorf("orchestrator: complete task %q: %w", r.TaskID, err)
 	}
@@ -833,45 +1038,79 @@ func (o *Orchestrator) finalize(ctx context.Context, r *journal.Run, task multic
 	return nil
 }
 
-// resolveProfile returns the profile name, profile and binding for an agent
-// from the live configuration, plus that configuration.
-func (o *Orchestrator) resolveProfile(agentID string) (string, config.Profile, config.Binding, config.Config, error) {
+// resolveProfile returns the profile of the runtime an agent was claimed on,
+// the agent's binding and the live configuration they come from.
+func (o *Orchestrator) resolveProfile(agentID, runtimeID string) (string, config.Profile, config.Binding, config.Config, error) {
 	live := o.liveConfig()
-	p, err := live.ProfileFor(agentID)
-	if err != nil {
-		return "", config.Profile{}, config.Binding{}, live, fmt.Errorf("orchestrator: resolve profile: %w", err)
+	name, ok := o.runtimeProfile(runtimeID)
+	if !ok {
+		return "", config.Profile{}, config.Binding{}, live, fmt.Errorf("orchestrator: resolve profile: runtime %q is not registered by this bridge", runtimeID)
 	}
-	name := live.DefaultProfile
-	binding := live.Bindings[agentID]
-	if binding.Profile != "" {
-		name = binding.Profile
+	p, ok := live.Profiles[name]
+	if !ok {
+		return "", config.Profile{}, config.Binding{}, live, fmt.Errorf("orchestrator: resolve profile: runtime %q serves profile %q, which is not configured", runtimeID, name)
 	}
-	return name, p, binding, live, nil
+	return name, p, live.Bindings[agentID], live, nil
+}
+
+// runtimeProfile returns the profile a registered runtime serves; false for
+// unknown IDs.
+func (o *Orchestrator) runtimeProfile(runtimeID string) (string, bool) {
+	for _, rt := range o.multica.Runtimes() {
+		if rt.ID == runtimeID {
+			return rt.Profile, true
+		}
+	}
+	return "", false
 }
 
 // bootstrap sends the idempotent clone command as a fresh workspace's first
 // prompt.
 func (o *Orchestrator) bootstrap(ctx context.Context, sess provider.Session, task multicaclient.Task) error {
-	prompt := "Prepare the workspace in /workspace by running this (idempotent):\n\n" + bootstrapScript(task.RepoURL)
+	prompt := "Prepare the workspace in /workspace by running this (idempotent):\n\n" + bootstrapScript(task.Repos)
 	if _, err := sess.SendPrompt(ctx, prompt); err != nil {
 		return fmt.Errorf("orchestrator: bootstrap clone: %w", err)
 	}
 	return nil
 }
 
-// bootstrapScript clones repoURL into the working directory, which already
-// holds the skills materializeAgentConfig wrote: git clone refuses a
-// non-empty directory, so it clones into a temporary directory, git-excludes
-// those skills (and the temporary directories) so agents do not
-// commit them, checks out into the workspace and moves .git in last, so .git
-// means the bootstrap completed. A rerun only fetches; a rerun after a dead
+// bootstrapScript clones one repository into the working directory, or
+// several into a subdirectory each, named by Repo.Name, failing on the first
+// failed clone.
+func bootstrapScript(repos []multicaclient.Repo) string {
+	if len(repos) == 1 {
+		return cloneScript(repos[0], true) + "\n"
+	}
+	var b strings.Builder
+	b.WriteString("set -e\n")
+	for _, repo := range repos {
+		dir := shellQuote("./" + repo.Name)
+		b.WriteString("(mkdir -p " + dir + " && cd " + dir + " && " + cloneScript(repo, false) + ")\n")
+	}
+	return b.String()
+}
+
+// cloneScript clones repo into the current directory, which at the workspace
+// root already holds the skills materializeAgentConfig wrote: git clone
+// refuses a non-empty directory, so it clones into a temporary directory,
+// git-excludes those skills (root only) and the temporary directories so
+// agents do not commit them, checks out in place and moves .git in last, so
+// .git means the clone completed. A rerun only fetches; a rerun after a dead
 // attempt removes its temporary directory and starts over.
-func bootstrapScript(repoURL string) string {
+func cloneScript(repo multicaclient.Repo, root bool) string {
+	args := "-q --no-checkout "
+	if repo.Ref != "" {
+		args += "--branch " + shellQuote(repo.Ref) + " "
+	}
+	excludes := "'/.clone.*/'"
+	if root {
+		excludes = "'/" + skillsDirPrefix + "*/' " + excludes
+	}
 	return "if [ ! -d .git ]; then rm -rf .clone.* && d=$(mktemp -d \"$PWD/.clone.XXXXXX\")" +
-		" && git clone -q --no-checkout " + shellQuote(repoURL) + ` "$d" && mkdir -p "$d/.git/info"` +
-		` && printf '%s\n' '/` + skillsDirPrefix + `*/' '/.clone.*/' >> "$d/.git/info/exclude"` +
+		" && git clone " + args + shellQuote(repo.URL) + ` "$d" && mkdir -p "$d/.git/info"` +
+		` && printf '%s\n' ` + excludes + ` >> "$d/.git/info/exclude"` +
 		` && git --git-dir="$d/.git" --work-tree=. reset -q --hard && mv "$d/.git" . && rm -rf "$d"` +
-		"; else git fetch -q origin; fi\n"
+		"; else git fetch -q origin; fi"
 }
 
 // shellQuote single-quotes s for a POSIX shell.

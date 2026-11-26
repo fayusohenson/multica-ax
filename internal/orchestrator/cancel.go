@@ -76,15 +76,17 @@ func (o *Orchestrator) handleCrash(ctx context.Context, r *journal.Run) error {
 			"run failed because its task crashed while the bridge was down; trigger it again")
 	}
 
-	profileName, profile, binding, live, err := o.resolveProfile(r.AgentID)
-	if err != nil {
-		return err
+	// The run keeps the profile it resolved at claim time.
+	live := o.liveConfig()
+	profile, ok := live.Profiles[r.Profile]
+	if !ok {
+		return o.failCrashRecovery(ctx, r, fmt.Errorf("orchestrator: profile %q of run %q is not configured", r.Profile, r.ID))
 	}
-	rules, err := o.deriveGatewayRules(ctx, r.ActorName, profileName, profile, binding, r.AgentID)
+	rules, err := o.deriveGatewayRules(ctx, r.ActorName, r.Profile, profile, live.Bindings[r.AgentID], r.AgentID)
 	if err != nil {
 		return o.failCrashRecovery(ctx, r, err)
 	}
-	shape, _, err := taskShapeFor(live, profileName, rules)
+	shape, _, err := taskShapeFor(live, r.Profile, rules)
 	if err != nil {
 		return o.failCrashRecovery(ctx, r, err)
 	}

@@ -1,4 +1,4 @@
-// Command multica-ax runs the bridge: it registers a cloud runtime with
+// Command multica-ax runs the bridge: it registers its cloud runtimes with
 // Multica, claims tasks, and executes each one in an AX actor.
 package main
 
@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -48,7 +49,8 @@ const (
 	// cancelDrainTimeout bounds the wait for cancelled runs to fail themselves.
 	cancelDrainTimeout = 30 * time.Second
 
-	suspendTimeout = 30 * time.Second
+	suspendTimeout    = 30 * time.Second
+	deregisterTimeout = 10 * time.Second
 )
 
 // drainTimeout derives the shutdown drain window from the run deadline,
@@ -142,14 +144,20 @@ func run(args []string) int {
 	}
 
 	mc := multicaclient.New(cfg, nil)
-	runtimeID, err := mc.Register(ctx, multicaclient.RegisterRequest{
-		WorkspaceID: cfg.Multica.WorkspaceID,
-		DeviceName:  cfg.Multica.BridgeName,
-	})
+	runtimes, err := multicaclient.RegisterRuntimes(ctx, mc, cfg)
 	if err != nil {
 		return startupFailed("register runtime", err)
 	}
-	logger.Info("runtime registered", "runtime_id", runtimeID)
+	for _, rt := range runtimes {
+		logger.Info("runtime registered", "runtime_id", rt.ID, "provider", rt.Provider, "profile", rt.Profile)
+	}
+	deregister := func() {
+		dctx, cancel := context.WithTimeout(context.Background(), deregisterTimeout)
+		defer cancel()
+		if err := mc.Deregister(dctx); err != nil {
+			logger.Warn("deregister runtime", "error", err)
+		}
+	}
 
 	routers := &routerClients{byTask: map[string]*http.Client{}}
 	defer routers.closeAll()
@@ -183,6 +191,15 @@ func run(args []string) int {
 	// let the runtime go offline.
 	var bg sync.WaitGroup
 	bg.Go(func() { orch.HeartbeatLoop(ctx) })
+	bg.Go(func() {
+		err := mc.WakeLoop(ctx, multicaclient.WakeHooks{
+			SupplementAvailable: orch.WakeSupplements,
+			RuntimeGone:         orch.MarkRuntimeGone,
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			logger.Warn("multica wake socket stopped", "error", err)
+		}
+	})
 
 	// Recovery runs in the background holding its tasks' locks, so claiming
 	// starts at once. It is never fatal: one unrecoverable run must not stop
@@ -192,6 +209,7 @@ func run(args []string) int {
 	case errors.Is(err, context.Canceled):
 		logger.Info("startup canceled")
 		bg.Wait()
+		deregister()
 		return 0
 	case err != nil:
 		logger.Error("startup reconcile incomplete", "error", err)
@@ -256,6 +274,8 @@ func run(args []string) int {
 		logger.Warn("suspend idle tasks", "error", err)
 	}
 	cancel()
+
+	deregister()
 
 	logger.Info("bridge stopped")
 	return exitCode
@@ -379,9 +399,10 @@ func drain(errCh <-chan error, pending int, timeout time.Duration, logger *slog.
 	return 0, failed
 }
 
-// reloadLoop applies the configuration on SIGHUP and logs the changes that
-// need a restart.
-func reloadLoop(ctx context.Context, ch <-chan os.Signal, path string, current config.Config, orch *orchestrator.Orchestrator, logger *slog.Logger) {
+// reloadLoop applies the configuration on SIGHUP. Every reload is compared
+// with the startup configuration, which the runtimes and the non-reloadable
+// fields still reflect.
+func reloadLoop(ctx context.Context, ch <-chan os.Signal, path string, running config.Config, orch *orchestrator.Orchestrator, logger *slog.Logger) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -392,18 +413,58 @@ func reloadLoop(ctx context.Context, ch <-chan os.Signal, path string, current c
 				logger.Error("configuration reload failed; keeping the running configuration", "error", err)
 				continue
 			}
-			for _, field := range restartRequiredFields(current, next) {
-				logger.Warn("restart required for change to " + field)
-			}
-			orch.ReloadConfig(next)
-			current = next
-			logger.Info("configuration reloaded", "profiles", len(next.Profiles))
+			applyReload(running, next, orch, logger)
 		}
 	}
 }
 
+type configReloader interface {
+	ReloadConfig(cfg config.Config)
+}
+
+// applyReload hands next to r unless it changes the registered runtimes, and
+// reports whether it did.
+func applyReload(running, next config.Config, r configReloader, logger *slog.Logger) bool {
+	for _, field := range restartRequiredFields(running, next) {
+		logger.Warn("restart required for change to " + field)
+	}
+	if changes := runtimeChanges(running, next); len(changes) > 0 {
+		logger.Error("configuration reload refused: runtimes are registered at startup, so a restart is required; keeping the running configuration", "changes", changes)
+		return false
+	}
+	r.ReloadConfig(next)
+	logger.Info("configuration reloaded", "profiles", len(next.Profiles))
+	return true
+}
+
+// runtimeChanges lists the changes to the registered runtimes: a removed or
+// added profile, or a profile's harness or runtime name.
+func runtimeChanges(old, next config.Config) []string {
+	var changes []string
+	for _, name := range slices.Sorted(maps.Keys(old.Profiles)) {
+		o := old.Profiles[name]
+		n, ok := next.Profiles[name]
+		if !ok {
+			changes = append(changes, "profile "+name+" removed")
+			continue
+		}
+		if o.Harness != n.Harness {
+			changes = append(changes, "profile "+name+" harness")
+		}
+		if o.NativeRuntimeName(name) != n.NativeRuntimeName(name) {
+			changes = append(changes, "profile "+name+" runtime_name")
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(next.Profiles)) {
+		if _, ok := old.Profiles[name]; !ok {
+			changes = append(changes, "profile "+name+" added")
+		}
+	}
+	return changes
+}
+
 // restartRequiredFields lists, sorted, the non-reloadable fields that differ.
-// Profiles, bindings and the default profile are reloadable.
+// Profiles and bindings are reloadable; runtimeChanges covers the runtimes.
 func restartRequiredFields(old, next config.Config) []string {
 	var fields []string
 	add := func(name string, changed bool) {
@@ -416,8 +477,6 @@ func restartRequiredFields(old, next config.Config) []string {
 	add("multica.workspace_id", old.Multica.WorkspaceID != next.Multica.WorkspaceID)
 	add("multica.bridge_name", old.Multica.BridgeName != next.Multica.BridgeName)
 	add("multica.max_concurrency", old.Multica.MaxConcurrency != next.Multica.MaxConcurrency)
-	// The provider is part of the registered runtime identity.
-	add("multica.provider", old.Multica.Provider != next.Multica.Provider)
 	add("ax.server_endpoint", old.AX.ServerEndpoint != next.AX.ServerEndpoint)
 	add("ax.atespace", old.AX.Atespace != next.AX.Atespace)
 	add("ax.task_ttl", old.AX.TaskTTL != next.AX.TaskTTL)

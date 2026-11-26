@@ -18,13 +18,13 @@ replicaCount: 1
 leaderElect: true
 # Empty watches all namespaces. The ClusterRole is cluster-wide either way.
 watchNamespace: ""
-# Defaults for MulticaRuntimeClasses that leave spec.bridge.image /
+# Defaults for MulticaAXBridgeClasses that leave spec.bridge.image /
 # spec.tasks.image unset. taskImage must be digest-pinned.
 defaults:
   bridgeImage: ""
   taskImage: ""
 
-# The k8s.io credential provider. The operator grants each runtime's atespace
+# The k8s.io credential provider. The operator grants each bridge's atespace
 # its credential namespace in the provider's namespace policy and restarts the
 # provider Deployment after a change.
 credentialProvider:

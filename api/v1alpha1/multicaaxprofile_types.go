@@ -5,9 +5,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// MulticaProfileSpec is a worker provider profile, rendered into the worker
-// config under provider_profiles.<name>.
-type MulticaProfileSpec struct {
+// MulticaAXProfileSpec is a worker provider profile, rendered into the worker
+// config under provider_profiles.<name>. The bridge registers one Multica
+// runtime per profile.
+type MulticaAXProfileSpec struct {
 	// Harness selects the agent CLI the profile's tasks run (harness).
 	// Claude Code needs an Anthropic or Anthropic-compatible modelProvider;
 	// Codex needs an OpenAI or OpenAI-compatible one with bearer auth and no
@@ -15,6 +16,13 @@ type MulticaProfileSpec struct {
 	// +kubebuilder:default=OpenCode
 	// +optional
 	Harness Harness `json:"harness,omitempty"`
+
+	// RuntimeName is the display name of the profile's Multica runtime
+	// (runtime_name). Default "<harness> (AX, <profile>)".
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=100
+	// +optional
+	RuntimeName string `json:"runtimeName,omitempty"`
 
 	// TaskImage overrides the class's task image for this profile
 	// (task_image). It must carry the harness's agent server. AX accepts
@@ -186,55 +194,55 @@ type MCPServerSpec struct {
 	URL string `json:"url"`
 }
 
-// MulticaProfileStatus reports whether the profile is usable and who uses it.
-type MulticaProfileStatus struct {
+// MulticaAXProfileStatus reports whether the profile is usable and who uses it.
+type MulticaAXProfileStatus struct {
 	// ObservedGeneration is the metadata.generation the status reflects.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Conditions holds the Ready condition: False with InvalidSpec when the
 	// worker's config loader rejects the profile on its own. Checks that
-	// depend on a runtime (e.g. host collisions with its Multica server) are
-	// reported on the MulticaRuntime.
+	// depend on a bridge (e.g. host collisions with its Multica server) are
+	// reported on the MulticaAXBridge.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// Runtimes are the MulticaRuntimes that adopt this profile, as their
-	// defaultProfileRef or through an adopted binding.
+	// Bridges are the MulticaAXBridges that list this profile in
+	// spec.profiles.
 	// +optional
 	// +listType=set
-	Runtimes []string `json:"runtimes,omitempty"`
+	Bridges []string `json:"bridges,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:categories=multica,shortName=mprof
+// +kubebuilder:resource:categories=multica,shortName=maxp
 // +kubebuilder:printcolumn:name="Harness",type="string",JSONPath=".spec.harness"
 // +kubebuilder:printcolumn:name="Model",type="string",JSONPath=".spec.model"
 // +kubebuilder:printcolumn:name="Provider",type="string",JSONPath=".spec.modelProvider"
-// +kubebuilder:printcolumn:name="Runtimes",type="string",JSONPath=".status.runtimes",priority=1
+// +kubebuilder:printcolumn:name="Bridges",type="string",JSONPath=".status.bridges",priority=1
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
-// MulticaProfile is a reusable model, toolchain and egress configuration,
-// adopted through a runtime's defaultProfileRef or its adopted bindings. It
-// holds no secrets; credentials live in Secrets referenced by name.
-type MulticaProfile struct {
+// MulticaAXProfile is a reusable model, toolchain and egress configuration
+// that MulticaAXBridges list in spec.profiles. It holds no secrets;
+// credentials live in Secrets referenced by name.
+type MulticaAXProfile struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   MulticaProfileSpec   `json:"spec,omitempty"`
-	Status MulticaProfileStatus `json:"status,omitempty"`
+	Spec   MulticaAXProfileSpec   `json:"spec,omitempty"`
+	Status MulticaAXProfileStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 
-// MulticaProfileList is a list of MulticaProfile objects.
-type MulticaProfileList struct {
+// MulticaAXProfileList is a list of MulticaAXProfile objects.
+type MulticaAXProfileList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []MulticaProfile `json:"items"`
+	Items           []MulticaAXProfile `json:"items"`
 }

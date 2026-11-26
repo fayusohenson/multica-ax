@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -175,13 +176,21 @@ func (o *Orchestrator) reconcileSubmitting(ctx context.Context, r *journal.Run) 
 	}
 	defer func() { _ = sess.Close(ctx) }()
 
+	expire := o.expireSubmit
+	if r.TurnCompleted {
+		expire = expireUnconfirmed
+	}
 	var resumeErr error
 	if remaining := o.submitWindow - time.Since(r.PendingSubmit.SentAt); remaining <= 0 {
-		resumeErr = o.expireSubmit(ctx, r)
+		resumeErr = expire(ctx, r)
 	} else {
-		resumeErr = o.recoverSubmit(ctx, r, sess, *r.PendingSubmit, r.PendingSubmit.ProviderMsgID, remaining)
+		resumeErr = o.recoverSubmit(ctx, r, sess, *r.PendingSubmit, r.PendingSubmit.ProviderMsgID, remaining, expire)
 	}
 	if resumeErr != nil {
+		if errors.Is(resumeErr, errSubmitUnconfirmed) {
+			_, err := o.keepCompletedTurnAfterRestart(ctx, r)
+			return err
+		}
 		if r.Status == statusFailed {
 			// No claim loop reports this run; expireSubmit posted the notice.
 			_ = o.multica.FailTask(ctx, runTask(r), "submission unconfirmed")
@@ -225,9 +234,8 @@ func (o *Orchestrator) streamAndFinalize(ctx context.Context, r *journal.Run, se
 		}
 		return o.failResumedRun(ctx, r, err)
 	}
-	// The stream resumed after the durable cursor, so the text of the events
-	// posted before the restart is missing from turn.FinalText. The completed
-	// turn's assistant message in history has all of it.
+	// The stream resumed after the durable cursor, so text posted before the
+	// restart is missing from turn.FinalText; history has the final answer.
 	if missed, err := o.missedTurnText(ctx, sess); err != nil {
 		o.logger.Warn("history read after a resumed turn failed; completing with the streamed text", "run", r.ID, "error", err)
 	} else if missed != "" {
@@ -248,7 +256,10 @@ func (o *Orchestrator) streamAndFinalize(ctx context.Context, r *journal.Run, se
 // re-enter through reconcileFinalizing.
 func (o *Orchestrator) finalizeTurnEndedWhileAway(ctx context.Context, r *journal.Run, sess provider.Session, turn *turnState) error {
 	if err := o.persistRecoveredTurn(ctx, r, sess, turn); err != nil {
-		return err
+		if isRemoteTermination(err) {
+			return err
+		}
+		return o.failResumedRun(ctx, r, err)
 	}
 	task, err := taskFromRun(r)
 	if err != nil {
@@ -273,55 +284,128 @@ func (o *Orchestrator) turnEndedWhileAway(ctx context.Context, sess provider.Ses
 	}
 }
 
-// missedTurnText reconstructs the current turn's assistant text from session
-// history: every assistant message after the last user message.
+// missedTurnText reads the current turn's final answer from session history:
+// the last assistant message after the last user message.
 func (o *Orchestrator) missedTurnText(ctx context.Context, sess provider.Session) (string, error) {
 	msgs, err := sess.History(ctx)
 	if err != nil {
 		return "", err
 	}
-	var parts []string
 	for _, msg := range slices.Backward(msgs) {
 		if msg.Role == "user" {
 			break
 		}
 		if msg.Role == "assistant" && msg.Text != "" {
-			parts = append(parts, msg.Text)
+			return msg.Text, nil
 		}
 	}
-	slices.Reverse(parts)
-	return strings.Join(parts, "\n"), nil
+	return "", nil
 }
 
 // persistRecoveredTurn durably commits a turn that settled without the stream
-// delivering turn_end, as status finalizing with the history-reconstructed
-// text. A remote termination wins over the reconstruction, and an idle session
-// with no assistant output fails the run. Completion is the caller's job.
+// delivering turn_end, as status finalizing with the text and usage of the
+// terminal event the agent server logged, else the text from history. A
+// remote termination wins over the reconstruction, and a logged error event
+// or an idle session with no assistant output is an error. Failing or
+// completing the run is the caller's job.
 func (o *Orchestrator) persistRecoveredTurn(ctx context.Context, r *journal.Run, sess provider.Session, turn *turnState) error {
 	if err := o.checkTaskStatus(ctx, r, sess); err != nil {
 		return err
 	}
-	missed, err := o.missedTurnText(ctx, sess)
-	if err != nil {
-		return o.failResumedRun(ctx, r, fmt.Errorf("session history after restart: %w", err))
+	terminal, hasTerminal := o.unseenTerminalEvent(ctx, r, sess)
+	if hasTerminal && terminal.Kind == provider.EventError {
+		return o.recoveredTurnError(ctx, r, sess, turn, terminal)
 	}
-	if missed == "" {
-		return o.failResumedRun(ctx, r,
-			errors.New("the agent loop is idle and the turn produced no assistant output before the bridge restart"))
+	text := ""
+	if hasTerminal && terminal.Kind == provider.EventTurnEnd {
+		text = terminal.Text
 	}
-	turn.FinalText = missed
+	if text == "" {
+		missed, err := o.missedTurnText(ctx, sess)
+		if err != nil {
+			return fmt.Errorf("session history after restart: %w", err)
+		}
+		text = missed
+	}
+	if text == "" {
+		return errors.New("the agent loop is idle and the turn produced no assistant output before the bridge restart")
+	}
+	turn.FinalText = text
+	var usage []provider.Usage
+	cursor := r.EventCursor
 	if err := o.store.UpdateRun(ctx, r.ID, func(rr *journal.Run) error {
 		if isTerminalStatus(rr.Status) {
 			return nil
 		}
 		rr.Status = statusFinalizing
-		rr.FinalText = missed
+		rr.FinalText = text
+		rr.TurnCompleted = true
+		// The cursor moves onto the terminal event with its usage, so the
+		// usage is journaled at most once.
+		if seq, _ := parseEventSeq(terminal.ID); hasTerminal && seq > cursorSeq(rr.EventCursor) {
+			rr.Usage = append(rr.Usage, terminal.Usage...)
+			rr.EventCursor = terminal.ID
+		}
+		usage, cursor = rr.Usage, rr.EventCursor
 		return nil
 	}); err != nil {
-		return o.failResumedRun(ctx, r, fmt.Errorf("persist recovered turn: %w", err))
+		return fmt.Errorf("persist recovered turn: %w", err)
 	}
-	r.Status = statusFinalizing
+	r.Status, r.FinalText, r.TurnCompleted, r.Usage, r.EventCursor = statusFinalizing, text, true, usage, cursor
+	turn.Cursor = maxCursor(turn.Cursor, cursor)
 	return nil
+}
+
+// recoveredTurnError journals the usage of a turn that failed unobserved and
+// returns the outcome a streamed error event gives: the interrupted-turn
+// teardown for a cancelled turn, else the provider's error.
+func (o *Orchestrator) recoveredTurnError(ctx context.Context, r *journal.Run, sess provider.Session, turn *turnState, ev provider.Event) error {
+	if !ev.Cancelled {
+		if err := o.postEventTranscript(ctx, r, ev, "error"); err != nil {
+			o.logger.Warn("post error transcript of a recovered turn failed", "run", r.ID, "error", err)
+		}
+	}
+	if err := o.journalTerminalUsage(ctx, r, ev); err != nil {
+		o.logger.Warn("journal usage of a failed turn failed", "run", r.ID, "error", err)
+	} else {
+		turn.Cursor = maxCursor(turn.Cursor, r.EventCursor)
+	}
+	if ev.Cancelled {
+		return o.handleInterruptedTurn(ctx, r, sess)
+	}
+	return fmt.Errorf("orchestrator: provider error for run %q: %s", r.ID, ev.Text)
+}
+
+// terminalEventTimeout bounds reading the agent server's last event.
+const terminalEventTimeout = 5 * time.Second
+
+// unseenTerminalEvent returns the session's last event when it is a terminal
+// event after the run's cursor: the end of a turn that settled unobserved.
+func (o *Orchestrator) unseenTerminalEvent(ctx context.Context, r *journal.Run, sess provider.Session) (provider.Event, bool) {
+	ectx, cancel := context.WithTimeout(ctx, terminalEventTimeout)
+	defer cancel()
+	latest, err := sess.LatestEventID(ectx)
+	if err != nil {
+		o.logger.Debug("read latest event of a recovered turn failed", "run", r.ID, "error", err)
+		return provider.Event{}, false
+	}
+	seq, ok := parseEventSeq(latest)
+	if !ok || seq <= cursorSeq(r.EventCursor) {
+		return provider.Event{}, false
+	}
+	events, err := sess.Events(ectx, strconv.FormatInt(seq-1, 10))
+	if err != nil {
+		o.logger.Debug("read terminal event of a recovered turn failed", "run", r.ID, "error", err)
+		return provider.Event{}, false
+	}
+	select {
+	case ev, ok := <-events:
+		if ok && ev.ID == latest && (ev.Kind == provider.EventTurnEnd || ev.Kind == provider.EventError) {
+			return ev, true
+		}
+	case <-ectx.Done():
+	}
+	return provider.Event{}, false
 }
 
 // failResumedRun terminally fails a run whose resume failed.
@@ -337,6 +421,9 @@ func (o *Orchestrator) failResumedRun(ctx context.Context, r *journal.Run, cause
 // failWithCause terminally fails a run and returns cause, joined with the
 // failure-write error when that failed too.
 func (o *Orchestrator) failWithCause(ctx context.Context, r *journal.Run, cause error, reason, notice, keySuffix string) error {
+	if kept, err := o.keepCompletedTurnAfterRestart(ctx, r); kept {
+		return err
+	}
 	if err := o.failReconciledRun(ctx, r, reason, notice, keySuffix); err != nil {
 		return errors.Join(cause, err)
 	}
@@ -345,9 +432,10 @@ func (o *Orchestrator) failWithCause(ctx context.Context, r *journal.Run, cause 
 
 // finalizeRecovered finishes a recovered turn without the
 // task-scoped credential: chat artifacts degrade to notices, an issue is
-// completed without advancing its status, a quick-create run is completed
-// (Multica finds the created issue by origin), and a squad run fails because
-// neither its comment nor its evaluation endpoint deduplicates.
+// completed without advancing its status, quick-create (Multica finds the
+// created issue by origin), autopilot and doc runs are completed, and a squad
+// run fails because neither its comment nor its evaluation endpoint
+// deduplicates.
 func (o *Orchestrator) finalizeRecovered(ctx context.Context, r *journal.Run, task multicaclient.Task, sess provider.Session, turn *turnState) error {
 	output := turn.FinalText
 	switch r.Kind {
@@ -361,6 +449,7 @@ func (o *Orchestrator) finalizeRecovered(ctx context.Context, r *journal.Run, ta
 		return o.failSquadAfterRestart(ctx, r)
 	}
 
+	o.reportUsage(ctx, r, task, r.Usage)
 	if err := o.multica.CompleteTask(ctx, task, output); err != nil {
 		return fmt.Errorf("orchestrator: complete recovered task %q: %w", r.TaskID, err)
 	}
@@ -377,7 +466,7 @@ func (o *Orchestrator) finalizeRecovered(ctx context.Context, r *journal.Run, ta
 // without re-streaming or replaying a non-idempotent surface write.
 func (o *Orchestrator) reconcileFinalizing(ctx context.Context, r *journal.Run) error {
 	switch r.Kind {
-	case journal.RunKindChat, journal.RunKindIssue, journal.RunKindQuickCreate:
+	case journal.RunKindChat, journal.RunKindIssue, journal.RunKindQuickCreate, journal.RunKindAutopilot, journal.RunKindDoc:
 		return o.completeReconciled(ctx, r)
 	case journal.RunKindSquad:
 		return o.failSquadAfterRestart(ctx, r)
@@ -386,11 +475,11 @@ func (o *Orchestrator) reconcileFinalizing(ctx context.Context, r *journal.Run) 
 	}
 }
 
-// completeReconciled completes a chat, issue or quick-create run with its
-// durable final text (CompleteTask needs no task credential). A definitive
-// refusal means the previous process's completion already landed before its
-// done mark, so the run is finished rather than failed, and an issue skips the
-// restart notice.
+// completeReconciled completes a chat, issue, quick-create, autopilot or doc
+// run with its durable final text (CompleteTask needs no task credential). A
+// definitive refusal means the previous process's completion already landed
+// before its done mark, so the run is finished rather than failed, and an
+// issue skips the restart notice.
 func (o *Orchestrator) completeReconciled(ctx context.Context, r *journal.Run) error {
 	kind := string(r.Kind)
 	fail := func() error {
@@ -402,6 +491,7 @@ func (o *Orchestrator) completeReconciled(ctx context.Context, r *journal.Run) e
 	if err != nil {
 		return fail()
 	}
+	o.reportUsage(ctx, r, task, r.Usage)
 	if err := o.multica.CompleteTask(ctx, task, r.FinalText); err != nil {
 		if !definitivelyRefused(err) {
 			return fail()
@@ -466,6 +556,9 @@ func (o *Orchestrator) markReconciledDone(ctx context.Context, r *journal.Run) e
 // transcript, a PAT FailTask and a best-effort suspend. A run that is already
 // terminal is left alone and nil is returned.
 func (o *Orchestrator) failReconciledRun(ctx context.Context, r *journal.Run, reason, notice, keySuffix string) error {
+	if kept, err := o.keepCompletedTurnAfterRestart(ctx, r); kept {
+		return err
+	}
 	// Detached: recovery may have spent the reconcile grace, e.g. waiting on
 	// a full worker pool, and the terminal write must still land.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureTeardownTimeout)
@@ -486,8 +579,57 @@ func (o *Orchestrator) failReconciledRun(ctx context.Context, r *journal.Run, re
 	}
 	r.Status = statusFailed
 	r.PendingSubmit = nil
+	o.reportUsage(ctx, r, runTask(r), r.Usage)
 	return fmt.Errorf("orchestrator: reconciled run %q: %s", r.ID, reason)
 }
+
+// keepCompletedTurnAfterRestart completes, instead of failing, a submitting
+// or streaming run whose follow-up turn a restart interrupted: the turn it
+// completed before is journaled. It reports false for any other run.
+func (o *Orchestrator) keepCompletedTurnAfterRestart(ctx context.Context, r *journal.Run) (bool, error) {
+	if !r.TurnCompleted || (r.Status != statusSubmitting && r.Status != statusStreaming) {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureTeardownTimeout)
+	defer cancel()
+	o.logger.Warn("follow-up turn interrupted by a bridge restart; completing the turn before it", "run", r.ID)
+	if kept, err := o.restoreCompletedTurn(ctx, r, restartSupplementNotice, "restart-supplement"); err != nil || !kept {
+		return true, err
+	}
+	return true, o.reconcileFinalizing(ctx, r)
+}
+
+// restoreCompletedTurn moves a run whose follow-up turn failed back to the
+// finalizing status its completed turn left, then posts notice, if any. A run
+// already terminal is left alone and reports false.
+func (o *Orchestrator) restoreCompletedTurn(ctx context.Context, r *journal.Run, notice, noticeKey string) (bool, error) {
+	transitioned := false
+	if err := o.store.UpdateRun(ctx, r.ID, func(rr *journal.Run) error {
+		if isTerminalStatus(rr.Status) {
+			return nil
+		}
+		rr.Status = statusFinalizing
+		rr.PendingSubmit = nil
+		transitioned = true
+		return nil
+	}); err != nil {
+		return false, fmt.Errorf("orchestrator: keep completed turn of run %q: %w", r.ID, err)
+	}
+	if !transitioned {
+		return false, nil
+	}
+	r.Status, r.PendingSubmit = statusFinalizing, nil
+	if notice == "" {
+		return true, nil
+	}
+	if err := o.postRunNotice(ctx, r, "error", notice, noticeKey); err != nil {
+		o.logger.Warn("post completed-turn notice failed", "run", r.ID, "notice", noticeKey, "error", err)
+	}
+	return true, nil
+}
+
+// restartSupplementNotice explains a run completed by keepCompletedTurnAfterRestart.
+const restartSupplementNotice = "The bridge restarted during a follow-up turn; the result below is from the turn completed before it."
 
 // suspendAndTouch best-effort suspends the run's task and refreshes its
 // activity row, or drops the row when the task does not exist.
@@ -618,17 +760,9 @@ func (o *Orchestrator) attachProviderSession(ctx context.Context, r *journal.Run
 	if strings.TrimSpace(r.ProviderSessionID) == "" {
 		return nil, fmt.Errorf("orchestrator: run %q has no provider session id to attach", r.ID)
 	}
-	profileName, _, _, _, err := o.resolveProfile(r.AgentID)
+	prov, err := o.providerFor(r.Profile, r.ActorName)
 	if err != nil {
-		return nil, err
-	}
-	provName := r.Profile
-	if provName == "" {
-		provName = profileName
-	}
-	prov, err := o.providerFor(provName, r.ActorName)
-	if err != nil {
-		return nil, fmt.Errorf("orchestrator: provider for profile %q: %w", provName, err)
+		return nil, fmt.Errorf("orchestrator: provider for profile %q: %w", r.Profile, err)
 	}
 	sess, err := o.attachWithRetry(ctx, prov, r.ProviderSessionID)
 	if err != nil {

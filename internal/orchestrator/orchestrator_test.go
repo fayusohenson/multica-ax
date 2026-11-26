@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -667,9 +668,26 @@ type fakeMultica struct {
 	uploadID    string
 
 	modelReports []modelReport
+	usageReports []usageReport
+	usageErr     error
 	heartbeatAck multicaclient.HeartbeatAck
+	heartbeatErr error
+	// runtimes default to rt-test, serving profile "default"; heartbeatErrs
+	// fail one runtime's heartbeat.
+	runtimes      []multicaclient.RegisteredRuntime
+	heartbeatErrs map[string]error
 	// skillBundles scripts ResolveSkillBundle by ref id.
 	skillBundles map[string]multicaclient.Skill
+
+	// supplements scripts ClaimSupplement; supplementErr fails every claim.
+	// supplementClaimed is signaled, without blocking, after each claim.
+	// supplementDeadline is the last claim's context deadline.
+	supplements        []multicaclient.Supplement
+	supplementErr      error
+	supplementClaims   int
+	supplementClaimed  chan struct{}
+	supplementDeadline time.Time
+	supplementAcks     []supplementAck
 }
 
 type uploadCall struct {
@@ -722,10 +740,13 @@ func (f *fakeMultica) transcriptPosts() int {
 	return f.postCalls
 }
 
-func (f *fakeMultica) Heartbeat(_ context.Context) (multicaclient.HeartbeatAck, error) {
+func (f *fakeMultica) Heartbeat(_ context.Context) ([]multicaclient.RuntimeHeartbeat, error) {
 	f.mu.Lock()
 	f.heartbeats++
-	ack := f.heartbeatAck
+	var beats []multicaclient.RuntimeHeartbeat
+	for _, rt := range f.runtimeList() {
+		beats = append(beats, multicaclient.RuntimeHeartbeat{RuntimeID: rt.ID, Ack: f.heartbeatAck, Err: cmp.Or(f.heartbeatErrs[rt.ID], f.heartbeatErr)})
+	}
 	ch := f.heartbeatCh
 	f.mu.Unlock()
 	if ch != nil {
@@ -734,16 +755,42 @@ func (f *fakeMultica) Heartbeat(_ context.Context) (multicaclient.HeartbeatAck, 
 		default:
 		}
 	}
-	return ack, nil
+	return beats, nil
 }
 
 func (f *fakeMultica) RuntimeID() string { return "rt-test" }
+
+func (f *fakeMultica) Runtimes() []multicaclient.RegisteredRuntime {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runtimeList()
+}
+
+func (f *fakeMultica) runtimeList() []multicaclient.RegisteredRuntime {
+	if f.runtimes == nil {
+		return []multicaclient.RegisteredRuntime{{ID: "rt-test", Profile: "default", Provider: "opencode"}}
+	}
+	return slices.Clone(f.runtimes)
+}
 
 func (f *fakeMultica) ReportModelList(_ context.Context, runtimeID, requestID string, models []multicaclient.ModelEntry, supported bool, errMsg string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.modelReports = append(f.modelReports, modelReport{runtimeID: runtimeID, requestID: requestID, models: models, supported: supported, errMsg: errMsg})
 	return nil
+}
+
+type usageReport struct {
+	task     multicaclient.Task
+	entries  []multicaclient.UsageEntry
+	snapshot bool
+}
+
+func (f *fakeMultica) ReportUsage(_ context.Context, task multicaclient.Task, usage []multicaclient.UsageEntry, snapshot bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.usageReports = append(f.usageReports, usageReport{task: task, entries: usage, snapshot: snapshot})
+	return f.usageErr
 }
 
 type modelReport struct {
@@ -1170,7 +1217,6 @@ func testConfig() config.Config {
 				NetworkProfile: config.NetworkProfileLocked,
 			},
 		},
-		DefaultProfile: "default",
 	}
 	// The Multica host rule keeps the derived rule set non-empty.
 	cfg.Multica.ServerURL = "https://multica.example.com"
@@ -1225,13 +1271,13 @@ func (h *harness) orchestrator(sub ax.Client) *Orchestrator {
 func (h *harness) runFingerprintFor(t *testing.T, orch *Orchestrator, profileName string, task multicaclient.Task) (string, []*ateapipb.EgressRule, taskShape) {
 	t.Helper()
 	profile := h.cfg.Profiles[profileName]
-	_, _, binding, live, err := orch.resolveProfile(task.AgentID)
+	_, _, binding, live, err := orch.resolveProfile(task.AgentID, task.RuntimeID)
 	require.NoError(t, err)
 	rules, err := orch.deriveGatewayRules(context.Background(), taskName(task), profileName, profile, binding, task.AgentID)
 	require.NoError(t, err)
 	shape, _, err := taskShapeFor(live, profileName, rules)
 	require.NoError(t, err)
-	fp := runFingerprint(profileName, profile, live, shape, rules, task.RepoURL)
+	fp := runFingerprint(profileName, profile, live, shape, rules, task.Repos)
 	return fp, rules, shape
 }
 
@@ -1264,13 +1310,13 @@ func issueTask() multicaclient.Task {
 	return multicaclient.Task{
 		RunID:       "run-1",
 		TaskID:      "task-1",
-		RuntimeID:   "rt-1",
+		RuntimeID:   "rt-test",
 		WorkspaceID: "ws-1",
 		AgentID:     "agent-1",
 		Kind:        "issue",
 		IssueID:     "issue-1",
 		IssueTitle:  "Fix the thing",
-		RepoURL:     "https://github.com/acme/repo.git",
+		Repos:       []multicaclient.Repo{{URL: "https://github.com/acme/repo.git", Name: "repo"}},
 		AuthToken:   "mat_supersecret",
 	}
 }
@@ -1285,7 +1331,7 @@ func taskName(task multicaclient.Task) string {
 	return name
 }
 
-var testRuntimeKey = ax.RuntimeKey("", "", "")
+var testRuntimeKey = ax.RuntimeKey("", "")
 
 func seedRun(t *testing.T, h *harness, task multicaclient.Task, fingerprint, providerSessionID string) journal.Run {
 	t.Helper()
@@ -1367,7 +1413,7 @@ func sameChatRuns(t *testing.T, h *harness) (*Orchestrator, *traceLog, chan stru
 	newRun := func(id string) multicaclient.Task {
 		return multicaclient.Task{
 			RunID: "run-" + id, TaskID: "task-" + id, WorkspaceID: "ws-1",
-			AgentID: "agent-1", Kind: "chat", ChatSessionID: "chat-1",
+			AgentID: "agent-1", RuntimeID: "rt-test", Kind: "chat", ChatSessionID: "chat-1",
 			AuthToken: "mat_supersecret",
 		}
 	}
@@ -1447,13 +1493,13 @@ func TestHandleTask_ActorLockWaitHonorsDeadline(t *testing.T) {
 // HandleTask would derive.
 func (o *Orchestrator) ensureForTest(ctx context.Context, t *testing.T, r *journal.Run, task multicaclient.Task) (provider.Session, bool, error) {
 	t.Helper()
-	profileName, profile, binding, live, err := o.resolveProfile(task.AgentID)
+	profileName, profile, binding, live, err := o.resolveProfile(task.AgentID, task.RuntimeID)
 	require.NoError(t, err)
 	rules, err := o.deriveGatewayRules(ctx, r.ActorName, profileName, profile, binding, task.AgentID)
 	require.NoError(t, err)
 	shape, _, err := taskShapeFor(live, profileName, rules)
 	require.NoError(t, err)
-	fp := runFingerprint(profileName, profile, live, shape, rules, task.RepoURL)
+	fp := runFingerprint(profileName, profile, live, shape, rules, task.Repos)
 	return o.ensureTask(ctx, r, task, profile, shape, rules, fp)
 }
 
@@ -1870,7 +1916,7 @@ func TestSubmitTurn_CommitsPendingBeforeSend(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
-	task.RepoURL = "" // one prompt only: the task turn
+	task.Repos = nil // one prompt only: the task turn
 
 	wantPrompt := expectedTaskPrompt(h.cfg, task)
 	var seen *journal.Run
@@ -1901,7 +1947,7 @@ func TestSubmitTurn_ULIDFailureHasNoSubmissionSideEffect(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
-	task.RepoURL = ""
+	task.Repos = nil
 
 	orig := newPendingID
 	newPendingID = func() (string, error) { return "", errors.New("entropy unavailable") }
@@ -1958,12 +2004,39 @@ func TestHandleTask_SecondRunAttachesToPriorSession(t *testing.T) {
 	require.Equal(t, statusDone, r.Status)
 }
 
+// A doc is a long-lived entity per (agent, doc): a later claim naming the
+// journaled session resumes the same task and conversation.
+func TestHandleTask_DocRunResumesPriorSession(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	require.NoError(t, orch.HandleTask(context.Background(), docTask()))
+	sub.resetCalls()
+	h.prov.sess.resetPrompts()
+	second := docTask()
+	second.RunID, second.TaskID, second.PriorSessionID = "run-doc-2", "task-doc-2", "sess-1"
+	second.DocCommentContent = "and the intro"
+
+	require.NoError(t, orch.HandleTask(context.Background(), second))
+
+	require.Equal(t, []string{"sess-1"}, h.prov.attachIDs)
+	require.NotContains(t, sub.callSnapshot(), "CreateTask")
+	require.Equal(t, []string{expectedTaskPrompt(h.cfg, second)}, h.prov.sess.promptSnapshot(),
+		"a resumed task is not bootstrapped")
+	require.Zero(t, h.mc.hydrateCount())
+	require.Empty(t, h.mc.statusSnapshot())
+	r, err := h.store.Run(context.Background(), second.RunID)
+	require.NoError(t, err)
+	require.Equal(t, taskName(docTask()), r.ActorName)
+	require.Equal(t, statusDone, r.Status)
+}
+
 func TestHandleTask_SecondRunFingerprintMismatch(t *testing.T) {
 	h := newHarness(t, testConfig())
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	second := handleTwice(t, h, sub, orch, func(task *multicaclient.Task) {
-		task.RepoURL = "https://github.com/acme/other.git"
+		task.Repos = []multicaclient.Repo{{URL: "https://github.com/acme/other.git"}}
 	})
 
 	require.NoError(t, orch.HandleTask(context.Background(), second))
@@ -2089,15 +2162,15 @@ func TestHandleTask_ResumesOnlyTheClaimedSession(t *testing.T) {
 func TestHandleTask_AgentsOnOneIssueGetSeparateTasks(t *testing.T) {
 	cfg := testConfig()
 	cfg.Profiles["fast"] = config.Profile{Model: "model-b", NetworkProfile: config.NetworkProfileLocked}
-	cfg.Bindings = map[string]config.Binding{"agent-2": {Profile: "fast"}}
 	h := newHarness(t, cfg)
+	h.mc.runtimes = []multicaclient.RegisteredRuntime{{ID: "rt-test", Profile: "default"}, {ID: "rt-fast", Profile: "fast"}}
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	a := issueTask()
 	require.NoError(t, orch.HandleTask(context.Background(), a))
 
 	b := issueTask()
-	b.RunID, b.TaskID, b.AgentID = "run-b", "task-b", "agent-2"
+	b.RunID, b.TaskID, b.AgentID, b.RuntimeID = "run-b", "task-b", "agent-2", "rt-fast"
 	b.PriorSessionID = "sess-1" // agent A's session
 	sub.resetCalls()
 	require.NoError(t, orch.HandleTask(context.Background(), b))
@@ -2160,7 +2233,7 @@ func TestHandleTask_AgentModel(t *testing.T) {
 			cfg.Profiles["fast"] = config.Profile{Model: "model-b"}
 			orch.ReloadConfig(cfg)
 			task := issueTask()
-			task.RepoURL = ""
+			task.Repos = nil
 			task.AgentModel = tc.agentModel
 
 			require.NoError(t, orch.HandleTask(context.Background(), task))
@@ -2170,6 +2243,34 @@ func TestHandleTask_AgentModel(t *testing.T) {
 			require.Equal(t, tc.wantNotice, strings.Contains(h.prov.sess.promptSnapshot()[0], "not offered by this runtime"))
 		})
 	}
+}
+
+// Claim features the runtime ignores are named to the agent rather than
+// failing the run.
+func TestHandleTask_UnsupportedFeatureNotices(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	task := issueTask()
+	task.Repos = nil
+	task.PluginHookTools = true
+	task.RemoteMCPConnections = true
+	task.CustomEnv = true
+	task.CustomArgs = true
+	task.ServiceTier = "priority"
+
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+
+	prompt := h.prov.sess.promptSnapshot()[0]
+	for _, notice := range []string{
+		"plugin hook tools are not available on this runtime",
+		"remote MCP connections are not available on this runtime",
+		"the agent's custom environment variables are not passed on this runtime; declare credentials as agent credentials for egress",
+		"the agent's custom CLI arguments are not passed on this runtime",
+		`service tier "priority" is not supported on this runtime`,
+	} {
+		require.Contains(t, prompt, notice)
+	}
+	require.Empty(t, unsupportedFeatureNotices(issueTask(), config.Profile{}))
 }
 
 func TestEnsureTask_SquadAlwaysFresh(t *testing.T) {
@@ -2182,9 +2283,10 @@ func TestEnsureTask_SquadAlwaysFresh(t *testing.T) {
 		TaskID:      "task-squad",
 		WorkspaceID: "ws-1",
 		AgentID:     "agent-1",
+		RuntimeID:   "rt-test",
 		Kind:        "squad",
 		IssueID:     "issue-squad",
-		RepoURL:     "https://github.com/acme/repo.git",
+		Repos:       []multicaclient.Repo{{URL: "https://github.com/acme/repo.git", Name: "repo"}},
 		AuthToken:   "mat_supersecret",
 	}
 	prior := task
@@ -2196,7 +2298,7 @@ func TestEnsureTask_SquadAlwaysFresh(t *testing.T) {
 	// Call 1 drains the bootstrap clone; call 2 is the leader turn.
 	h.prov.sess.eventScripts = [][]provider.Event{
 		{turnEnd("6")},
-		{msg("7", "OUTCOME: no_action"), msg("8", "REASON: nothing to do"), turnEnd("9")},
+		{msg("7", "OUTCOME: no_action"), msg("8", "REASON: nothing to do"), turnEndText("9", "OUTCOME: no_action\nREASON: nothing to do")},
 	}
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
@@ -2225,6 +2327,8 @@ func TestTaskNameFor(t *testing.T) {
 		{"squad", multicaclient.Task{Kind: "squad", TaskID: "task-9"}, "multica-rt-squad-task-9"},
 		// One task per quick-create run, even when a parent issue is set.
 		{"quick-create", multicaclient.Task{Kind: "quick-create", TaskID: "task-9", ParentIssueID: "issue-9"}, "multica-rt-quick-create-task-9"},
+		{"autopilot", multicaclient.Task{Kind: "autopilot", AgentID: "agent-9", TaskID: "task-9", AutopilotRunID: "ar-9"}, "multica-rt-autopilot-task-9"},
+		{"doc", multicaclient.Task{Kind: "doc", AgentID: "agent-9", TaskID: "task-9", DocID: "doc-9"}, "multica-rt-doc-agent-9-doc-9"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2256,7 +2360,7 @@ func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 func TestTaskNameFor_IssueTaskPerAgent(t *testing.T) {
 	const issueID = "0b7c3d4e-1111-4222-8333-944455556666"
 	name := func(agentID string) (string, string) {
-		got, entityID, err := taskNameFor(ax.RuntimeKey("ws", "bridge", "prov"), multicaclient.Task{Kind: "issue", AgentID: agentID, IssueID: issueID})
+		got, entityID, err := taskNameFor(ax.RuntimeKey("ws", "bridge"), multicaclient.Task{Kind: "issue", AgentID: agentID, IssueID: issueID})
 		require.NoError(t, err)
 		require.NoError(t, ax.ValidateTaskName(got))
 		return got, entityID
@@ -2272,6 +2376,33 @@ func TestTaskNameFor_IssueTaskPerAgent(t *testing.T) {
 	require.Error(t, err, "an issue claim without an agent has no task")
 }
 
+// A doc task is shared by every run of one agent on one doc, an autopilot task
+// is distinct per run.
+func TestTaskNameFor_DocPerAgentAutopilotPerRun(t *testing.T) {
+	name := func(task multicaclient.Task) string {
+		got, _, err := taskNameFor(ax.RuntimeKey("ws", "bridge"), task)
+		require.NoError(t, err)
+		require.NoError(t, ax.ValidateTaskName(got))
+		return got
+	}
+	const doc = "0b7c3d4e-1111-4222-8333-944455556666"
+	docRun := func(agentID, taskID string) multicaclient.Task {
+		return multicaclient.Task{Kind: "doc", AgentID: agentID, RuntimeID: "rt-test", TaskID: taskID, DocID: doc}
+	}
+	agentA, agentB := "1a2b3c4d-aaaa-4bbb-8ccc-0123456789ab", "1a2b3c4d-aaaa-4bbb-8ccc-0123456789ac"
+	require.Equal(t, name(docRun(agentA, "task-1")), name(docRun(agentA, "task-2")))
+	require.NotEqual(t, name(docRun(agentA, "task-1")), name(docRun(agentB, "task-1")))
+	_, entityID, err := taskNameFor("rt", docRun(agentA, "task-1"))
+	require.NoError(t, err)
+	require.Equal(t, doc, entityID)
+
+	autopilotRun := func(taskID string) multicaclient.Task {
+		return multicaclient.Task{Kind: "autopilot", AgentID: agentA, RuntimeID: "rt-test", TaskID: taskID, AutopilotRunID: "ar-1"}
+	}
+	require.Equal(t, name(autopilotRun("task-1")), name(autopilotRun("task-1")))
+	require.NotEqual(t, name(autopilotRun("task-1")), name(autopilotRun("task-2")))
+}
+
 // Bad server data fails the claim before any AX call or journal write.
 func TestHandleTask_InvalidClaimFailsFast(t *testing.T) {
 	cases := []struct {
@@ -2282,8 +2413,15 @@ func TestHandleTask_InvalidClaimFailsFast(t *testing.T) {
 		{"issue id with slash", func(task *multicaclient.Task) { task.IssueID = "issue/1" }, "invalid task name"},
 		{"issue id with spaces", func(task *multicaclient.Task) { task.IssueID = "has spaces" }, "invalid task name"},
 		{"issue id with trailing dash", func(task *multicaclient.Task) { task.IssueID = "trailing-" }, "invalid task name"},
-		{"ssh repo", func(task *multicaclient.Task) { task.RepoURL = "git@github.com:acme/repo.git" }, "not a valid https URL"},
-		{"http repo", func(task *multicaclient.Task) { task.RepoURL = "http://github.com/acme/repo.git" }, "not a valid https URL"},
+		{"ssh repo", func(task *multicaclient.Task) {
+			task.Repos = []multicaclient.Repo{{URL: "git@github.com:acme/repo.git"}}
+		}, "not a valid https URL"},
+		{"http repo", func(task *multicaclient.Task) {
+			task.Repos = []multicaclient.Repo{{URL: "http://github.com/acme/repo.git"}}
+		}, "not a valid https URL"},
+		{"no usable repo", func(task *multicaclient.Task) {
+			task.Repos = []multicaclient.Repo{{URL: "http://github.com/acme/repo.git", Name: "repo"}, {URL: "https://github.com/..", Name: ""}}
+		}, "not a valid https URL"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2300,6 +2438,33 @@ func TestHandleTask_InvalidClaimFailsFast(t *testing.T) {
 			require.Error(t, err, "an invalid claim must not be journaled")
 		})
 	}
+}
+
+// A multi-repo claim runs with its usable repositories and names each
+// skipped one in a notice.
+func TestHandleTask_SkipsUnusableRepos(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	task := issueTask()
+	task.Repos = []multicaclient.Repo{
+		{URL: "https://github.com/acme/repo.git", Name: "repo"},
+		{URL: "http://github.com/acme/plain.git", Name: "plain"},
+		{URL: "https://github.com/..", Name: ""},
+		{URL: "https://github.com/acme/web", Name: "web"},
+	}
+
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+
+	prompt := strings.Join(h.prov.sess.promptSnapshot(), "\n")
+	for _, want := range []string{
+		`a repository was skipped: repository URL "http://github.com/acme/plain.git" is not a valid https URL`,
+		`repository "https://github.com/.." was skipped: its URL has no usable directory name`,
+		"checked out in ./repo",
+		"checked out in ./web",
+	} {
+		require.Contains(t, prompt, want)
+	}
+	require.NotContains(t, prompt, "Repository: http://github.com/acme/plain.git")
 }
 
 func TestValidateRepoURL(t *testing.T) {
@@ -2339,10 +2504,89 @@ func TestBootstrap_IdempotentAndMarked(t *testing.T) {
 
 	prompts := h.prov.sess.promptSnapshot()
 	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], bootstrapScript("https://github.com/acme/repo.git"))
+	require.Contains(t, prompts[0], bootstrapScript(task.Repos))
 	require.Empty(t, h.mc.transcriptSnapshot(), "the clone turn is drained silently")
 	require.Equal(t, 2, h.prov.sess.eventCalls, "one bootstrap drain plus one task turn")
 	require.Empty(t, h.prov.sess.sinceIDs[0], "the bootstrap drain starts at the session baseline")
+}
+
+// A single repository without ref renders the script that predates
+// multi-repo support byte for byte, and keeps its fingerprint field.
+func TestBootstrapScriptLayouts(t *testing.T) {
+	api := multicaclient.Repo{URL: "https://github.com/acme/api.git", Name: "api"}
+	web := multicaclient.Repo{URL: "https://github.com/acme/web", Ref: "release/1.x", Name: "web"}
+
+	require.Equal(t, `if [ ! -d .git ]; then rm -rf .clone.* && d=$(mktemp -d "$PWD/.clone.XXXXXX")`+
+		` && git clone -q --no-checkout 'https://github.com/acme/api.git' "$d" && mkdir -p "$d/.git/info"`+
+		` && printf '%s\n' '/.multica-skills-*/' '/.clone.*/' >> "$d/.git/info/exclude"`+
+		` && git --git-dir="$d/.git" --work-tree=. reset -q --hard && mv "$d/.git" . && rm -rf "$d"`+
+		"; else git fetch -q origin; fi\n",
+		bootstrapScript([]multicaclient.Repo{api}))
+	require.Equal(t, []byte(api.URL), reposKey([]multicaclient.Repo{api}))
+
+	withRef := bootstrapScript([]multicaclient.Repo{web})
+	require.Contains(t, withRef, "git clone -q --no-checkout --branch 'release/1.x' 'https://github.com/acme/web' ")
+	require.NotContains(t, withRef, "mkdir -p './web'")
+
+	multi := bootstrapScript([]multicaclient.Repo{api, web})
+	lines := strings.Split(strings.TrimSuffix(multi, "\n"), "\n")
+	require.Len(t, lines, 3)
+	require.Equal(t, "set -e", lines[0], "one failed clone fails the bootstrap")
+	require.True(t, strings.HasPrefix(lines[1], "(mkdir -p './api' && cd './api' && if [ ! -d .git ]"), lines[1])
+	require.True(t, strings.HasPrefix(lines[2], "(mkdir -p './web' && cd './web' && if [ ! -d .git ]"), lines[2])
+	dash := bootstrapScript([]multicaclient.Repo{api, {URL: "https://github.com/acme/x", Name: "-x"}})
+	require.Contains(t, dash, "(mkdir -p './-x' && cd './-x' && ", "a leading dash is not an option")
+	require.NotContains(t, multi, skillsDirPrefix, "skills sit outside subdirectory clones")
+
+	keys := map[string]bool{}
+	for _, repos := range [][]multicaclient.Repo{nil, {api}, {web}, {api, web}, {web, api}} {
+		keys[string(reposKey(repos))] = true
+	}
+	require.Len(t, keys, 5, "every repository layout has its own fingerprint")
+}
+
+// Several repositories are cloned side by side, each at its ref, and a rerun
+// only fetches.
+func TestBootstrapScriptMultiRepo(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "git %v: %s", args, out)
+		return string(out)
+	}
+	var repos []multicaclient.Repo
+	for _, name := range []string{"api", "web"} {
+		origin := filepath.Join(t.TempDir(), name)
+		require.NoError(t, os.Mkdir(origin, 0o700))
+		git(origin, "init", "-q")
+		require.NoError(t, os.WriteFile(filepath.Join(origin, name), nil, 0o600))
+		git(origin, "add", name)
+		git(origin, "commit", "-qm", "init")
+		repos = append(repos, multicaclient.Repo{URL: origin, Name: name})
+	}
+	git(repos[1].URL, "checkout", "-qb", "feature")
+	require.NoError(t, os.WriteFile(filepath.Join(repos[1].URL, "feature"), nil, 0o600))
+	git(repos[1].URL, "add", "feature")
+	git(repos[1].URL, "commit", "-qm", "feature")
+	repos[1].Ref = "feature"
+
+	ws := t.TempDir()
+	for range 2 {
+		cmd := exec.Command("sh", "-ec", bootstrapScript(repos))
+		cmd.Dir = ws
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+	require.FileExists(t, filepath.Join(ws, "api", "api"))
+	require.FileExists(t, filepath.Join(ws, "web", "feature"))
+	require.NoDirExists(t, filepath.Join(ws, ".git"))
+	require.Empty(t, git(filepath.Join(ws, "web"), "status", "--porcelain"))
 }
 
 // The bootstrap clone succeeds in a workspace that already holds operator
@@ -2374,7 +2618,7 @@ func TestBootstrapScriptNonEmptyWorkspace(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(ws, skillsDirPrefix+"a", "s", "SKILL.md"), nil, 0o600))
 
 	run := func(path string) error {
-		cmd := exec.Command("sh", "-ec", bootstrapScript(origin))
+		cmd := exec.Command("sh", "-ec", bootstrapScript([]multicaclient.Repo{{URL: origin}}))
 		cmd.Dir = ws
 		cmd.Env = append(os.Environ(), "PATH="+path)
 		out, err := cmd.CombinedOutput()

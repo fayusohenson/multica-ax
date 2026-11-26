@@ -94,6 +94,12 @@ func configTOML(baseURL string, cfg agentapi.RunConfig) (string, error) {
 	if cfg.WebTools == agentapi.WebToolsOff {
 		b.WriteString("web_search = \"disabled\"\n")
 	}
+	if cfg.ThinkingLevel != "" {
+		fmt.Fprintf(&b, "model_reasoning_effort = %s\n", tomlString(cfg.ThinkingLevel))
+	}
+	if cfg.ServiceTier != "" {
+		fmt.Fprintf(&b, "service_tier = %s\n", tomlString(cfg.ServiceTier))
+	}
 	b.WriteString("\n[features]\nunbounded_connection_retries = false\nplugins = false\n")
 	b.WriteString("\n[analytics]\nenabled = false\n")
 	b.WriteString("\n[tools.experimental_request_user_input]\nenabled = false\n")
@@ -220,7 +226,7 @@ func (h Harness) run(ctx context.Context, t agentserver.Turn, home, state string
 	}
 	cmd.Stdin = strings.NewReader(t.Prompt)
 
-	p := parser{state: state, emit: emit, started: map[string]bool{}}
+	p := parser{state: state, model: t.Model, emit: emit, started: map[string]bool{}}
 	err := cli.Run(ctx, cmd, p.line)
 	switch {
 	case ctx.Err() != nil:
@@ -258,6 +264,8 @@ func ensureConfig(home string) error {
 // parser maps `codex exec --json` lines onto agentapi events.
 type parser struct {
 	state string
+	// model is the turn's -m, which usage is attributed to.
+	model string
 	emit  func(agentapi.Event)
 	// started holds the IDs of tool items whose tool_call was emitted.
 	started map[string]bool
@@ -278,7 +286,16 @@ type threadEvent struct {
 	Error    struct {
 		Message string `json:"message"`
 	} `json:"error"`
-	Item item `json:"item"`
+	Item  item   `json:"item"`
+	Usage *usage `json:"usage"`
+}
+
+// usage is turn.completed's usage; input_tokens includes cached and cache-write tokens.
+type usage struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens int64 `json:"cache_write_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
 }
 
 type item struct {
@@ -333,18 +350,31 @@ func (p *parser) handle(ev threadEvent, raw json.RawMessage) {
 		p.itemCompleted(ev.Item, raw)
 	case "turn.completed":
 		p.done = true
-		p.emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Raw: raw})
+		p.emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Usage: p.usage(ev.Usage), Raw: raw})
 	case "turn.failed":
 		p.done = true
 		text := strings.TrimSpace(ev.Error.Message)
 		if text == "" {
 			text = "codex reported a failed turn"
 		}
-		p.emit(agentapi.Event{Kind: agentapi.EventError, Text: text, Raw: raw})
+		p.emit(agentapi.Event{Kind: agentapi.EventError, Text: text, Usage: p.usage(ev.Usage), Raw: raw})
 	case "error":
 		p.lastError = cmp.Or(strings.TrimSpace(ev.Message), "codex reported an error")
 		p.lastErrorRaw = raw
 	}
+}
+
+func (p *parser) usage(u *usage) []agentapi.Usage {
+	if u == nil {
+		return nil
+	}
+	return []agentapi.Usage{{
+		Model:            p.model,
+		InputTokens:      max(u.InputTokens-u.CachedInputTokens-u.CacheWriteInputTokens, 0),
+		OutputTokens:     u.OutputTokens,
+		CacheReadTokens:  u.CachedInputTokens,
+		CacheWriteTokens: u.CacheWriteInputTokens,
+	}}
 }
 
 // toolCall emits the tool_call for a tool item once.

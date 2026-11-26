@@ -224,6 +224,24 @@ func TestRunInvalidModel(t *testing.T) {
 	require.ErrorContains(t, err, "invalid model reference")
 }
 
+func TestRunAppliesThinkingLevelAsVariant(t *testing.T) {
+	for model, want := range map[string]any{
+		"anthropic/claude-sonnet":     map[string]any{"providerID": "anthropic", "id": "claude-sonnet", "variant": "high"},
+		"anthropic/claude-sonnet#low": map[string]any{"providerID": "anthropic", "id": "claude-sonnet", "variant": "low"},
+		"":                            nil,
+	} {
+		f := newFixture(t)
+		f.busEvents = []string{sseEvent(1, eventExecutionSucceeded, fixtureSessionID, nil)}
+		h := newHarness(f)
+		require.NoError(t, h.Configure(t.Context(), fixtureWorkdir, agentapi.RunConfig{ThinkingLevel: "high"}))
+		tt := turn("")
+		tt.Model = model
+		_, err := h.Run(t.Context(), tt, newRecorder().emit)
+		require.NoError(t, err)
+		require.Equal(t, want, f.createBody["model"], model)
+	}
+}
+
 func readConfig(t *testing.T, h *Harness) map[string]any {
 	t.Helper()
 	var out map[string]any

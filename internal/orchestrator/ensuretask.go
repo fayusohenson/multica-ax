@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -72,10 +73,11 @@ func readyReason(t *v1.Task) string {
 }
 
 // taskNameFor derives the deterministic AX task name and the entity ID it is
-// named after. Issue tasks are per (agent, issue) and chat tasks per chat
-// session (itself per agent), matching Multica's resume keys, so follow-ups
-// resume them; squad and quick-create tasks are per run. Invalid server data
-// is rejected, never sanitized, because the name is the continuity key.
+// named after. Issue tasks are per (agent, issue), doc tasks per (agent, doc)
+// and chat tasks per chat session (itself per agent), matching Multica's
+// resume keys, so follow-ups resume them; squad, quick-create and autopilot
+// tasks are per run. Invalid server data is rejected, never sanitized, because
+// the name is the continuity key.
 func taskNameFor(runtimeKey string, task multicaclient.Task) (string, string, error) {
 	entityType := task.Kind
 	entityID := task.TaskID
@@ -84,7 +86,9 @@ func taskNameFor(runtimeKey string, task multicaclient.Task) (string, string, er
 		if task.ChatSessionID != "" {
 			entityID = task.ChatSessionID
 		}
-	case journal.RunKindSquad, journal.RunKindQuickCreate:
+	case journal.RunKindSquad, journal.RunKindQuickCreate, journal.RunKindAutopilot:
+	case journal.RunKindDoc:
+		entityID = task.DocID
 	default:
 		entityType = journal.RunKindIssue
 		if task.IssueID != "" {
@@ -92,7 +96,7 @@ func taskNameFor(runtimeKey string, task multicaclient.Task) (string, string, er
 		}
 	}
 	nameID := entityID
-	if entityType == journal.RunKindIssue {
+	if entityType == journal.RunKindIssue || entityType == journal.RunKindDoc {
 		nameID = task.AgentID + "-" + entityID
 	}
 	name, err := ax.TaskName(runtimeKey, entityType, nameID)
@@ -207,8 +211,9 @@ func (o *Orchestrator) ensureAXTask(ctx context.Context, taskName string, r *jou
 
 	state := t.GetStatus().GetState()
 	switch {
-	case r.Kind == journal.RunKindSquad || r.Kind == journal.RunKindQuickCreate:
-		// Squad and quick-create tasks are per run and never resume prior state.
+	case r.Kind == journal.RunKindSquad || r.Kind == journal.RunKindQuickCreate || r.Kind == journal.RunKindAutopilot:
+		// Squad, quick-create and autopilot tasks are per run and never resume
+		// prior state.
 	case state == v1.TaskState_TASK_STATE_SUSPENDED || state == v1.TaskState_TASK_STATE_WORKING || isProvisioningFailure(t):
 		// A task bakes in its whole runtime shape (the fingerprint, including
 		// the gateway rules), so any drift means it must be replaced.
@@ -383,7 +388,9 @@ func taskLabels(task multicaclient.Task, entityID string) map[string]string {
 	switch task.Kind {
 	case journal.RunKindChat:
 		entityKey = "multica.io/chat-session"
-	case journal.RunKindSquad, journal.RunKindQuickCreate:
+	case journal.RunKindDoc:
+		entityKey = "multica.io/doc"
+	case journal.RunKindSquad, journal.RunKindQuickCreate, journal.RunKindAutopilot:
 	default:
 		kind, entityKey = journal.RunKindIssue, "multica.io/issue"
 	}
@@ -542,14 +549,14 @@ func (o *Orchestrator) deriveGatewayRules(ctx context.Context, taskName, profile
 // the profile and repo plus the image, resource limits, the full task env and
 // the derived gateway rules. A change to any of them replaces the task.
 // web_tools is excluded: it reaches the harness per run.
-func runFingerprint(profileName string, p config.Profile, cfg config.Config, shape taskShape, rules []*ateapipb.EgressRule, repo string) string {
+func runFingerprint(profileName string, p config.Profile, cfg config.Config, shape taskShape, rules []*ateapipb.EgressRule, repos []multicaclient.Repo) string {
 	p.WebTools = ""
 	profileJSON, err := json.Marshal(p)
 	if err != nil {
 		profileJSON = []byte("{}")
 	}
 	base := sha256.New()
-	for _, field := range [][]byte{[]byte(profileName), profileJSON, []byte(repo)} {
+	for _, field := range [][]byte{[]byte(profileName), profileJSON, reposKey(repos)} {
 		writeField(base, field)
 	}
 	h := sha256.New()
@@ -561,6 +568,51 @@ func runFingerprint(profileName string, p config.Profile, cfg config.Config, sha
 	}
 	writeField(h, []byte(rulesHash(rules)))
 	return hex.EncodeToString(base.Sum(nil)) + "-" + hex.EncodeToString(h.Sum(nil))
+}
+
+// reposKey is a single repository's bare URL, the field's encoding before
+// multi-repo support, so those tasks keep their fingerprint. Anything else is
+// length-prefixed, which no URL can equal.
+func reposKey(repos []multicaclient.Repo) []byte {
+	if len(repos) == 1 && repos[0].Ref == "" {
+		return []byte(repos[0].URL)
+	}
+	var key []byte
+	for _, r := range repos {
+		for _, field := range []string{r.URL, r.Ref} {
+			key = binary.BigEndian.AppendUint64(key, uint64(len(field)))
+			key = append(key, field...)
+		}
+	}
+	return key
+}
+
+// usableRepos drops, with a notice each, the repositories of a multi-repo
+// claim whose URL is invalid or has no directory name. A claim left with no
+// repository fails, as does a single one with an invalid URL.
+func usableRepos(repos []multicaclient.Repo) ([]multicaclient.Repo, []string, error) {
+	if len(repos) == 1 {
+		return repos, nil, validateRepoURL(repos[0].URL)
+	}
+	var kept []multicaclient.Repo
+	var notices []string
+	var firstErr error
+	for _, repo := range repos {
+		if err := validateRepoURL(repo.URL); err != nil {
+			notices = append(notices, "a repository was skipped: "+strings.TrimPrefix(err.Error(), "orchestrator: "))
+			firstErr = cmp.Or(firstErr, err)
+			continue
+		}
+		if repo.Name == "" {
+			notices = append(notices, fmt.Sprintf("repository %q was skipped: its URL has no usable directory name", repo.URL))
+			continue
+		}
+		kept = append(kept, repo)
+	}
+	if len(repos) > 0 && len(kept) == 0 {
+		return nil, nil, cmp.Or(firstErr, errors.New("orchestrator: no repository URL has a usable directory name"))
+	}
+	return kept, notices, nil
 }
 
 // validateRepoURL rejects a non-https repository URL before any durable write:

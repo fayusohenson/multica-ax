@@ -1,0 +1,89 @@
+# A bridge whose connection multica-operator manages: the token, workspace
+# and server URL come from a MulticaToken, and the operator declares one
+# multica-operator.dev MulticaRuntime per profile, named <bridge>-<profile>,
+# instead of calling the Multica API. Without multica-operator the bridge
+# reports MulticaOperatorMissing. The multica-operator objects it needs:
+#
+#   apiVersion: multica-operator.dev/v1alpha1
+#   kind: MulticaToken
+#   metadata:
+#     name: bridge
+#     namespace: multica-managed
+#   spec:
+#     serverRef:
+#       name: multica
+#     workspaceRef:
+#       name: demo
+#     name: multica-ax bridge
+#     secretName: bridge-token
+#   ---
+#   # An agent bound to the claude-code profile's runtime.
+#   apiVersion: multica-operator.dev/v1alpha1
+#   kind: MulticaAgent
+#   metadata:
+#     name: reviewer
+#     namespace: multica-managed
+#   spec:
+#     serverRef:
+#       name: multica
+#     workspaceRef:
+#       name: demo
+#     name: Reviewer
+#     runtimeRef:
+#       name: workspace-demo-claude-code
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: multica-managed
+---
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXBridge
+metadata:
+  name: workspace-demo
+  namespace: multica-managed
+spec:
+  bridgeClassName: standard
+  managed:
+    tokenRef:
+      name: bridge
+    # Set on each MulticaRuntime; unset leaves it to Multica.
+    visibility: Public
+  agentServerPasswordSecretRef:
+    name: bridge-server-password
+  profiles:
+    - name: claude-code
+---
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXProfile
+metadata:
+  name: claude-code
+  namespace: multica-managed
+spec:
+  harness: ClaudeCode
+  taskImage: ghcr.io/fayusohenson/multica-ax-actor-claude-code@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  model: anthropic/claude-sonnet-4
+  modelProvider: anthropic
+---
+# Credentials for the MulticaAgent above, once it reports status.agentID.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXAgentCredentials
+metadata:
+  name: reviewer
+  namespace: multica-managed
+spec:
+  agentRef:
+    name: reviewer
+  credentials:
+    - host: api.internal.example
+      header: X-Api-Token
+      prefix: "Token "
+---
+# The agent server's Basic-auth password; see token-secret.yaml.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: bridge-server-password
+  namespace: multica-managed
+type: Opaque
+stringData:
+  password: "PLACEHOLDER-SEPARATE-PASSWORD"

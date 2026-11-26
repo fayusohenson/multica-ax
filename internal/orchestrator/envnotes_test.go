@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,5 +29,16 @@ func TestEnvNotes(t *testing.T) {
 	})
 	t.Run("squad runs get the notes", func(t *testing.T) {
 		require.Contains(t, envNotes(config.Profile{}, multicaclient.KindSquad), "Sandbox notes")
+	})
+	t.Run("autopilot and doc runs get neutral notes", func(t *testing.T) {
+		for _, kind := range []string{multicaclient.KindAutopilot, multicaclient.KindDoc} {
+			notes := envNotes(config.Profile{}, kind)
+			require.Contains(t, notes, "Package registries")
+			require.True(t, strings.HasSuffix(notes, " Your Multica credentials are injected automatically for the multica CLI, so never ask for a token."), kind)
+			require.NotContains(t, notes, "this issue")
+		}
+	})
+	t.Run("quick-create runs get no notes", func(t *testing.T) {
+		require.Empty(t, envNotes(config.Profile{}, multicaclient.KindQuickCreate))
 	})
 }

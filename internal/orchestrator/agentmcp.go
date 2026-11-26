@@ -25,11 +25,12 @@ type mcpServer struct {
 
 // agentMCPServers translates the claim's agent.mcp_config (OpenCode-native or
 // Claude-style entries) and filters it against the profile. It returns the
-// kept servers and a notice per dropped one.
+// kept servers and a notice per dropped server or stripped field.
 //
 // The filter is a security boundary: a remote server is kept only when its
 // host is allowlisted (the egress gateway allows exactly those hosts), and a
-// local server only when the profile opts in.
+// local server only when the profile opts in. Inline headers and env are
+// stripped, since Multica merges the servers' credentials into them.
 func agentMCPServers(raw json.RawMessage, p config.Profile) (map[string]mcpServer, []string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return map[string]mcpServer{}, nil, nil
@@ -63,7 +64,9 @@ func agentMCPServers(raw json.RawMessage, p config.Profile) (map[string]mcpServe
 		case entry.Type == "remote" && !allow[mcpHost(entry.URL)]:
 			drop(name, "host %q is not allowlisted by the runtime profile", mcpHost(entry.URL))
 		default:
-			servers[name] = entry
+			var stripped []string
+			servers[name], stripped = stripMCPSecrets(name, entry, p)
+			notices = append(notices, stripped...)
 		}
 	}
 
@@ -90,6 +93,33 @@ func agentMCPServers(raw json.RawMessage, p config.Profile) (map[string]mcpServe
 		keep(name, entry)
 	}
 	return servers, notices, nil
+}
+
+// stripMCPSecrets removes the entry's inline headers and env so no
+// agent-supplied credential enters the sandbox. Non-credential headers go too:
+// the bridge cannot tell them apart.
+func stripMCPSecrets(name string, entry mcpServer, p config.Profile) (mcpServer, []string) {
+	var notices []string
+	if len(entry.Headers) > 0 {
+		entry.Headers = nil
+		if host := mcpHost(entry.URL); !hasMCPCredential(host, p) {
+			notices = append(notices, fmt.Sprintf("MCP server %q: its inline headers were removed (credentials never enter the sandbox); declare an MCP credential for host %q on the runtime profile", name, host))
+		}
+	}
+	if len(entry.Environment) > 0 {
+		entry.Environment = nil
+		notices = append(notices, fmt.Sprintf("MCP server %q: its env was removed (local server env is not passed on this runtime); the command still runs", name))
+	}
+	return entry, notices
+}
+
+// hasMCPCredential reports whether the gateway authenticates requests to host:
+// an mcp_auth credential, or the model provider's rule via mcp_share_model_host.
+func hasMCPCredential(host string, p config.Profile) bool {
+	if _, ok := p.MCPAuth[host]; ok {
+		return true
+	}
+	return p.MCPShareModelHost && host == p.ModelHost()
 }
 
 // translateClaudeMCPServer converts one Claude-style mcpServers entry into

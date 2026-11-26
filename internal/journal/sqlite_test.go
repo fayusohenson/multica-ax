@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 )
 
 func newTestStore(t *testing.T) *SQLiteStore {
@@ -103,6 +105,66 @@ func TestRunFieldsRoundTrip(t *testing.T) {
 	require.True(t, got.UpdatedAt.After(before), "UpdateRun bumps UpdatedAt")
 }
 
+func TestRunUsageAndTurnCompletedRoundTrip(t *testing.T) {
+	testRunUsageAndTurnCompletedRoundTrip(t, newTestStore(t))
+}
+
+// testRunUsageAndTurnCompletedRoundTrip runs against both backends.
+func testRunUsageAndTurnCompletedRoundTrip(t *testing.T, s Store) {
+	ctx := context.Background()
+	require.NoError(t, s.CreateRun(ctx, mkRun("run-usage", "streaming")))
+	got, err := s.Run(ctx, "run-usage")
+	require.NoError(t, err)
+	require.Nil(t, got.Usage)
+	require.False(t, got.TurnCompleted)
+	require.False(t, got.UsageReported)
+
+	usage := []agentapi.Usage{{Model: "m1", InputTokens: 10, OutputTokens: 5, CacheReadTokens: 2, CacheWriteTokens: 1, CostUSDTicks: 7}}
+	require.NoError(t, s.UpdateRun(ctx, "run-usage", func(r *Run) error {
+		r.Usage = append(r.Usage, usage...)
+		r.TurnCompleted = true
+		return nil
+	}))
+	require.NoError(t, s.UpdateRun(ctx, "run-usage", func(r *Run) error {
+		r.Usage = append(r.Usage, agentapi.Usage{Model: "m2", OutputTokens: 3})
+		r.UsageReported = true
+		return nil
+	}))
+	got, err = s.Run(ctx, "run-usage")
+	require.NoError(t, err)
+	require.Equal(t, append(usage, agentapi.Usage{Model: "m2", OutputTokens: 3}), got.Usage)
+	require.True(t, got.TurnCompleted)
+	require.True(t, got.UsageReported)
+}
+
+func TestSQLiteAddsColumnsMissingFromOlderJournal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	s, err := NewSQLite(path)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, s.CreateRun(ctx, mkRun("run-old", "done")))
+	// An older build's journal has none of these columns.
+	for _, col := range []string{"usage", "turn_completed", "usage_reported"} {
+		_, err = s.db.Exec(`ALTER TABLE runs DROP COLUMN ` + col)
+		require.NoError(t, err)
+	}
+	require.NoError(t, s.Close())
+
+	s, err = NewSQLite(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	got, err := s.Run(ctx, "run-old")
+	require.NoError(t, err)
+	require.Nil(t, got.Usage)
+	require.False(t, got.TurnCompleted)
+	require.False(t, got.UsageReported)
+	require.NoError(t, s.UpdateRun(ctx, "run-old", func(r *Run) error {
+		r.TurnCompleted = true
+		r.UsageReported = true
+		return nil
+	}))
+}
+
 func TestRunsPersistSanitizedPayload(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
@@ -140,7 +202,7 @@ func TestRunStatementsCoverAllColumns(t *testing.T) {
 	}
 	require.Contains(t, sqliteSchema, "payload BLOB NOT NULL")
 	require.Contains(t, postgresSchema, "payload BYTEA NOT NULL")
-	require.True(t, strings.HasSuffix(pgStmts.update, "WHERE id=$19"), pgStmts.update)
+	require.True(t, strings.HasSuffix(pgStmts.update, "WHERE id=$22"), pgStmts.update)
 }
 
 func TestLatestReadyRunByActor(t *testing.T) {
@@ -206,6 +268,57 @@ func TestActorActivity(t *testing.T) {
 	stale, err = s.StaleActors(ctx, now.Add(time.Second))
 	require.NoError(t, err)
 	require.Equal(t, []string{"edge", "live"}, stale)
+}
+
+func TestPruneRuns(t *testing.T) {
+	testPruneRuns(t, newTestStore(t))
+}
+
+// testPruneRuns runs against both backends.
+func testPruneRuns(t *testing.T, s Store) {
+	ctx := context.Background()
+	old := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	cutoff := old.Add(24 * time.Hour)
+	run := func(id, actor string, status RunStatus, fingerprint string, at time.Time) {
+		r := mkRun(id, status)
+		r.ActorName, r.Fingerprint, r.UpdatedAt = actor, fingerprint, at
+		require.NoError(t, s.CreateRun(ctx, r))
+	}
+	// live has an activity row: its latest ready run stays, even though an
+	// unready run is newer.
+	run("live-old-done", "live", "done", "fp", old)
+	run("live-old-failed", "live", "failed", "fp", old.Add(time.Minute))
+	run("live-latest", "live", "cancelled", "fp", old.Add(2*time.Minute))
+	run("live-unready", "live", "failed", "", old.Add(3*time.Minute))
+	run("live-recent", "busy", "done", "fp", cutoff.Add(time.Hour))
+	run("live-streaming", "busy", "streaming", "fp", old)
+	// reaped has no activity row: every old terminal run goes.
+	run("reaped-1", "reaped", "done", "fp", old)
+	run("reaped-2", "reaped", "failed", "fp", old.Add(time.Minute))
+	require.NoError(t, s.TouchActor(ctx, "live", cutoff))
+	require.NoError(t, s.TouchActor(ctx, "busy", cutoff))
+
+	n, err := s.PruneRuns(ctx, cutoff, "done", "failed", "cancelled")
+	require.NoError(t, err)
+	require.Equal(t, 5, n)
+
+	var left []string
+	for _, st := range []RunStatus{"done", "failed", "cancelled", "streaming"} {
+		runs, err := s.RunsByStatus(ctx, st)
+		require.NoError(t, err)
+		for _, r := range runs {
+			left = append(left, r.ID)
+		}
+	}
+	require.ElementsMatch(t, []string{"live-latest", "live-recent", "live-streaming"}, left)
+	latest, ok, err := s.LatestReadyRunByActor(ctx, "live")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "live-latest", latest.ID)
+
+	n, err = s.PruneRuns(ctx, cutoff)
+	require.NoError(t, err)
+	require.Zero(t, n, "no statuses prunes nothing")
 }
 
 func TestUpdateRunAtomicOnFnError(t *testing.T) {

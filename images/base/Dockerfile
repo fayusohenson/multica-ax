@@ -49,9 +49,9 @@ WORKDIR /workspace
 
 # The multica CLI reaches the Multica API with a placeholder token; the egress
 # gateway injects the run's task-scoped credential.
-ARG MULTICA_CLI_VERSION=0.10.0
-ARG MULTICA_CLI_SHA256_AMD64=bbb3b89ddc44dcbfbef11a0f6ce17bcf4b8ca951d21bb14e77a907b68f4cc1a7
-ARG MULTICA_CLI_SHA256_ARM64=7ea1e7862e3cdeb02c7ed6eb2518a0aa4caafe5a47c60e3857cc07b7d19d4a72
+ARG MULTICA_CLI_VERSION=0.13.0
+ARG MULTICA_CLI_SHA256_AMD64=82b2b92891f4b51344facfa9f917f067a926453315c6bb87d1f02294635fc4ec
+ARG MULTICA_CLI_SHA256_ARM64=1f18a986f612f4291400914b24351d52f3d8502e64b03381db74fbb444493012
 RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
       amd64) mc_sha="${MULTICA_CLI_SHA256_AMD64}" ;; \
       arm64) mc_sha="${MULTICA_CLI_SHA256_ARM64}" ;; \

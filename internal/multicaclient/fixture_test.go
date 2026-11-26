@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/fayusohenson/multica-ax/internal/testutil/pipenet"
 )
 
@@ -24,24 +26,40 @@ type fixture struct {
 	mu  sync.Mutex
 
 	registerBody         map[string]any
+	registerBodies       []map[string]any
 	registerExtraRuntime bool
+	// registerIDs maps a daemon ID to the runtime ID it registers; others get
+	// rt-123.
+	registerIDs map[string]string
 
 	claimQueue    []map[string]any
 	claimRequests int
 	claimTimes    []time.Time
+	claimPaths    []string
 	// claimStatus forces the status of every claim; failClaimAt fails the
 	// Nth (1-based) claim once with 500.
 	claimStatus int
 	failClaimAt map[int]bool
 
 	started           []string
+	startBodies       map[string]map[string]any
 	startStatusByTask map[string]int
 	failed            map[string]map[string]any
-	// taskBodies records complete and session bodies by "<task>/<op>".
+	// taskBodies records complete, session and usage bodies by "<task>/<op>".
 	taskBodies     map[string]map[string]any
 	statusByTask   map[string]string
 	statusRequests []string
 	transcripts    map[string][]map[string]any
+
+	// startSupplement makes the start response commit an offered supplement
+	// capability.
+	startSupplement bool
+	// supplementQueue scripts claims; supplementStatus fails every one.
+	supplementQueue  []map[string]any
+	supplementStatus int
+	supplementClaims []map[string]any
+	// supplementAcks records ack bodies by comment ID.
+	supplementAcks map[string]map[string]any
 
 	comments       []map[string]any
 	issueStatusSet []map[string]any
@@ -56,18 +74,34 @@ type fixture struct {
 	uploadStatus  int
 	uploadEmptyID bool
 
+	// capabilities records each request's X-Client-Capabilities header.
+	capabilities []string
+
 	heartbeats         []string
 	pendingModelListID string
 	runtimeGone        bool
-	modelReports       []map[string]any
-	skillResolveIDs    []string
-	skillResolvePaths  []string
-	skillBundles       map[string]map[string]any
+	// goneRuntimes answers 404 to these runtimes' heartbeats and claims.
+	goneRuntimes map[string]bool
+	// stalledRuntimes' heartbeats hang until the request is cancelled.
+	stalledRuntimes   map[string]bool
+	deregistered      []any
+	modelReports      []map[string]any
+	skillResolveIDs   []string
+	skillResolvePaths []string
+	skillBundles      map[string]map[string]any
 
 	workingAgentsStatus int
 	workingAgentsBody   string
 	workingAgentsAuth   string
 	workingAgentsWS     string
+
+	// wakeConns receives each accepted wake socket; wakeHeaders records each
+	// handshake's headers and query.
+	wakeConns   chan *websocket.Conn
+	wakeHeaders []http.Header
+	wakeQueries []string
+	// wakeStatus, when set, rejects every handshake with that status.
+	wakeStatus int
 }
 
 type uploadRecord struct {
@@ -80,6 +114,7 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{
 		failClaimAt:       map[int]bool{},
 		startStatusByTask: map[string]int{},
+		startBodies:       map[string]map[string]any{},
 		failed:            map[string]map[string]any{},
 		taskBodies:        map[string]map[string]any{},
 		statusByTask:      map[string]string{},
@@ -88,6 +123,8 @@ func newFixture(t *testing.T) *fixture {
 		attachmentMeta:    map[string]map[string]any{},
 		attachmentData:    map[string][]byte{},
 		skillBundles:      map[string]map[string]any{},
+		supplementAcks:    map[string]map[string]any{},
+		wakeConns:         make(chan *websocket.Conn, 4),
 	}
 	f.ln = pipenet.Listen()
 	f.srv = &http.Server{Handler: http.HandlerFunc(f.handle)}
@@ -124,15 +161,25 @@ func decode[T any](r *http.Request) T {
 var notFound = map[string]any{"error": "not found"}
 
 func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/daemon/ws" {
+		f.handleWake(w, r)
+		return
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.capabilities = append(f.capabilities, r.Header.Get("X-Client-Capabilities"))
 	path := r.URL.Path
 	switch {
 	case path == "/api/daemon/register":
 		f.registerBody = decode[map[string]any](r)
+		f.registerBodies = append(f.registerBodies, f.registerBody)
 		provider, _ := f.registerBody["runtimes"].([]any)[0].(map[string]any)["type"].(string)
-		runtimes := []map[string]any{{"id": "rt-123", "provider": provider}}
+		id, ok := f.registerIDs[f.registerBody["daemon_id"].(string)]
+		if !ok {
+			id = "rt-123"
+		}
+		runtimes := []map[string]any{{"id": id, "provider": provider}}
 		if f.registerExtraRuntime {
 			runtimes = append(runtimes, map[string]any{"id": "rt-456", "provider": provider})
 		}
@@ -143,15 +190,27 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(max(f.workingAgentsStatus, http.StatusOK))
 		_, _ = io.WriteString(w, f.workingAgentsBody)
 	case path == "/api/daemon/heartbeat":
-		f.heartbeats = append(f.heartbeats, decode[map[string]string](r)["runtime_id"])
+		id := decode[map[string]string](r)["runtime_id"]
+		f.heartbeats = append(f.heartbeats, id)
+		if f.stalledRuntimes[id] {
+			f.mu.Unlock()
+			<-r.Context().Done()
+			f.mu.Lock()
+			return
+		}
+		if f.runtimeGone || f.goneRuntimes[id] {
+			writeJSON(w, http.StatusNotFound, notFound)
+			return
+		}
 		ack := map[string]any{"status": "ok"}
 		if f.pendingModelListID != "" {
 			ack["pending_model_list"] = map[string]any{"id": f.pendingModelListID}
 		}
-		if f.runtimeGone {
-			ack["runtime_gone"] = true
-		}
 		writeJSON(w, http.StatusOK, ack)
+	case path == "/api/daemon/deregister":
+		ids, _ := decode[map[string]any](r)["runtime_ids"].([]any)
+		f.deregistered = append(f.deregistered, ids...)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	case strings.HasPrefix(path, "/api/daemon/runtimes/") && strings.HasSuffix(path, "/result"):
 		f.modelReports = append(f.modelReports, decode[map[string]any](r))
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
@@ -173,7 +232,10 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/tasks/claim"):
 		f.claimRequests++
 		f.claimTimes = append(f.claimTimes, time.Now())
+		f.claimPaths = append(f.claimPaths, path)
 		switch {
+		case f.goneRuntimes[strings.TrimSuffix(strings.TrimPrefix(path, "/api/daemon/runtimes/"), "/tasks/claim")]:
+			writeJSON(w, http.StatusNotFound, notFound)
 		case f.failClaimAt[f.claimRequests]:
 			delete(f.failClaimAt, f.claimRequests)
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "boom secret"})
@@ -203,11 +265,27 @@ func (f *fixture) handleDaemonTask(w http.ResponseWriter, r *http.Request, rest 
 	switch op {
 	case "start":
 		f.started = append(f.started, taskID)
+		f.startBodies[taskID] = decode[map[string]any](r)
 		if status, ok := f.startStatusByTask[taskID]; ok {
 			writeJSON(w, status, map[string]any{"error": "boom"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+		resp := map[string]any{"id": taskID, "status": "running"}
+		if _, offered := f.startBodies[taskID]["capabilities"]; offered && f.startSupplement {
+			resp["supplement_capability"] = "task-supplement-v1"
+		}
+		writeJSON(w, http.StatusOK, resp)
+	case "supplements/claim":
+		f.supplementClaims = append(f.supplementClaims, decode[map[string]any](r))
+		switch {
+		case f.supplementStatus != 0:
+			writeJSON(w, f.supplementStatus, map[string]any{"error": "boom secret"})
+		case len(f.supplementQueue) > 0:
+			writeJSON(w, http.StatusOK, f.supplementQueue[0])
+			f.supplementQueue = f.supplementQueue[1:]
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
 	case "status":
 		f.statusRequests = append(f.statusRequests, r.URL.EscapedPath())
 		st, ok := f.statusByTask[taskID]
@@ -225,7 +303,7 @@ func (f *fixture) handleDaemonTask(w http.ResponseWriter, r *http.Request, rest 
 	case "fail":
 		f.failed[taskID] = decode[map[string]any](r)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
-	case "complete":
+	case "complete", "usage":
 		f.taskBodies[rest] = decode[map[string]any](r)
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	case "session":
@@ -233,6 +311,11 @@ func (f *fixture) handleDaemonTask(w http.ResponseWriter, r *http.Request, rest 
 		f.taskBodies[rest] = decode[map[string]any](r)
 		w.WriteHeader(http.StatusNoContent)
 	default:
+		if commentID, ok := strings.CutSuffix(strings.TrimPrefix(op, "supplements/"), "/ack"); ok && strings.HasPrefix(op, "supplements/") {
+			f.supplementAcks[commentID] = decode[map[string]any](r)
+			writeJSON(w, http.StatusOK, map[string]any{})
+			return
+		}
 		writeJSON(w, http.StatusNotFound, notFound)
 	}
 }

@@ -44,7 +44,8 @@ type RulesInput struct {
 	MulticaPort int32
 
 	// AgentCredentials maps a normalized host to an agent-scoped credential
-	// of the agent the Gateway serves; empty for a profile-scoped Gateway.
+	// of the agent the Gateway serves; empty for a profile-scoped Gateway. It
+	// replaces the profile's git, model or MCP rule for its host.
 	AgentCredentials map[string]AgentCredential
 
 	// GitCredentials maps a Profile.GitHosts entry to its live credential. A
@@ -65,7 +66,8 @@ type RulesInput struct {
 // DeriveGatewayRules derives a Gateway's https egress rules, in order: git
 // hosts, the model provider, the Multica server, agent-scoped credentials,
 // MCP hosts, then the network preset. The gateway rejects two rules sharing a
-// hostname, so each host gets exactly one rule and the preset only fills gaps.
+// hostname, so each host gets exactly one rule and the preset only fills gaps;
+// an agent's credential takes the place of the profile's rule for its host.
 // Extra rules are merged last; they may replace a pass-through rule but never
 // a credential-bearing one. An empty result is an error: deny-all is expressed
 // by having no Gateway at all.
@@ -80,6 +82,10 @@ func DeriveGatewayRules(in RulesInput) ([]*ateapipb.EgressRule, error) {
 		rules = append(rules, passThroughRule(host))
 		seen[normalizeHost(host)] = true
 	}
+	agentOwned := func(host string) bool {
+		_, ok := in.AgentCredentials[normalizeHost(host)]
+		return ok
+	}
 	addCredential := func(host, header, prefix string, ref SecretRef) {
 		if ref == (SecretRef{}) {
 			credErr = cmp.Or(credErr, fmt.Errorf("ax: credential rule for host %q has no Secret reference", host))
@@ -93,6 +99,9 @@ func DeriveGatewayRules(in RulesInput) ([]*ateapipb.EgressRule, error) {
 	}
 
 	for _, host := range p.GitHosts {
+		if agentOwned(host) {
+			continue
+		}
 		if ref, ok := in.GitCredentials[host]; ok && ref != (SecretRef{}) {
 			header, prefix := p.GitAuthHeader(host)
 			addCredential(host, header, prefix, ref)
@@ -101,7 +110,7 @@ func DeriveGatewayRules(in RulesInput) ([]*ateapipb.EgressRule, error) {
 		}
 	}
 
-	if mh := p.ModelHost(); mh != "" {
+	if mh := p.ModelHost(); mh != "" && !agentOwned(mh) {
 		header, prefix := ModelAuthHeader(p.ModelProvider)
 		if h := strings.TrimSpace(p.ModelAuthHeader); h != "" {
 			header = h
@@ -119,10 +128,12 @@ func DeriveGatewayRules(in RulesInput) ([]*ateapipb.EgressRule, error) {
 		}
 	}
 
+	agentRules := map[string]*ateapipb.EgressRule{}
 	for _, host := range slices.Sorted(maps.Keys(in.AgentCredentials)) {
 		cred := in.AgentCredentials[host]
 		header, prefix := config.AuthHeader(cred.Header, cred.Prefix)
 		addCredential(host, header, prefix, cred.Secret)
+		agentRules[normalizeHost(host)] = rules[len(rules)-1]
 	}
 
 	// Declaring an MCP server implicitly allowlists its host on its URL's
@@ -158,15 +169,23 @@ func DeriveGatewayRules(in RulesInput) ([]*ateapipb.EgressRule, error) {
 		if p.MCPShareModelHost && host == p.ModelHost() {
 			continue
 		}
-		if cred, ok := p.MCPAuth[host]; ok {
-			header, prefix := cred.AuthHeader()
-			addCredential(host, header, prefix, in.MCPCredentials[host])
-		} else {
-			addPassThrough(host)
+		rule, owned := agentRules[host]
+		if owned && !slices.Contains(mcpPorts[host], 443) {
+			// The agent's credential serves more than the MCP server.
+			mcpPorts[host] = append(mcpPorts[host], 443)
+		}
+		if !owned {
+			if cred, ok := p.MCPAuth[host]; ok {
+				header, prefix := cred.AuthHeader()
+				addCredential(host, header, prefix, in.MCPCredentials[host])
+			} else {
+				addPassThrough(host)
+			}
+			rule = rules[len(rules)-1]
 		}
 		if ports := mcpPorts[host]; !slices.Equal(ports, []int32{443}) {
 			slices.Sort(ports)
-			rules[len(rules)-1].GetHttps().Ports = &ateapipb.Ports{Numbers: ports}
+			rule.GetHttps().Ports = &ateapipb.Ports{Numbers: ports}
 		}
 	}
 

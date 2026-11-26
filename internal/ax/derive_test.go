@@ -648,16 +648,43 @@ func TestDeriveGatewayRulesExtrasSatisfyNonEmpty(t *testing.T) {
 	require.Equal(t, "only.internal.example", rules[0].GetHttps().GetHostnames()[0])
 }
 
-// An agent credential on a host the profile already credentials would emit two
-// rules for one hostname, which the gateway rejects.
-func TestDeriveGatewayRulesRepeatedCredentialHostIsError(t *testing.T) {
+// An agent credential replaces the profile's rule for its host; the Multica
+// host's task token is never replaced.
+func TestDeriveGatewayRulesAgentCredentialOverridesProfile(t *testing.T) {
 	ref := SecretRef{Namespace: "creds", Secret: "s", Key: "k"}
-	_, err := DeriveGatewayRules(RulesInput{
-		Profile:          config.Profile{ModelProvider: "openai", NetworkProfile: config.NetworkProfileLocked},
-		ModelCredential:  ref,
-		AgentCredentials: map[string]AgentCredential{"api.openai.com": {Secret: ref}},
+	agentRef := SecretRef{Namespace: "creds", Secret: "agent", Key: "token"}
+	rules, err := DeriveGatewayRules(RulesInput{
+		Profile: config.Profile{
+			ModelProvider:  "openai",
+			NetworkProfile: config.NetworkProfileLocked,
+			GitHosts:       []string{"github.com"},
+			MCPServers:     map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com:8443/v1"}},
+		},
+		ModelCredential: ref,
+		GitCredentials:  map[string]SecretRef{"github.com": ref},
+		AgentCredentials: map[string]AgentCredential{
+			"api.openai.com":  {Secret: agentRef},
+			"github.com":      {Secret: agentRef},
+			"mcp.example.com": {Secret: agentRef},
+		},
 	})
-	require.ErrorContains(t, err, `host "api.openai.com" gets two credential rules`)
+	require.NoError(t, err)
+	require.Len(t, rules, 3)
+	for _, host := range []string{"api.openai.com", "github.com", "mcp.example.com"} {
+		_, header, prefix, uri := ruleFields(ruleFor(t, rules, host))
+		require.Equal(t, "Authorization", header, host)
+		require.Equal(t, "Bearer ", prefix, host)
+		require.Equal(t, agentRef.uri(), uri, host)
+	}
+	require.Equal(t, []int32{443, 8443}, ruleFor(t, rules, "mcp.example.com").GetHttps().GetPorts().GetNumbers())
+
+	_, err = DeriveGatewayRules(RulesInput{
+		Profile:             config.Profile{NetworkProfile: config.NetworkProfileLocked},
+		MulticaHost:         "multica.example.com",
+		TaskTokenCredential: ref,
+		AgentCredentials:    map[string]AgentCredential{"multica.example.com": {Secret: agentRef}},
+	})
+	require.ErrorContains(t, err, `host "multica.example.com" gets two credential rules`)
 }
 
 // An MCP server on a non-default port is reachable on that port; a host also

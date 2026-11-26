@@ -1,23 +1,21 @@
-{{- if .Values.crds.install }}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    helm.sh/resource-policy: keep
     controller-gen.kubebuilder.io/version: v0.23.0
-  name: multicaruntimeclasses.multica-ax.dev
+  name: multicaaxbridgeclasses.multica-ax.dev
 spec:
   group: multica-ax.dev
   names:
     categories:
     - multica
-    kind: MulticaRuntimeClass
-    listKind: MulticaRuntimeClassList
-    plural: multicaruntimeclasses
+    kind: MulticaAXBridgeClass
+    listKind: MulticaAXBridgeClassList
+    plural: multicaaxbridgeclasses
     shortNames:
-    - mrtc
-    singular: multicaruntimeclass
+    - maxbc
+    singular: multicaaxbridgeclass
   scope: Cluster
   versions:
   - additionalPrinterColumns:
@@ -40,8 +38,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          MulticaRuntimeClass is a cluster-scoped set of install settings that
-          MulticaRuntimes select by spec.runtimeClassName, as Gateways select a
+          MulticaAXBridgeClass is a cluster-scoped set of install settings that
+          MulticaAXBridges select by spec.bridgeClassName, as Gateways select a
           GatewayClass.
         properties:
           apiVersion:
@@ -63,8 +61,8 @@ spec:
             type: object
           spec:
             description: |-
-              MulticaRuntimeClassSpec is the install settings shared by every
-              MulticaRuntime that names the class.
+              MulticaAXBridgeClassSpec is the install settings shared by every
+              MulticaAXBridge that names the class.
             properties:
               atenet:
                 description: |-
@@ -76,7 +74,7 @@ spec:
                     description: |-
                       PodIdentity mounts the worker's pod identity certificate and the
                       router CA and defaults routerCAFile and routerClientCertFile to them.
-                      The router must allowlist spiffe://cluster.local/ns/<namespace>/sa/multica-ax-<runtime>.
+                      The router must allowlist spiffe://cluster.local/ns/<namespace>/sa/multica-ax-<bridge>.
                     type: boolean
                   routerCAFile:
                     description: |-
@@ -202,11 +200,11 @@ spec:
               credentialNamespace:
                 description: |-
                   CredentialNamespace is the namespace the workers' egress credential
-                  Secrets live in (CREDENTIAL_NAMESPACE). Default: each MulticaRuntime's
-                  own namespace. Every namespace with a runtime of this class can read
+                  Secrets live in (CREDENTIAL_NAMESPACE). Default: each MulticaAXBridge's
+                  own namespace. Every namespace with a bridge of this class can read
                   and overwrite every Secret in it. A worker Role and RoleBinding in
-                  another namespace are not owned by the runtime: delete them by hand
-                  after deleting the runtime or changing this field.
+                  another namespace are not owned by the bridge: delete them by hand
+                  after deleting the bridge or changing this field.
                 maxLength: 63
                 minLength: 1
                 type: string
@@ -223,7 +221,7 @@ spec:
                       urlSecretRef:
                         description: |-
                           URLSecretRef selects the DSN (JOURNAL_POSTGRES_URL); key defaults to
-                          "url". It is read from each MulticaRuntime's namespace; the operator
+                          "url". It is read from each MulticaAXBridge's namespace; the operator
                           does not copy Secrets between namespaces.
                         properties:
                           key:
@@ -316,7 +314,7 @@ spec:
             - ax
             type: object
           status:
-            description: MulticaRuntimeClassStatus reports whether the class is usable.
+            description: MulticaAXBridgeClassStatus reports whether the class is usable.
             properties:
               conditions:
                 description: |-
@@ -391,4 +389,3 @@ spec:
     storage: true
     subresources:
       status: {}
-{{- end }}

@@ -44,7 +44,8 @@ func (o *Orchestrator) reapStaleTasks(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("orchestrator: TTL sweep: in-flight runs: %w", err)
 	}
-	stale, err := o.store.StaleActors(ctx, time.Now().UTC().Add(-ttl))
+	cutoff := time.Now().UTC().Add(-ttl)
+	stale, err := o.store.StaleActors(ctx, cutoff)
 	if err != nil {
 		return fmt.Errorf("orchestrator: TTL sweep: stale actors: %w", err)
 	}
@@ -58,7 +59,22 @@ func (o *Orchestrator) reapStaleTasks(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	o.pruneRuns(ctx, cutoff)
 	return errors.Join(errs...)
+}
+
+// pruneRuns best-effort deletes terminal runs older than cutoff; the journal
+// keeps each live task's latest ready run, which resuming it needs.
+func (o *Orchestrator) pruneRuns(ctx context.Context, cutoff time.Time) {
+	n, err := o.store.PruneRuns(ctx, cutoff, statusDone, statusFailed, statusCancelled)
+	switch {
+	case err != nil:
+		if ctx.Err() == nil {
+			o.logger.Warn("prune journal runs failed", "error", err)
+		}
+	case n > 0:
+		o.logger.Info("pruned journal runs", "count", n)
+	}
 }
 
 // reapTask deletes one stale task under its task lock, so a run that has

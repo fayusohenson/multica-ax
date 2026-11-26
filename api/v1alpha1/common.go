@@ -1,7 +1,7 @@
 package v1alpha1
 
 // SecretKeySelector selects a Secret key in the referencing resource's
-// namespace (for a MulticaRuntimeClass, each MulticaRuntime's namespace).
+// namespace (for a MulticaAXBridgeClass, each MulticaAXBridge's namespace).
 type SecretKeySelector struct {
 	// Name of the Secret.
 	// +kubebuilder:validation:Required
@@ -46,7 +46,7 @@ type LocalObjectReference struct {
 }
 
 // HostCredential is one egress credential the gateway injects on requests
-// to a host. Git, MCP and agent-binding credentials all use this shape.
+// to a host. Git, MCP and agent credentials all use this shape.
 type HostCredential struct {
 	// Host is the hostname the credential applies to.
 	// +kubebuilder:validation:Required
@@ -77,7 +77,7 @@ type HostCredential struct {
 const (
 	// ConditionReady is the condition every namespaced kind reports.
 	ConditionReady = "Ready"
-	// ConditionAccepted is the condition a MulticaRuntimeClass reports.
+	// ConditionAccepted is the condition a MulticaAXBridgeClass reports.
 	ConditionAccepted = "Accepted"
 )
 
@@ -88,49 +88,57 @@ const (
 	ReasonReady    = "Ready"
 	ReasonAccepted = "Accepted"
 	// ReasonPending reports rendered objects that are not available yet, or
-	// a worker that has not registered its runtime yet.
+	// a worker that has not registered its runtimes yet.
 	ReasonPending = "Pending"
 	// ReasonRemoteError reports a failed Multica API call.
 	ReasonRemoteError = "RemoteError"
 	// ReasonInvalidSpec reports a spec the worker would reject at startup or
 	// that cannot be rendered.
 	ReasonInvalidSpec = "InvalidSpec"
-	// ReasonClassUnavailable reports a runtimeClassName whose
-	// MulticaRuntimeClass does not exist.
+	// ReasonClassUnavailable reports a bridgeClassName whose
+	// MulticaAXBridgeClass does not exist.
 	ReasonClassUnavailable = "ClassUnavailable"
 	// ReasonSecretUnavailable reports a referenced Secret or key that does
 	// not exist.
 	ReasonSecretUnavailable = "SecretUnavailable"
-	// ReasonProfileUnavailable reports a referenced MulticaProfile that does
+	// ReasonProfileUnavailable reports a listed MulticaAXProfile that does
 	// not exist.
 	ReasonProfileUnavailable = "ProfileUnavailable"
-	// ReasonAgentUnavailable reports an agentIDFrom ConfigMap, Secret or key
-	// that does not exist.
+	// ReasonAgentUnavailable reports an agentIDFrom ConfigMap or key, or an
+	// agentRef MulticaAgent, that does not exist.
 	ReasonAgentUnavailable = "AgentUnavailable"
-	// ReasonAgentUnresolved reports an agentIDFrom key whose value is empty.
+	// ReasonAgentUnresolved reports an agentIDFrom key whose value is empty,
+	// or an agentRef MulticaAgent without status.agentID.
 	ReasonAgentUnresolved = "AgentUnresolved"
-	// ReasonAgentConflict reports a binding for an agent an older binding
-	// adopted by the same runtime already binds. The older binding wins.
+	// ReasonAgentConflict reports credentials for an agent that older
+	// credentials in the namespace already cover. The older ones win.
 	ReasonAgentConflict = "AgentConflict"
-	// ReasonConfigMapConflict reports a runtimeIDConfigMap that names a
-	// ConfigMap the MulticaRuntime does not own.
+	// ReasonConfigMapConflict reports a runtimeIDsConfigMap that names a
+	// ConfigMap the MulticaAXBridge does not own.
 	ReasonConfigMapConflict = "ConfigMapConflict"
 	// ReasonWorkerConflict reports a worker object (Deployment, config
-	// Secret, ServiceAccount, Role or RoleBinding) the MulticaRuntime does not
-	// manage. If it lost its app.kubernetes.io/managed-by label, re-add it.
+	// Secret, ServiceAccount, Role or RoleBinding) or MulticaRuntime the
+	// MulticaAXBridge does not manage. If it lost its
+	// app.kubernetes.io/managed-by label, re-add it.
 	ReasonWorkerConflict = "WorkerConflict"
+	// ReasonMulticaOperatorMissing reports a multica-operator.dev kind the
+	// bridge needs whose CRD is not installed.
+	ReasonMulticaOperatorMissing = "MulticaOperatorMissing"
+	// ReasonTokenUnavailable reports a managed.tokenRef MulticaToken, or the
+	// MulticaServiceAccount or MulticaServer it uses, that does not exist.
+	ReasonTokenUnavailable = "TokenUnavailable"
+	// ReasonTokenUnresolved reports a MulticaToken whose server has no
+	// status.publicURL yet.
+	ReasonTokenUnresolved = "TokenUnresolved"
 	// ReasonPolicyUnavailable reports a failed grant in the credential
 	// provider's namespace policy (a missing one when the operator does not
 	// manage the policy), or a failed provider restart after one.
 	ReasonPolicyUnavailable = "PolicyUnavailable"
 )
 
-// RuntimeIDConfigMapKey is the runtime ID ConfigMap's data key.
-const RuntimeIDConfigMapKey = "runtimeID"
-
 // AgentIDKey is the default agentIDFrom key.
 const AgentIDKey = "agentID"
 
-// WorkspaceIDSecretKey is the token Secret key spec.workspaceID falls back
-// to.
+// WorkspaceIDSecretKey is the token Secret key standalone.workspaceID falls
+// back to, and the key a MulticaToken writes the workspace ID to.
 const WorkspaceIDSecretKey = "workspaceID"

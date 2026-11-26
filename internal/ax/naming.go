@@ -33,12 +33,11 @@ func ValidateTaskName(name string) error {
 	return nil
 }
 
-// RuntimeKey is the task-name fragment of one registered runtime. Multica
-// keys runtimes on the workspace, the bridge name (through the daemon ID) and
-// the provider, so two runtimes sharing an atespace never share a task, its
-// gateway or its token Secret.
-func RuntimeKey(workspaceID, bridgeName, provider string) string {
-	sum := sha256.Sum256([]byte(workspaceID + "\n" + bridgeName + "\n" + provider))
+// RuntimeKey is the task-name fragment of one bridge's runtimes. Their daemon
+// IDs derive from the workspace and the bridge name, so two bridges sharing an
+// atespace never share a task, its gateway or its token Secret.
+func RuntimeKey(workspaceID, bridgeName string) string {
+	sum := sha256.Sum256([]byte(workspaceID + "\n" + bridgeName))
 	return hex.EncodeToString(sum[:])[:nameHashLen]
 }
 
