@@ -34,7 +34,11 @@ var errLostJournalLock = errors.New("journal: lost journal advisory lock")
 // keyed by instanceID ("multica-ax" when empty) so two processes with the
 // same identity cannot share the journal. Distinct replicas must use distinct
 // IDs. Returned errors never include the DSN.
-func NewPostgres(ctx context.Context, dsn, instanceID string) (_ *SQLStore, err error) {
+func NewPostgres(ctx context.Context, dsn, instanceID string) (*SQLStore, error) {
+	return newPostgres(ctx, dsn, instanceID, LockWait)
+}
+
+func newPostgres(ctx context.Context, dsn, instanceID string, wait time.Duration) (_ *SQLStore, err error) {
 	if instanceID == "" {
 		instanceID = defaultPostgresInstanceID
 	}
@@ -78,7 +82,7 @@ func NewPostgres(ctx context.Context, dsn, instanceID string) (_ *SQLStore, err 
 		return nil, fmt.Errorf("journal: acquire lock connection: %w", err)
 	}
 	lockKey := advisoryKey(instanceID)
-	err = waitForLock(ctx, LockWait, time.Second, "journal: journal is locked by another instance",
+	err = waitForLock(ctx, wait, time.Second, "journal: journal is locked by another instance",
 		func() (bool, error) {
 			var acquired bool
 			if err := lockConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&acquired); err != nil {

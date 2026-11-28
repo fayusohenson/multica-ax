@@ -112,7 +112,7 @@ func TestPostgresAdvisoryLock(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = first.Close() })
 
-	_, err = NewPostgres(ctx, url, id)
+	_, err = newPostgres(ctx, url, id, 0)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "journal: journal is locked by another instance")
 
@@ -124,6 +124,20 @@ func TestPostgresAdvisoryLock(t *testing.T) {
 	third, err := NewPostgres(ctx, url, id)
 	require.NoError(t, err)
 	require.NoError(t, third.Close())
+}
+
+func TestPostgresWaitsForLock(t *testing.T) {
+	url := postgresTestURL(t)
+	ctx := context.Background()
+	id := "test-" + uniquePostgresInstanceID()
+
+	first, err := NewPostgres(ctx, url, id)
+	require.NoError(t, err)
+	time.AfterFunc(100*time.Millisecond, func() { _ = first.Close() })
+
+	second, err := newPostgres(ctx, url, id, 10*time.Second)
+	require.NoError(t, err)
+	require.NoError(t, second.Close())
 }
 
 func TestPostgresWritesFailFastAfterLockLoss(t *testing.T) {
@@ -184,7 +198,7 @@ func TestPostgresEmptyInstanceIDDefaults(t *testing.T) {
 
 	// The empty ID maps to the documented default "multica-ax", so a
 	// second empty-ID store must collide with it.
-	_, err = NewPostgres(ctx, url, "")
+	_, err = newPostgres(ctx, url, "", 0)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "journal: journal is locked by another instance")
 }
