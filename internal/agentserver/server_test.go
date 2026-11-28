@@ -486,3 +486,31 @@ func TestCompactJSON(t *testing.T) {
 	require.Equal(t, "not json", CompactJSON([]byte(" not json ")))
 	require.Equal(t, "", CompactJSON(nil))
 }
+
+// A client that sees the terminal event can start the next turn at once, even
+// when the harness lingers after emitting it.
+func TestTurnEndMeansIdle(t *testing.T) {
+	h := funcHarness(func(_ context.Context, _ Turn, emit func(agentapi.Event)) (string, error) {
+		emit(agentapi.Event{Kind: agentapi.EventTurnEnd})
+		time.Sleep(50 * time.Millisecond)
+		return "", nil
+	})
+	hc := serve(t, h, t.TempDir(), "secret")
+	id := newSession(t, hc)
+
+	require.Equal(t, http.StatusAccepted, request(t, hc, http.MethodPost, "/v1/sessions/"+id+"/prompt", `{"id":"p1","text":"x"}`).StatusCode)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/v1/sessions/"+id+"/events?after=0", nil)
+	require.NoError(t, err)
+	resp, err := hc.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		if strings.Contains(scanner.Text(), `"turn_end"`) {
+			break
+		}
+	}
+	require.Equal(t, http.StatusAccepted, request(t, hc, http.MethodPost, "/v1/sessions/"+id+"/prompt", `{"id":"p2","text":"y"}`).StatusCode)
+}

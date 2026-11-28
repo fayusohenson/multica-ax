@@ -246,12 +246,15 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 	// harness turn_end text replaces it. An empty turn_end carries it.
 	var answer string
 	newSegment := false
-	var end *agentapi.Event
+	// The terminal event is held until Run returns and published together
+	// with the turn's end, so a client that sees it can start the next turn.
+	var pending *agentapi.Event
 	var persistErr error
 	emit := func(e agentapi.Event) {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
-		if end != nil || persistErr != nil && !e.Terminal() {
+		// After a lost event only an error may end the turn.
+		if pending != nil || persistErr != nil && e.Kind != agentapi.EventError {
 			return
 		}
 		if e.Kind == agentapi.EventTurnEnd {
@@ -259,6 +262,10 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 				answer = e.Text
 			}
 			e.Text = answer
+		}
+		if e.Terminal() {
+			pending = &e
+			return
 		}
 		published, err := sess.appendEvent(e)
 		if err != nil {
@@ -271,18 +278,16 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 			return
 		}
 		switch {
-		case e.Terminal():
-			end = &published
-		case e.Kind == agentapi.EventToolCall:
+		case published.Kind == agentapi.EventToolCall:
 			newSegment = true
-		case e.Kind == agentapi.EventMessagePart && e.Text != "":
+		case published.Kind == agentapi.EventMessagePart && published.Text != "":
 			if newSegment {
 				answer, newSegment = "", false
 			}
 			if answer != "" {
 				answer += "\n"
 			}
-			answer += e.Text
+			answer += published.Text
 		}
 	}
 
@@ -309,14 +314,16 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	if end == nil {
+	end, err := sess.appendEvent(*pending)
+	if err != nil {
 		// Even the terminal event could not be logged; session.json may still hold the outcome.
-		end = &agentapi.Event{Kind: agentapi.EventError, Time: time.Now().UTC(), Text: "the agent server could not persist the turn's terminal event"}
+		s.logger.Error("persist event", "session", t.SessionID, "error", err)
+		end = agentapi.Event{Kind: agentapi.EventError, Time: time.Now().UTC(), Text: "the agent server could not persist the turn's terminal event"}
 	}
 	if state != "" {
 		sess.meta.State = state
 	}
-	sess.endTurn(end)
+	sess.endTurn(&end)
 	sess.cancel = nil
 	if err := sess.saveMeta(); err != nil {
 		s.logger.Error("persist session", "session", t.SessionID, "error", err)
