@@ -53,7 +53,14 @@ func (o *Orchestrator) modelCatalog(runtimeID string) ([]multicaclient.ModelEntr
 	def := live.DefaultModelFor(name, harness)
 	var models []multicaclient.ModelEntry
 	var failures []string
-	for _, ep := range live.EndpointsFor(name, harness) {
+	eps := live.EndpointsFor(name, harness)
+	label := func(ep, model string) string {
+		if len(eps) < 2 {
+			return model
+		}
+		return model + " · " + endpointFace(live, eps, ep)
+	}
+	for _, ep := range eps {
 		list, known := o.endpointModels(live, ep)
 		if !known {
 			failures = appendDiscoveryErr(failures, o.discoveryErr(ep))
@@ -64,7 +71,7 @@ func (o *Orchestrator) modelCatalog(runtimeID string) ([]multicaclient.ModelEntr
 			}
 			id := config.ModelRef{Endpoint: ep, Model: m.ID}.String()
 			models = append(models, multicaclient.ModelEntry{
-				ID: id, Label: cmp.Or(m.Label, m.ID), Provider: ep, Default: id == def,
+				ID: id, Label: label(ep, cmp.Or(m.Label, m.ID)), Provider: ep, Default: id == def,
 				Thinking: thinking, ServiceTiers: tiers,
 			})
 		}
@@ -72,7 +79,7 @@ func (o *Orchestrator) modelCatalog(runtimeID string) ([]multicaclient.ModelEntr
 	if ref, err := live.ResolveModel(name, harness, def); err == nil &&
 		!slices.ContainsFunc(models, func(m multicaclient.ModelEntry) bool { return m.Default }) {
 		models = slices.Insert(models, 0, multicaclient.ModelEntry{
-			ID: ref.String(), Label: ref.Model, Provider: ref.Endpoint, Default: true, Thinking: thinking, ServiceTiers: tiers,
+			ID: ref.String(), Label: label(ref.Endpoint, ref.Model), Provider: ref.Endpoint, Default: true, Thinking: thinking, ServiceTiers: tiers,
 		})
 	}
 	if len(models) == 0 {
@@ -85,6 +92,36 @@ func (o *Orchestrator) modelCatalog(runtimeID string) ([]multicaclient.ModelEntr
 		models[0].Default = true
 	}
 	return models, ""
+}
+
+// endpointFace names an endpoint in a model label: its API type, or the
+// endpoint name when another compatible endpoint shares that type.
+func endpointFace(live config.Config, eps []string, ep string) string {
+	typ := live.Endpoints[ep].Type
+	if n := countFunc(eps, func(e string) bool { return live.Endpoints[e].Type == typ }); n > 1 {
+		return ep
+	}
+	switch typ {
+	case agentapi.EndpointAnthropic:
+		return "Anthropic API"
+	case agentapi.EndpointOpenAIResponses:
+		return "OpenAI Responses API"
+	case agentapi.EndpointOpenAIChat:
+		return "OpenAI Chat API"
+	case agentapi.EndpointGoogle:
+		return "Google API"
+	}
+	return ep
+}
+
+func countFunc(s []string, f func(string) bool) int {
+	n := 0
+	for _, v := range s {
+		if f(v) {
+			n++
+		}
+	}
+	return n
 }
 
 func appendDiscoveryErr(failures []string, msg string) []string {

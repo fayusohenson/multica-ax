@@ -99,6 +99,9 @@ func TestMaterializeAgentConfig_ResolvesSkillRefs(t *testing.T) {
 	}
 	h.mc.skillBundles = map[string]multicaclient.Skill{"s1": {ID: "s1", Source: "workspace", Name: "resolved", Content: "hi"}}
 
+	orch.prepareSkills(context.Background(), &task)
+	require.Empty(t, task.AgentSkillRefs)
+
 	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
 	require.NoError(t, err)
 	require.Len(t, notices, 1)

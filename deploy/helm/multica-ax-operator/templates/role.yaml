@@ -70,10 +70,15 @@ rules:
   resources:
   - multicaaxagentcredentials/status
   - multicaaxbridgeclasses/status
-  - multicaaxbridges/finalizers
   - multicaaxbridges/status
   - multicaaxmodelendpoints/status
   - multicaaxprofiles/status
+  verbs:
+  - patch
+- apiGroups:
+  - multica-ax.dev
+  resources:
+  - multicaaxbridges/finalizers
   verbs:
   - update
 - apiGroups:

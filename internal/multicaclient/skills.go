@@ -81,17 +81,17 @@ func (c *client) ResolveSkillBundle(ctx context.Context, task Task, ref SkillRef
 		}},
 	}
 	var out struct {
-		Skills []skillWire `json:"skills"`
+		Bundles []skillWire `json:"bundles"`
 	}
 	path := fmt.Sprintf("/api/daemon/runtimes/%s/tasks/%s/skill-bundles/resolve",
 		url.PathEscape(task.RuntimeID), url.PathEscape(task.TaskID))
 	if err := c.do(ctx, http.MethodPost, path, "", body, &out); err != nil {
 		return Skill{}, fmt.Errorf("multica: resolve skill bundle: %w", err)
 	}
-	if len(out.Skills) != 1 {
-		return Skill{}, fmt.Errorf("multica: resolve skill bundle: got %d bundles for one ref", len(out.Skills))
+	if len(out.Bundles) != 1 {
+		return Skill{}, fmt.Errorf("multica: resolve skill bundle: got %d bundles for one ref", len(out.Bundles))
 	}
-	return decodeSkills(out.Skills)[0], nil
+	return decodeSkills(out.Bundles)[0], nil
 }
 
 // ModelEntry is one model in the runtime's catalog; ID is the "provider/model"

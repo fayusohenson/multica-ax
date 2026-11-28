@@ -413,7 +413,7 @@ func (r *MulticaAXBridgeReconciler) servedElsewhere(ctx context.Context, p *mult
 	}
 	credNS, err := bridgeServing(ctx, r.Client, &other, r.WatchNamespace)
 	if err == nil {
-		_, err = acceptProfile(ctx, r.Client, r.APIReader, p, credNS)
+		_, _, err = acceptProfile(ctx, r.Client, r.APIReader, p, credNS)
 	}
 	if isConditionError(err) {
 		return false, nil

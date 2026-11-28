@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"cmp"
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -325,4 +326,36 @@ func TestResolveRunModel_BareID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ep-a/model-a", m.String())
 	require.Contains(t, notice, `model "gone" is not offered by this runtime`)
+}
+
+// With several compatible endpoints the label names the endpoint's API, so
+// the same model on two endpoints is distinguishable.
+func TestModelCatalog_LabelsEndpointWhenSeveral(t *testing.T) {
+	cfg := nativeConfig()
+	cfg.Endpoints["chat"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat, Models: []config.EndpointModel{{ID: "gpt-5-mini"}}}
+	cfg.Endpoints["chat2"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat, Models: []config.EndpointModel{{ID: "gpt-5-mini"}}}
+	cfg.Profiles["multi"] = config.Profile{
+		ModelEndpoints: []string{"openai", "chat", "chat2"},
+		Harnesses:      []string{agentapi.HarnessOpenCode},
+		DefaultModels:  map[string]string{agentapi.HarnessOpenCode: "openai/gpt-5-mini"},
+		NetworkProfile: config.NetworkProfileLocked,
+	}
+	h := newHarness(t, cfg)
+	h.mc.runtimes = append(slices.Clone(nativeRuntimes), multicaclient.RegisteredRuntime{ID: "rt-multi", Profile: "multi", Harness: agentapi.HarnessOpenCode, Provider: "opencode"})
+	orch := h.orchestrator(newRecAX())
+
+	models, errMsg := orch.modelCatalog("rt-multi")
+	require.Empty(t, errMsg)
+	var labels []string
+	for _, m := range models {
+		labels = append(labels, m.Label)
+	}
+	require.Contains(t, labels, "GPT-5 · OpenAI Responses API")
+	require.Contains(t, labels, "gpt-5-mini · OpenAI Responses API")
+	require.Contains(t, labels, "gpt-5-mini · chat")
+	require.Contains(t, labels, "gpt-5-mini · chat2", "endpoints of one type are told apart by name")
+
+	orch.models = fakeCatalog{}
+	models, _ = orch.modelCatalog("rt-multi")
+	require.Equal(t, "gpt-5-mini · OpenAI Responses API", models[0].Label, "the inserted default is labelled too")
 }

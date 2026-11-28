@@ -120,7 +120,7 @@ type Orchestrator struct {
 	logger  *slog.Logger
 
 	taskLocks taskLocks
-	sem       chan struct{}
+	slots     *slots
 	// runsCtx parents every run; it is detached from the claim context so a
 	// claim-loop exit does not kill in-flight work, but CancelRuns can cut it.
 	runsCtx    context.Context
@@ -214,7 +214,7 @@ func New(d Deps) *Orchestrator {
 		o.logger.Warn("multica server_url host cannot be a gateway rule; no Multica egress rule will be created",
 			"reason", multicaHostReason)
 	}
-	o.sem = make(chan struct{}, o.cfg.Multica.MaxConcurrency)
+	o.slots = newSlots(o.cfg.Multica.MaxConcurrency)
 	return o
 }
 
@@ -625,32 +625,18 @@ func (o *Orchestrator) prepareWorkspace(ctx context.Context, r *journal.Run, ses
 	return *info.Workspace, nil
 }
 
-// ClaimLoop runs the Multica claim loop, executing each task in its own
-// goroutine under the concurrency semaphore. Run errors are reported via
-// FailTask here. It returns on cancellation or lost runtime access, after
-// in-flight runs drain.
+// ClaimLoop runs the Multica claim loop. Each claim holds a run slot from
+// before the claim until its run ends, so at capacity nothing is claimed. Run
+// errors are reported via FailTask here. It returns on cancellation or lost
+// runtime access, after in-flight runs drain.
 func (o *Orchestrator) ClaimLoop(ctx context.Context) error {
-	var wg sync.WaitGroup
-	err := o.multica.ClaimLoop(ctx, func(hctx context.Context, task multicaclient.Task) {
-		select {
-		case <-hctx.Done():
-			o.releaseClaim(hctx, task)
-			return
-		case o.sem <- struct{}{}:
-		}
-		// Both select arms can be ready during shutdown; never start a run
-		// whose claim context is already cancelled.
-		if hctx.Err() != nil {
-			<-o.sem
-			o.releaseClaim(hctx, task)
-			return
-		}
-		wg.Go(func() {
+	return o.multica.ClaimLoop(ctx, multicaclient.ClaimHooks{
+		Acquire: o.slots.acquire,
+		Prepare: o.prepareSkills,
+		Handle: func(_ context.Context, task multicaclient.Task, release func()) {
+			defer release()
 			o.metrics.IncRunsInFlight(1)
-			defer func() {
-				o.metrics.IncRunsInFlight(-1)
-				<-o.sem
-			}()
+			defer o.metrics.IncRunsInFlight(-1)
 			runCtx, cancel := context.WithTimeout(o.runsCtx, o.cfg.AX.RunDeadline)
 			defer cancel()
 			if err := o.HandleTask(runCtx, task); err != nil && !isRemoteTermination(err) {
@@ -664,22 +650,8 @@ func (o *Orchestrator) ClaimLoop(ctx context.Context) error {
 				}
 				fcancel()
 			}
-		})
+		},
 	})
-	wg.Wait()
-	return err
-}
-
-// releaseClaim hands an acknowledged but never-started claim back to Multica
-// during shutdown.
-func (o *Orchestrator) releaseClaim(ctx context.Context, task multicaclient.Task) {
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cursorFlushTimeout)
-	defer cancel()
-	if err := o.multica.CancelAck(cctx, task); err != nil {
-		if err := o.multica.FailTask(cctx, task, "runtime shutting down before task start"); err != nil {
-			o.logger.Warn("release claim failed", "task", task.TaskID, "error", err)
-		}
-	}
 }
 
 // CancelRuns cancels every in-flight run's context. Shutdown calls it when the

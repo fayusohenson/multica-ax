@@ -142,7 +142,8 @@ gateway replaces:
 
 - The model picker lists each compatible endpoint's `endpoint/model` entries
   in profile order, with thinking levels (Codex: service tiers); the default
-  is always listed.
+  is always listed. With several compatible endpoints each label ends in
+  the endpoint's API (or its name when two share a type).
 - A run uses the agent's model if the runtime offers it, else the default with
   a notice. A bare id without `endpoint/` runs on the first compatible endpoint
   listing it.

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -44,7 +45,9 @@ type fixture struct {
 	started           []string
 	startBodies       map[string]map[string]any
 	startStatusByTask map[string]int
-	failed            map[string]map[string]any
+	// onStart runs inside every /start request.
+	onStart func()
+	failed  map[string]map[string]any
 	// taskBodies records complete, session and usage bodies by "<task>/<op>".
 	taskBodies     map[string]map[string]any
 	statusByTask   map[string]string
@@ -88,6 +91,7 @@ type fixture struct {
 	modelReports      []map[string]any
 	skillResolveIDs   []string
 	skillResolvePaths []string
+	leaseExtensions   []string
 	skillBundles      map[string]map[string]any
 
 	workingAgentsStatus int
@@ -217,6 +221,9 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/api/daemon/runtimes/") && strings.HasSuffix(path, "/result"):
 		f.modelReports = append(f.modelReports, decode[map[string]any](r))
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+	case strings.HasSuffix(path, "/prepare-lease"):
+		f.leaseExtensions = append(f.leaseExtensions, path)
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 	case strings.HasSuffix(path, "/skill-bundles/resolve"):
 		body := decode[struct {
 			Skills []struct {
@@ -224,10 +231,14 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 			} `json:"skills"`
 		}](r)
 		f.skillResolvePaths = append(f.skillResolvePaths, path)
+		if slices.Contains(f.started, taskIDFromTaskPath(path)) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "task is not preparing"})
+			return
+		}
 		if len(body.Skills) == 1 {
 			f.skillResolveIDs = append(f.skillResolveIDs, body.Skills[0].ID)
 			if bundle, ok := f.skillBundles[body.Skills[0].ID]; ok {
-				writeJSON(w, http.StatusOK, map[string]any{"skills": []any{bundle}})
+				writeJSON(w, http.StatusOK, map[string]any{"bundles": []any{bundle}})
 				return
 			}
 		}
@@ -269,6 +280,9 @@ func (f *fixture) handleDaemonTask(w http.ResponseWriter, r *http.Request, rest 
 	case "start":
 		f.started = append(f.started, taskID)
 		f.startBodies[taskID] = decode[map[string]any](r)
+		if f.onStart != nil {
+			f.onStart()
+		}
 		if status, ok := f.startStatusByTask[taskID]; ok {
 			writeJSON(w, status, map[string]any{"error": "boom"})
 			return
@@ -395,4 +409,11 @@ func (f *fixture) handleAttachment(w http.ResponseWriter, r *http.Request, rest 
 		return
 	}
 	writeJSON(w, http.StatusOK, meta)
+}
+
+// taskIDFromTaskPath extracts {task} from /api/daemon/runtimes/{rt}/tasks/{task}/....
+func taskIDFromTaskPath(path string) string {
+	_, rest, _ := strings.Cut(path, "/tasks/")
+	id, _, _ := strings.Cut(rest, "/")
+	return id
 }

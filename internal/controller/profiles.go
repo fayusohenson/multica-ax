@@ -72,22 +72,22 @@ func profileEndpoints(ctx context.Context, c client.Reader, p *multicavaxv1alpha
 }
 
 // acceptProfile returns a rejection as a *conditionError.
-func acceptProfile(ctx context.Context, c, secrets client.Reader, p *multicavaxv1alpha1.MulticaAXProfile, credNS string) (map[string]*multicavaxv1alpha1.MulticaAXModelEndpoint, error) {
+func acceptProfile(ctx context.Context, c, secrets client.Reader, p *multicavaxv1alpha1.MulticaAXProfile, credNS string) (map[string]*multicavaxv1alpha1.MulticaAXModelEndpoint, config.Config, error) {
 	endpoints, err := profileEndpoints(ctx, c, p)
 	if err != nil {
-		return nil, err
+		return nil, config.Config{}, err
 	}
 	cfg, err := validateProfile(p, endpoints, credNS)
 	if err != nil {
 		if isConditionError(err) {
-			return nil, err
+			return nil, config.Config{}, err
 		}
-		return nil, &conditionError{Reason: multicavaxv1alpha1.ReasonInvalidSpec, Message: err.Error()}
+		return nil, config.Config{}, &conditionError{Reason: multicavaxv1alpha1.ReasonInvalidSpec, Message: err.Error()}
 	}
 	if err := secretsAllowed(ctx, secrets, credNS, p.Namespace, profileSecrets(cfg, p.Name)); err != nil {
-		return nil, err
+		return nil, config.Config{}, err
 	}
-	return endpoints, nil
+	return endpoints, cfg, nil
 }
 
 // credentialSecret's Optional marks a default git Secret, which may be
@@ -175,4 +175,51 @@ func secretsAllowed(ctx context.Context, c client.Reader, credNS, bridgeNS strin
 			ref.Field, ref.Name, credNS, kind, value, annotation)
 	}
 	return nil
+}
+
+func hasDefaultGitSecret(cfg config.Config, profile string) bool {
+	for _, s := range cfg.ProfileSecrets(profile) {
+		if s.Kind == config.CredentialGit && cfg.Profiles[profile].GitAuth[s.Source].SecretName == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// gitCredentialsCondition reports the default-named git Secrets that exist;
+// hosts without one clone anonymously by design. exists is false, and nothing
+// is reported, when none do.
+func gitCredentialsCondition(ctx context.Context, secrets client.Reader, cfg config.Config, profile string) (status metav1.ConditionStatus, reason, message string, exists bool, err error) {
+	var unusable, anonymous []string
+	n := 0
+	for _, s := range cfg.ProfileSecrets(profile) {
+		if s.Kind != config.CredentialGit || cfg.Profiles[profile].GitAuth[s.Source].SecretName != "" {
+			continue
+		}
+		var secret corev1.Secret
+		err := secrets.Get(ctx, client.ObjectKey{Namespace: s.Secret.Namespace, Name: s.Secret.Secret}, &secret)
+		switch {
+		case apierrors.IsNotFound(err):
+			anonymous = append(anonymous, s.Source)
+			continue
+		case err != nil:
+			return "", "", "", false, fmt.Errorf("get Secret %s/%s: %w", s.Secret.Namespace, s.Secret.Secret, err)
+		}
+		n++
+		if value := secret.Data[s.Secret.Key]; len(value) == 0 || string(value) == kube.PlaceholderSecretValue {
+			unusable = append(unusable, s.Secret.Secret)
+		}
+	}
+	switch {
+	case n == 0:
+		return "", "", "", false, nil
+	case len(unusable) > 0:
+		return metav1.ConditionFalse, multicavaxv1alpha1.ReasonPlaceholder,
+			fmt.Sprintf("Secret(s) %s are empty or still hold the placeholder; those hosts clone anonymously", strings.Join(unusable, ", ")), true, nil
+	}
+	msg := fmt.Sprintf("%d git credential(s) usable", n)
+	if len(anonymous) > 0 {
+		msg += fmt.Sprintf("; %s clone anonymously (no Secret)", strings.Join(anonymous, ", "))
+	}
+	return metav1.ConditionTrue, multicavaxv1alpha1.ReasonConfigured, msg, true, nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,9 +65,10 @@ func startClaimLoop(t *testing.T, c Client) (handled <-chan Task, result <-chan 
 	exited := make(chan struct{})
 	go func() {
 		defer close(exited)
-		res <- c.ClaimLoop(ctx, func(_ context.Context, task Task) {
+		res <- c.ClaimLoop(ctx, ClaimHooks{Handle: func(_ context.Context, task Task, release func()) {
+			release()
 			tasks <- task
-		})
+		}})
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -388,7 +390,7 @@ func TestClaimLoopReturnsCtxErrOnCancel(t *testing.T) {
 	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
-	go func() { result <- c.ClaimLoop(ctx, func(context.Context, Task) {}) }()
+	go func() { result <- c.ClaimLoop(ctx, ClaimHooks{Handle: func(context.Context, Task, func()) {}}) }()
 	fx.eventually(t, func() bool { return fx.claimRequests >= 1 }, "claim poll")
 	cancel()
 
@@ -932,4 +934,246 @@ func TestIsAccessLost(t *testing.T) {
 	}
 	require.False(t, IsAccessLost(errors.New("multica: transport failed")))
 	require.Equal(t, "multica: GET /x returned HTTP 404", (&APIError{Status: 404, Method: "GET", Path: "/x"}).Error())
+}
+
+func TestResolveSkillBundleRejectedAfterStart(t *testing.T) {
+	fx, c := newTestClient(t)
+	fx.skillBundles["s1"] = map[string]any{"id": "s1", "source": "workspace", "name": "review"}
+	task := Task{TaskID: "task-1", RuntimeID: "rt-123"}
+	require.NoError(t, c.StartTask(context.Background(), &task))
+	_, err := c.ResolveSkillBundle(context.Background(), task, SkillRef{ID: "s1"})
+	require.True(t, IsConflict(err), "%v", err)
+}
+
+func TestClaimLoopPreparesBeforeStartAndExtendsLease(t *testing.T) {
+	old := prepareLeaseRefresh
+	prepareLeaseRefresh = 5 * time.Millisecond
+	t.Cleanup(func() { prepareLeaseRefresh = old })
+	setLoopTiming(t, time.Millisecond, time.Millisecond)
+	fx, c := newTestClient(t)
+	fx.skillBundles["s1"] = map[string]any{"id": "s1", "source": "workspace", "name": "review"}
+	task := taskClaim("task-p")
+	task["agent"] = map[string]any{"id": "agent-1", "skill_refs": []any{map[string]any{"id": "s1", "source": "workspace", "name": "review"}}}
+	fx.claimQueue = []map[string]any{task}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	got := make(chan Skill, 1)
+	handled := make(chan Task, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.ClaimLoop(ctx, ClaimHooks{
+			Prepare: func(ctx context.Context, task *Task) {
+				time.Sleep(50 * time.Millisecond)
+				skill, err := c.ResolveSkillBundle(ctx, *task, task.AgentSkillRefs[0])
+				if err != nil {
+					t.Error(err)
+				}
+				got <- skill
+			},
+			Handle: func(_ context.Context, task Task, release func()) { release(); handled <- task },
+		})
+	}()
+	require.Equal(t, "s1", recv(t, got).ID)
+	recv(t, handled)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	require.NotEmpty(t, fx.leaseExtensions)
+	require.Equal(t, []string{"task-p"}, fx.started)
+}
+
+func TestClaimLoopTakesSlotBeforeClaiming(t *testing.T) {
+	setLoopTiming(t, time.Millisecond, time.Millisecond)
+	fx, c := newTestClient(t)
+	fx.claimQueue = []map[string]any{taskClaim("task-1")}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- c.ClaimLoop(ctx, ClaimHooks{
+			Acquire: func(ctx context.Context) (func(), error) { <-ctx.Done(); return nil, ctx.Err() },
+			Handle:  func(context.Context, Task, func()) { t.Error("handled without a slot") },
+		})
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	require.Zero(t, fx.claimRequests)
+	require.Empty(t, fx.started)
+}
+
+// slotCounter is an Acquire hook counting taken and released slots.
+type slotCounter struct{ taken, released atomic.Int32 }
+
+func (s *slotCounter) acquire(context.Context) (func(), error) {
+	s.taken.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { s.released.Add(1) }) }, nil
+}
+
+func (s *slotCounter) balanced() bool {
+	n := s.taken.Load()
+	return n > 0 && n == s.released.Load()
+}
+
+func TestClaimLoopReleasesEverySlot(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*fixture)
+		fatal bool
+	}{
+		{"empty poll", func(*fixture) {}, false},
+		{"rejected claim", func(fx *fixture) {
+			m := taskClaim("t")
+			m["runtime_id"] = "rt-other"
+			fx.claimQueue = []map[string]any{m}
+		}, false},
+		{"start 404", func(fx *fixture) {
+			fx.claimQueue = []map[string]any{taskClaim("t")}
+			fx.startStatusByTask["t"] = http.StatusNotFound
+		}, false},
+		{"start 409", func(fx *fixture) {
+			fx.claimQueue = []map[string]any{taskClaim("t")}
+			fx.startStatusByTask["t"] = http.StatusConflict
+		}, false},
+		{"start 500", func(fx *fixture) {
+			fx.claimQueue = []map[string]any{taskClaim("t")}
+			fx.startStatusByTask["t"] = http.StatusInternalServerError
+		}, false},
+		{"start 401", func(fx *fixture) {
+			fx.claimQueue = []map[string]any{taskClaim("t")}
+			fx.startStatusByTask["t"] = http.StatusUnauthorized
+		}, true},
+		{"handle returns", func(fx *fixture) { fx.claimQueue = []map[string]any{taskClaim("t")} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, c := newTestClient(t)
+			tc.setup(fx)
+			setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
+			var slots slotCounter
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- c.ClaimLoop(ctx, ClaimHooks{
+					Acquire: slots.acquire,
+					Handle:  func(_ context.Context, _ Task, release func()) { release() },
+				})
+			}()
+			if tc.fatal {
+				require.True(t, IsAccessLost(recv(t, done)))
+			} else {
+				require.Eventually(t, func() bool { return slots.taken.Load() >= 2 }, 2*time.Second, time.Millisecond)
+				cancel()
+				require.ErrorIs(t, recv(t, done), context.Canceled)
+			}
+			// The loop has returned, so every in-flight task goroutine is done.
+			require.Equal(t, slots.taken.Load(), slots.released.Load())
+			require.True(t, slots.balanced())
+		})
+	}
+}
+
+func TestClaimLoopWaitsForInFlightHandlers(t *testing.T) {
+	fx, c := newTestClient(t)
+	fx.claimQueue = []map[string]any{taskClaim("t")}
+	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	entered, finish := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- c.ClaimLoop(ctx, ClaimHooks{Handle: func(_ context.Context, _ Task, release func()) {
+			defer release()
+			close(entered)
+			<-finish
+		}})
+	}()
+	recv(t, entered)
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("ClaimLoop returned %v with a handler in flight", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	require.ErrorIs(t, recv(t, done), context.Canceled)
+}
+
+// A cancel during Prepare must not start the task; the claim goes back to the
+// server on a detached context and the slot is freed.
+func TestClaimLoopHandsBackClaimCancelledDuringPrepare(t *testing.T) {
+	fx, c := newTestClient(t)
+	fx.claimQueue = []map[string]any{taskClaim("t")}
+	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
+	var slots slotCounter
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	preparing := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- c.ClaimLoop(ctx, ClaimHooks{
+			Acquire: slots.acquire,
+			Prepare: func(pctx context.Context, _ *Task) { close(preparing); <-pctx.Done() },
+			Handle:  func(context.Context, Task, func()) { t.Error("handled a cancelled claim") },
+		})
+	}()
+	recv(t, preparing)
+	cancel()
+	require.ErrorIs(t, recv(t, done), context.Canceled)
+
+	require.Equal(t, slots.taken.Load(), slots.released.Load())
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	require.Empty(t, fx.started)
+	require.Equal(t, "runtime_offline", fx.failed["t"]["failure_reason"])
+}
+
+// A shutdown that lands during /start (here failing it) hands the claim back
+// on a detached context and frees the slot.
+func TestClaimLoopHandsBackClaimWhenStartFailsDuringShutdown(t *testing.T) {
+	fx, c := newTestClient(t)
+	fx.claimQueue = []map[string]any{taskClaim("t")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fx.onStart = cancel
+	fx.startStatusByTask["t"] = http.StatusInternalServerError
+	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
+	var slots slotCounter
+	done := make(chan error, 1)
+	go func() {
+		done <- c.ClaimLoop(ctx, ClaimHooks{
+			Acquire: slots.acquire,
+			Handle:  func(context.Context, Task, func()) { t.Error("handled a cancelled claim") },
+		})
+	}()
+	require.ErrorIs(t, recv(t, done), context.Canceled)
+
+	require.True(t, slots.balanced())
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	require.Equal(t, "runtime_offline", fx.failed["t"]["failure_reason"])
+}
+
+// A claim whose start landed but whose run context is already done is failed
+// for requeue, never run.
+func TestRunTaskHandsBackStartedClaimOnShutdown(t *testing.T) {
+	fx, c := newTestClient(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var slots slotCounter
+	release, err := slots.acquire(ctx)
+	require.NoError(t, err)
+
+	task := Task{TaskID: "t", AuthToken: "mat_x"}
+	require.NoError(t, c.runTask(ctx, context.Background(), task, ClaimHooks{
+		Handle: func(context.Context, Task, func()) { t.Error("ran a cancelled claim") },
+	}, release))
+
+	require.True(t, slots.balanced())
+	fx.mu.Lock()
+	defer fx.mu.Unlock()
+	require.Equal(t, []string{"t"}, fx.started)
+	require.Equal(t, "runtime_offline", fx.failed["t"]["failure_reason"])
 }

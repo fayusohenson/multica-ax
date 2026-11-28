@@ -562,7 +562,7 @@ func TestExtraRuleCredentialsGated(t *testing.T) {
 	_, c := newTestReconciler(t, endpointKey)
 	accept := func(p *multicavaxv1alpha1.MulticaAXProfile, credNS string) error {
 		t.Helper()
-		_, err := acceptProfile(ctx, c, c, p, credNS)
+		_, _, err := acceptProfile(ctx, c, c, p, credNS)
 		return err
 	}
 	reason := func(err error) string {

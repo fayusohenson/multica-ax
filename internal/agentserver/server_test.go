@@ -382,8 +382,8 @@ func TestTurnEndCarriesFinalAnswer(t *testing.T) {
 	}{
 		"text after the last tool call replaces earlier text": {
 			[]agentapi.Event{part("I'll look"), tool, result, part("final"), thinking, part("answer"), end}, "final\nanswer"},
-		"a turn ending on a tool call keeps the text before it": {
-			[]agentapi.Event{part("the reply"), tool, result, end}, "the reply"},
+		"a turn ending on a tool call has no answer": {
+			[]agentapi.Event{part("the reply"), tool, result, end}, ""},
 		"turn_end text wins": {
 			[]agentapi.Event{part("I'll look"), tool, part("final"), {Kind: agentapi.EventTurnEnd, Text: "result"}}, "result"},
 	} {

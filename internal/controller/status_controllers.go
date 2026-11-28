@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	multicavaxv1alpha1 "github.com/fayusohenson/multica-ax/api/v1alpha1"
+	"github.com/fayusohenson/multica-ax/internal/config"
 )
 
 // The reconcilers here only write status. They are separate from the
@@ -35,12 +36,20 @@ func setCondition(conditions *[]metav1.Condition, generation int64, conditionTyp
 	})
 }
 
-func updateStatus(ctx context.Context, c client.Client, obj client.Object, observed, current any) error {
-	if apiequality.Semantic.DeepEqual(observed, current) {
+// updateStatus patches obj's status against orig, taken before obj was
+// mutated. Each status has one writer, so the patch carries no resourceVersion
+// and cannot conflict. It writes nothing when the status is unchanged.
+func updateStatus(ctx context.Context, c client.Client, orig, obj client.Object) error {
+	patch := client.MergeFrom(orig)
+	data, err := patch.Data(obj)
+	if err != nil {
+		return fmt.Errorf("build %T status patch: %w", obj, err)
+	}
+	if string(data) == "{}" {
 		return nil
 	}
-	if err := c.Status().Update(ctx, obj); err != nil {
-		return fmt.Errorf("update %T status: %w", obj, err)
+	if err := c.Status().Patch(ctx, obj, patch); err != nil {
+		return fmt.Errorf("patch %T status: %w", obj, err)
 	}
 	return nil
 }
@@ -82,12 +91,12 @@ func (r *MulticaAXBridgeClassReconciler) Reconcile(ctx context.Context, req ctrl
 	if err := r.Get(ctx, req.NamespacedName, &class); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	observed := class.Status.DeepCopy()
+	orig := class.DeepCopy()
 	err := validateClass(&class, imageDefaults{Bridge: r.BridgeImage, Task: r.DefaultTaskImage}, r.WatchNamespace)
 	status, reason, msg := conditionFrom(err, multicavaxv1alpha1.ReasonAccepted, "the class renders a valid worker config")
 	setCondition(&class.Status.Conditions, class.Generation, multicavaxv1alpha1.ConditionAccepted, status, reason, msg)
 	class.Status.ObservedGeneration = class.Generation
-	return ctrl.Result{}, updateStatus(ctx, r.Client, &class, *observed, class.Status)
+	return ctrl.Result{}, updateStatus(ctx, r.Client, orig, &class)
 }
 
 // SetupWithManager registers the controller.
@@ -115,6 +124,9 @@ func bridgeServing(ctx context.Context, c client.Reader, br *multicavaxv1alpha1.
 	return adm.CredentialNamespace, err
 }
 
+// gitCredentialsResync polls default-named git Secrets, which are not watched.
+const gitCredentialsResync = 10 * time.Minute
+
 // MulticaAXProfileReconciler reports whether a profile's bridge accepts it.
 type MulticaAXProfileReconciler struct {
 	client.Client
@@ -131,9 +143,10 @@ func (r *MulticaAXProfileReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err := r.Get(ctx, req.NamespacedName, &p); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	observed := p.Status.DeepCopy()
+	orig := p.DeepCopy()
 	p.Status.Bridge = p.Spec.BridgeRef.Name
 	p.Status.Runtimes = nil
+	gitReported := false
 
 	var res ctrl.Result
 	var br multicavaxv1alpha1.MulticaAXBridge
@@ -154,8 +167,23 @@ func (r *MulticaAXProfileReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			res.RequeueAfter = secretResync
 		}
 		if err == nil {
-			if _, err = acceptProfile(ctx, r.Client, r.APIReader, &p, credNS); err != nil && !isConditionError(err) {
+			var cfg config.Config
+			if _, cfg, err = acceptProfile(ctx, r.Client, r.APIReader, &p, credNS); err != nil && !isConditionError(err) {
 				return ctrl.Result{}, err
+			}
+			if err == nil {
+				gitStatus, gitReason, gitMsg, ok, gerr := gitCredentialsCondition(ctx, r.APIReader, cfg, p.Name)
+				if gerr != nil {
+					return ctrl.Result{}, gerr
+				}
+				// Default-named git Secrets are not watched, so poll slowly, even before one exists.
+				if hasDefaultGitSecret(cfg, p.Name) && (res.RequeueAfter == 0 || res.RequeueAfter > gitCredentialsResync) {
+					res.RequeueAfter = gitCredentialsResync
+				}
+				if ok {
+					gitReported = true
+					setCondition(&p.Status.Conditions, p.Generation, multicavaxv1alpha1.ConditionGitCredentials, gitStatus, gitReason, gitMsg)
+				}
 			}
 		}
 		for _, rt := range br.Status.Runtimes {
@@ -164,11 +192,14 @@ func (r *MulticaAXProfileReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 		}
 	}
+	if !gitReported {
+		meta.RemoveStatusCondition(&p.Status.Conditions, multicavaxv1alpha1.ConditionGitCredentials)
+	}
 	msg := fmt.Sprintf("accepted by MulticaAXBridge %s; %d runtime(s) registered", br.Name, len(p.Status.Runtimes))
 	status, reason, msg := conditionFrom(err, multicavaxv1alpha1.ReasonAccepted, msg)
 	setCondition(&p.Status.Conditions, p.Generation, multicavaxv1alpha1.ConditionAccepted, status, reason, msg)
 	p.Status.ObservedGeneration = p.Generation
-	return res, updateStatus(ctx, r.Client, &p, *observed, p.Status)
+	return res, updateStatus(ctx, r.Client, orig, &p)
 }
 
 // SetupWithManager requires IndexFields on the manager.
@@ -228,7 +259,7 @@ func (r *MulticaAXModelEndpointReconciler) Reconcile(ctx context.Context, req ct
 	if err := r.Get(ctx, req.NamespacedName, &e); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	observed := e.Status.DeepCopy()
+	orig := e.DeepCopy()
 	profiles, err := listProfiles(ctx, r.Client, e.Namespace, profileEndpointIndex, e.Name)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -241,7 +272,7 @@ func (r *MulticaAXModelEndpointReconciler) Reconcile(ctx context.Context, req ct
 	status, reason, msg := conditionFrom(validateEndpoint(&e), multicavaxv1alpha1.ReasonAccepted, msg)
 	setCondition(&e.Status.Conditions, e.Generation, multicavaxv1alpha1.ConditionAccepted, status, reason, msg)
 	e.Status.ObservedGeneration = e.Generation
-	return ctrl.Result{}, updateStatus(ctx, r.Client, &e, *observed, e.Status)
+	return ctrl.Result{}, updateStatus(ctx, r.Client, orig, &e)
 }
 
 // SetupWithManager maps old and new profiles, so an endpoint a profile stops
@@ -279,7 +310,7 @@ func (r *MulticaAXAgentCredentialsReconciler) Reconcile(ctx context.Context, req
 	if err := r.Get(ctx, req.NamespacedName, &cr); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	observed := cr.Status.DeepCopy()
+	orig := cr.DeepCopy()
 
 	var bridges multicavaxv1alpha1.MulticaAXBridgeList
 	if err := r.List(ctx, &bridges, client.InNamespace(cr.Namespace)); err != nil {
@@ -342,7 +373,7 @@ func (r *MulticaAXAgentCredentialsReconciler) Reconcile(ctx context.Context, req
 	status, reason, msg := conditionFrom(err, multicavaxv1alpha1.ReasonReady, msg)
 	setCondition(&cr.Status.Conditions, cr.Generation, multicavaxv1alpha1.ConditionReady, status, reason, msg)
 	cr.Status.ObservedGeneration = cr.Generation
-	return res, updateStatus(ctx, r.Client, &cr, *observed, cr.Status)
+	return res, updateStatus(ctx, r.Client, orig, &cr)
 }
 
 // SetupWithManager enqueues every credentials object in the namespace on a

@@ -999,7 +999,7 @@ func (c failingStatus) Status() client.SubResourceWriter { return failingWriter{
 
 type failingWriter struct{ client.SubResourceWriter }
 
-func (failingWriter) Update(context.Context, client.Object, ...client.SubResourceUpdateOption) error {
+func (failingWriter) Patch(context.Context, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
 	return errors.New("status unavailable")
 }
 

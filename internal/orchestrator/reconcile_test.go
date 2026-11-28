@@ -1333,3 +1333,22 @@ func TestBeginReconcile_HoldsTaskLocksUntilReconciled(t *testing.T) {
 	require.True(t, ok, "the lock is released once the task's runs are reconciled")
 	unlock()
 }
+
+// Recovered runs hold their slots from BeginReconcile on, before any claim.
+func TestBeginReconcile_HoldsSlotsUntilRunsReconciled(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	for _, task := range []multicaclient.Task{repoless(issueTask())} {
+		leftoverRun(t, h, sub, task, func(rr *journal.Run) {
+			rr.Status = statusStreaming
+		})
+	}
+	h.mc.setTaskStatus("completed")
+
+	run, err := orch.BeginReconcile(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, orch.slots.inUse())
+	require.NoError(t, run())
+	require.Zero(t, orch.slots.inUse())
+}

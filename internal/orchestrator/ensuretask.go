@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"log/slog"
 	"maps"
 	"net/url"
 	"regexp"
@@ -468,7 +469,12 @@ func (o *Orchestrator) deriveGateway(ctx context.Context, live config.Config, ta
 			delete(in.GitCredentials, host)
 		case err == nil && value != "" && value != kube.PlaceholderSecretValue:
 		case err == nil, errors.Is(err, kube.ErrNotFound), errors.Is(err, kube.ErrSecretKeyMissing):
-			o.logger.Warn("no usable git credential for host; pass-through egress rule (public clones stay anonymous)",
+			// An unset secretRef passes through by design; only a configured one is a fault.
+			level := slog.LevelDebug
+			if live.Profiles[profileName].GitAuth[host].SecretName != "" {
+				level = slog.LevelWarn
+			}
+			o.logger.Log(ctx, level, "no usable git credential for host; pass-through egress rule (public clones stay anonymous)",
 				"task", taskName, "profile", profileName, "host", host)
 			delete(in.GitCredentials, host)
 		default:

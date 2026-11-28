@@ -90,6 +90,15 @@ const (
 	// ConditionAccepted is the condition a MulticaAXBridgeClass,
 	// MulticaAXProfile or MulticaAXModelEndpoint reports.
 	ConditionAccepted = "Accepted"
+	// ConditionGitCredentials is informational on a MulticaAXProfile: whether
+	// each existing default-named git Secret is usable. A host without one
+	// clones anonymously and is not reported; it never affects Accepted.
+	ConditionGitCredentials = "GitCredentials"
+	// ReasonConfigured is GitCredentials True.
+	ReasonConfigured = "Configured"
+	// ReasonPlaceholder is GitCredentials False: an existing Secret lacks the
+	// key or holds an empty or placeholder value.
+	ReasonPlaceholder = "Placeholder"
 )
 
 // Condition reasons. Referenced objects or keys that do not exist are

@@ -98,7 +98,7 @@ func TestParseClaimPopulatesFields(t *testing.T) {
 	task, err := parseClaim([]byte(`{"task":{
 		"id":"t1","agent_id":"a","workspace_id":"ws-1","runtime_id":"rt-1",
 		"kind":"comment","dispatched_at":"2026-11-25T10:00:00.123456789Z",
-		"issue_id":"i1","issue_identifier":"MUL-1","issue_title":"Title","issue_status":"todo",
+		"issue_id":"i1","issue_identifier":"MUL-1","issue_title":"Title","issue_status":"todo","issue_assignee_type":"agent","issue_assignee_id":"a",
 		"auth_token":"mat_x","prior_session_id":"sess-prev",
 		"trigger_comment_id":"tc-1","trigger_comment_content":"do it","trigger_author_name":"Ada",
 		"coalesced_comments":[{"author_name":"Bob","content":"also do that"}],
@@ -124,6 +124,8 @@ func TestParseClaimPopulatesFields(t *testing.T) {
 		IssueIdentifier:       "MUL-1",
 		IssueTitle:            "Title",
 		IssueStatus:           "todo",
+		IssueAssigneeType:     "agent",
+		IssueAssigneeID:       "a",
 		PriorSessionID:        "sess-prev",
 		Repos:                 []Repo{{URL: "https://github.com/x/y", Ref: "main", Name: "y", Description: "repo"}},
 		Attachments:           []AttachmentRef{{ID: "att-1", Filename: "a.png", ContentType: "image/png"}},

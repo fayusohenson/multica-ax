@@ -72,7 +72,7 @@ A `MulticaAXProfile` is one Multica host, titled `displayName`, of the bridge it
 - `agentConfig.openCode` / `agentConfig.claudeCode`: harness-native settings.
 - `mcpShareModelHost`: MCP may use any of its endpoints' egress rules.
 
-A profile reports `Accepted`, `status.bridge` and `status.runtimes`. It is not Accepted
+A profile reports `Accepted`, `status.bridge` and `status.runtimes`. It also reports an informational `GitCredentials` condition (`Configured`, or `Placeholder` when an existing default-named git Secret is empty or holds the placeholder; omitted when none exist, since those hosts clone anonymously) that never affects `Accepted`. It is not Accepted
 when its bridge is missing (`BridgeUnavailable`) or cannot run a worker
 (`ClassUnavailable`, `BridgeNamespaceNotAllowed`, `InvalidSpec`), an endpoint is
 missing (`EndpointUnavailable`), the config loader rejects it (`InvalidSpec`), or a

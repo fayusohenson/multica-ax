@@ -242,10 +242,9 @@ func (s *Server) prompt(w http.ResponseWriter, r *http.Request, sess *session) {
 func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Turn) {
 	defer cancel()
 	t.SkillsRevision = sess.skillsRevision()
-	// The answer is the last text segment: a tool call ends a segment, and a
-	// harness turn_end text replaces it. An empty turn_end carries it.
+	// The answer is the text after the last tool call (earlier text is
+	// narration), and a harness turn_end text replaces it.
 	var answer string
-	newSegment := false
 	// The terminal event is held until Run returns and published together
 	// with the turn's end, so a client that sees it can start the next turn.
 	var pending *agentapi.Event
@@ -279,11 +278,8 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 		}
 		switch {
 		case published.Kind == agentapi.EventToolCall:
-			newSegment = true
+			answer = ""
 		case published.Kind == agentapi.EventMessagePart && published.Text != "":
-			if newSegment {
-				answer, newSegment = "", false
-			}
 			if answer != "" {
 				answer += "\n"
 			}

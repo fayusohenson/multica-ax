@@ -1047,7 +1047,9 @@ func TestHandleTask_PriorCursorSeeding(t *testing.T) {
 	}
 }
 
-func TestClaimLoop_CanceledWhileWaitingReleasesClaim(t *testing.T) {
+// At capacity the loop must not claim another task: it blocks on the slot
+// before claiming, and shutdown ends it without touching a second claim.
+func TestClaimLoop_SlotTakenBeforeClaim(t *testing.T) {
 	cfg := testConfig()
 	cfg.Multica.MaxConcurrency = 1
 	h := newHarness(t, cfg)
@@ -1067,66 +1069,42 @@ func TestClaimLoop_CanceledWhileWaitingReleasesClaim(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- orch.ClaimLoop(ctx) }()
 
-	// Both claims are acknowledged; the second handler blocks on the semaphore.
 	<-h.mc.claimCh
-	<-h.mc.claimCh
+	require.Never(t, func() bool { return len(h.mc.claimCh) > 0 }, 100*time.Millisecond, 5*time.Millisecond,
+		"the second task must not be claimed while the only slot is busy")
 	cancel()
-
-	require.Eventually(t, func() bool {
-		h.mc.mu.Lock()
-		defer h.mc.mu.Unlock()
-		return len(h.mc.canceled) == 1
-	}, 2*time.Second, time.Millisecond, "the queued claim must be released on shutdown")
-
 	close(gate)
 	select {
 	case err := <-done:
-		require.NoError(t, err)
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(5 * time.Second):
 		t.Fatal("claim loop did not drain after cancellation")
 	}
+	require.Empty(t, h.mc.cancelAckSnapshot(), "nothing was claimed, so nothing is released")
 }
 
-// canceledClaimClient hands the handler an already-cancelled claim context so
-// both ClaimLoop select arms are ready at once, deterministically.
-type canceledClaimClient struct {
-	multicaclient.Client
-	task multicaclient.Task
-}
+func TestSlots_ForcedRunsCountAgainstTheLimit(t *testing.T) {
+	s := newSlots(1)
+	releaseA, releaseB := s.force(), s.force()
+	require.Equal(t, 2, s.inUse())
 
-func (c *canceledClaimClient) ClaimLoop(ctx context.Context, handle func(context.Context, multicaclient.Task)) error {
-	hctx, cancel := context.WithCancel(ctx)
-	cancel()
-	handle(hctx, c.task)
-	return nil
-}
-
-// Shutdown with a free slot must not start a task: the claim is released just
-// like one blocked on the semaphore.
-func TestClaimLoop_CanceledWithFreeSlotDoesNotStartTask(t *testing.T) {
-	h := newHarness(t, testConfig())
-	task := claimTask("a")
-	orch := h.orchestrator(newRecAX())
-	orch.multica = &canceledClaimClient{Client: h.mc, task: task}
-
-	done := make(chan error, 1)
-	go func() { done <- orch.ClaimLoop(context.Background()) }()
-
+	got := make(chan struct{})
+	go func() {
+		release, err := s.acquire(context.Background())
+		if err == nil {
+			defer release()
+			close(got)
+		}
+	}()
+	releaseA()
 	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("claim loop did not drain after cancellation")
+	case <-got:
+		t.Fatal("acquired while a recovered run still holds the only slot")
+	case <-time.After(50 * time.Millisecond):
 	}
-
-	require.Len(t, h.mc.cancelAckSnapshot(), 1, "the free-slot claim must still be released on shutdown")
-	require.Empty(t, h.mc.failedSnapshot(), "a successful CancelAck never falls back to FailTask")
-
-	start, attach := h.prov.counts()
-	require.Zero(t, start)
-	require.Zero(t, attach, "no run may start on a cancelled claim context")
-	_, err := h.store.Run(context.Background(), task.TaskID)
-	require.Error(t, err, "the task must not be journaled when shutdown wins")
+	releaseB()
+	releaseB() // idempotent
+	<-got
 }
 
 // failUsageStore fails every UpdateRun that adds usage.
@@ -1177,4 +1155,24 @@ func TestStreamLoop_ErrorUsageWriteFailureKeepsOutcome(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, statusCancelled, got.Status)
 	})
+}
+
+// A follow-up turn without text keeps the completed turn's answer.
+func TestStreamLoop_EmptyTurnEndKeepsEarlierAnswer(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	r := streamingRun(t, h, issueTask(), "")
+	r = updateRun(t, h, r.ID, func(rr *journal.Run) error {
+		rr.FinalText, rr.TurnCompleted = "first answer", true
+		return nil
+	})
+
+	h.prov.sess.events = []agentapi.Event{turnEnd("2")}
+	turn := &turnState{Cursor: r.EventCursor}
+
+	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, turn))
+	require.Equal(t, "first answer", turn.FinalText)
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, "first answer", got.FinalText)
 }

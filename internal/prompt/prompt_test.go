@@ -104,7 +104,7 @@ func TestComposePrompt(t *testing.T) {
 
 func TestComposePromptContext(t *testing.T) {
 	issue := multicaclient.Task{TaskID: "run-1", Kind: multicaclient.KindIssue, IssueID: promptIssue, IssueIdentifier: "MUL-42", IssueTitle: "Fix the login bug",
-		AgentName: "Coder", WorkspaceContext: "Be kind.\n\n",
+		AgentName: "Coder", AgentID: "agent-1", IssueAssigneeType: "agent", IssueAssigneeID: "agent-1", WorkspaceContext: "Be kind.\n\n",
 		ProjectTitle: "Web", ProjectDescription: "The web app\n",
 		ParentIssue:          &multicaclient.ParentIssue{ID: promptParent, Identifier: "MUL-7", Title: "Epic", Status: "in_progress"},
 		IssueStatuses:        []multicaclient.IssueStatus{{Key: "todo", Name: "To do", Category: "unstarted"}, {Key: "qa", Name: "QA", Category: "started"}},
@@ -135,8 +135,17 @@ func TestComposePromptContext(t *testing.T) {
 	// A workflow brief replaces the default status guidance and the status list.
 	issue.ProjectWorkflow = "  todo -> doing -> done\n"
 	p = compose(issue)
-	require.Contains(t, p, "\nProject workflow:\nFollow this workflow's status rules instead of the default in_progress/in_review flow.\n"+
-		"todo -> doing -> done\n")
+	require.Contains(t, p, "\nProject workflow:\n"+workflowRules+"todo -> doing -> done\n")
+	require.Contains(t, p, "Follow this workflow's status rules instead of the default in_progress/in_review flow.")
+	require.Contains(t, p, "Never pass --no-start when moving the issue along its workflow")
+	require.Contains(t, p, "starts a new run for that agent")
+	// A non-assignee (mention or squad member) gets only the observer rule.
+	observer := issue
+	observer.IssueAssigneeID = "someone-else"
+	op := compose(observer)
+	require.Contains(t, op, workflowObserverRule+"todo -> doing -> done\n")
+	require.NotContains(t, op, "--no-start")
+	require.NotContains(t, compose(multicaclient.Task{Kind: multicaclient.KindChat, ChatMessage: "hi", ProjectWorkflow: "flow"}), "--no-start")
 	require.NotContains(t, p, "Issue statuses:")
 
 	issue.InitiatorName = "Ada"

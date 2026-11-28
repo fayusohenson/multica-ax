@@ -48,6 +48,31 @@ func issueSurfaceTask(status string) multicaclient.Task {
 		IssueID:     "issue-1",
 		IssueStatus: status,
 		AuthToken:   "mat_supersecret",
+
+		IssueAssigneeType: "agent",
+		IssueAssigneeID:   "agent-1",
+	}
+}
+
+func TestIssueSurface_NotAssignedToAgentDoesNotMoveStatus(t *testing.T) {
+	for name, mutate := range map[string]func(*multicaclient.Task){
+		"squad assignee":   func(k *multicaclient.Task) { k.IssueAssigneeType, k.IssueAssigneeID = "squad", "agent-1" },
+		"other agent":      func(k *multicaclient.Task) { k.IssueAssigneeID = "agent-2" },
+		"member assignee":  func(k *multicaclient.Task) { k.IssueAssigneeType = "member" },
+		"unassigned":       func(k *multicaclient.Task) { k.IssueAssigneeType, k.IssueAssigneeID = "", "" },
+		"project workflow": func(k *multicaclient.Task) { k.ProjectWorkflow = "todo -> doing" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			orch := h.orchestrator(newRecAX())
+			task := issueSurfaceTask("todo")
+			mutate(&task)
+			r := &journal.Run{ID: "run-1", Kind: multicaclient.KindIssue, IssueRevision: "7"}
+
+			require.NoError(t, orch.onStart(context.Background(), r, task))
+			require.NoError(t, orch.finalizeIssue(context.Background(), r, task))
+			require.Empty(t, h.mc.statusSnapshot())
+		})
 	}
 }
 
@@ -571,4 +596,24 @@ func TestSquadLeader_EvaluationFailureFailsWithoutComment(t *testing.T) {
 	require.Equal(t, 1, h.mc.evaluationAttempts(), "a lost evaluation response must never be replayed")
 	require.Zero(t, h.mc.postCommentAttempts(), "no_action posts no comment")
 	require.Zero(t, h.mc.completionAttempts())
+}
+
+func TestSquadLeader_EmptyFinalMessageFailsWithEvaluation(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	task := squadTask()
+
+	h.prov.sess.events = []agentapi.Event{turnEnd("1")}
+
+	err := orch.HandleTask(context.Background(), task)
+	require.ErrorContains(t, err, "without a final message")
+
+	r, err := h.store.Run(context.Background(), task.TaskID)
+	require.NoError(t, err)
+	require.Equal(t, statusFailed, r.Status)
+	evals := h.mc.evaluationSnapshot()
+	require.Len(t, evals, 1)
+	require.Equal(t, "failed", evals[0].Outcome)
+	require.Contains(t, evals[0].Reason, "without a final message")
+	require.Zero(t, h.mc.postCommentAttempts())
 }

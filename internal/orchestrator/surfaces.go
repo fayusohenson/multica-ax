@@ -13,10 +13,16 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/prompt"
 )
 
+// assignedToAgent reports whether the issue is assigned to the task's own
+// agent; a squad member or mentioned agent leaves status to the assignee.
+func assignedToAgent(task multicaclient.Task) bool {
+	return task.AssignedToAgent()
+}
+
 // onStart applies the run's surface semantics before the turn: a todo or
 // backlog issue moves to in_progress.
 func (o *Orchestrator) onStart(ctx context.Context, r *journal.Run, task multicaclient.Task) error {
-	if !kindOf(r.Kind).ownsIssue {
+	if !kindOf(r.Kind).ownsIssue || !assignedToAgent(task) || task.ProjectWorkflow != "" {
 		return nil
 	}
 	if task.IssueStatus != multicaclient.IssueTodo && task.IssueStatus != multicaclient.IssueBacklog {
@@ -50,7 +56,8 @@ func (o *Orchestrator) onStart(ctx context.Context, r *journal.Run, task multica
 // revision guard rejects the move (409) after an intervening edit, which is
 // not an error.
 func (o *Orchestrator) finalizeIssue(ctx context.Context, r *journal.Run, task multicaclient.Task) error {
-	if r.IssueRevision == "" {
+	// Workflow issues move only by step commands; a status outside the workflow is rejected.
+	if r.IssueRevision == "" || !assignedToAgent(task) || task.ProjectWorkflow != "" {
 		return nil
 	}
 	if err := o.multica.SetIssueStatus(ctx, task, multicaclient.IssueInReview, r.IssueRevision); err != nil && !multicaclient.IsConflict(err) {
@@ -65,6 +72,10 @@ func (o *Orchestrator) finalizeIssue(ctx context.Context, r *journal.Run, task m
 func (o *Orchestrator) finalizeSquad(ctx context.Context, r *journal.Run, task multicaclient.Task, finalText string) error {
 	if task.IssueID == "" {
 		return fmt.Errorf("orchestrator: squad run %q has no issue id to deliver to", r.ID)
+	}
+	if strings.TrimSpace(finalText) == "" {
+		reason := "leader ended its turn without a final message"
+		return o.failSquadDelivery(ctx, r, task, reason, fmt.Errorf("orchestrator: squad run %q: %s", r.ID, reason))
 	}
 	eval, delegation, err := prompt.ParseLeaderTurn(finalText)
 	if err != nil {

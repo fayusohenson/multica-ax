@@ -81,6 +81,11 @@ const (
 // trigger its target.
 const TriggerBlocked = "blocked"
 
+// AssignedToAgent reports whether the issue is assigned to the task's own agent.
+func (t Task) AssignedToAgent() bool {
+	return t.IssueAssigneeType == "agent" && t.IssueAssigneeID != "" && t.IssueAssigneeID == t.AgentID
+}
+
 // Task is one claimed run.
 type Task struct {
 	TaskID      string
@@ -102,6 +107,10 @@ type Task struct {
 	IssueIdentifier string
 	IssueTitle      string
 	IssueStatus     string
+	// IssueAssigneeType ("agent", "member" or "squad") and IssueAssigneeID
+	// are the issue's assignee at claim time; empty when unassigned.
+	IssueAssigneeType string
+	IssueAssigneeID   string
 	// IssueRevision is set only by HydrateIssue; the claim payload has none.
 	IssueRevision string
 
@@ -130,6 +139,8 @@ type Task struct {
 	// AgentSkills are inline bundles; AgentSkillRefs are resolved by download.
 	AgentSkills    []Skill
 	AgentSkillRefs []SkillRef
+	// SkillNotices report refs that failed to resolve during Prepare.
+	SkillNotices   []string
 	AgentMCPConfig json.RawMessage
 
 	// Claim features this runtime does not support; the run reports each one
@@ -333,13 +344,29 @@ type API interface {
 	WorkspaceReadable(ctx context.Context) error
 }
 
+// ClaimHooks plug a caller's concurrency control and task preparation into
+// ClaimLoop. Only Handle is required.
+type ClaimHooks struct {
+	// Acquire blocks until a slot is free and returns its release func; the
+	// loop calls it before each claim so no task is claimed without capacity.
+	Acquire func(ctx context.Context) (release func(), err error)
+	// Prepare runs while the task is still preparing (claimed, not started),
+	// the only time Multica serves skill bundles. The prepare lease is
+	// extended while it runs.
+	Prepare func(ctx context.Context, task *Task)
+	// Handle runs a started task and must call release exactly once.
+	Handle func(ctx context.Context, task Task, release func())
+}
+
 // Client is the Multica daemon protocol client of registered runtimes.
 type Client interface {
-	// ClaimLoop polls every registered runtime for tasks, acknowledges each
-	// with StartTask and runs handle, which owns reporting the task's outcome.
-	// It returns ctx.Err() on cancellation, or an error once runtime access is
-	// lost (401, 403 or 404 for any runtime).
-	ClaimLoop(ctx context.Context, handle func(ctx context.Context, task Task)) error
+	// ClaimLoop polls every registered runtime for tasks. Each claim first
+	// takes a slot from hooks.Acquire, then runs hooks.Prepare, acknowledges
+	// the task with StartTask and runs hooks.Handle, which owns reporting the
+	// task's outcome and the slot's release. It returns ctx.Err() on
+	// cancellation, or an error once runtime access is lost (401, 403 or 404
+	// for any runtime), after in-flight handlers return.
+	ClaimLoop(ctx context.Context, hooks ClaimHooks) error
 
 	// WakeLoop listens on Multica's WebSocket for wake hints, reconnecting
 	// with backoff, and returns ctx.Err() on cancellation. A task hint makes
@@ -445,10 +472,12 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 
 		DispatchedAt string `json:"dispatched_at"`
 
-		IssueID         string `json:"issue_id"`
-		IssueIdentifier string `json:"issue_identifier"`
-		IssueTitle      string `json:"issue_title"`
-		IssueStatus     string `json:"issue_status"`
+		IssueID           string `json:"issue_id"`
+		IssueIdentifier   string `json:"issue_identifier"`
+		IssueTitle        string `json:"issue_title"`
+		IssueStatus       string `json:"issue_status"`
+		IssueAssigneeType string `json:"issue_assignee_type"`
+		IssueAssigneeID   string `json:"issue_assignee_id"`
 
 		ChatSessionID          string `json:"chat_session_id"`
 		ChatMessage            string `json:"chat_message"`
@@ -567,6 +596,8 @@ func decodeTask(raw json.RawMessage) (Task, error) {
 		IssueIdentifier:       p.IssueIdentifier,
 		IssueTitle:            p.IssueTitle,
 		IssueStatus:           p.IssueStatus,
+		IssueAssigneeType:     p.IssueAssigneeType,
+		IssueAssigneeID:       p.IssueAssigneeID,
 		ChatSessionID:         p.ChatSessionID,
 		ChatMessage:           p.ChatMessage,
 		IsLeaderTask:          p.IsLeaderTask,

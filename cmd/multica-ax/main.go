@@ -205,6 +205,8 @@ func run(args []string) int {
 		}
 	})
 
+	logger.Info("claiming tasks", "max_concurrency", cfg.Multica.MaxConcurrency)
+
 	// Recovery runs in the background holding its tasks' locks, so claiming
 	// starts at once. It is never fatal: one unrecoverable run must not stop
 	// the bridge from serving.

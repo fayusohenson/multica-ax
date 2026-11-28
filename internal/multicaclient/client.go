@@ -350,26 +350,56 @@ func (c *client) validateClaimIdentity(t Task) error {
 	return nil
 }
 
-// ClaimLoop polls each registered runtime once per round. It backs off
+// ClaimLoop polls each registered runtime once per round, taking a slot
+// before every poll so no task is claimed without capacity. It backs off
 // exponentially only on rounds whose claims all failed or came back empty;
-// a round with a claimed task polls again at once.
-func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context, task Task)) error {
+// a round with a claimed task polls again at once. Claimed tasks are prepared
+// and started in their own goroutines so one slow prepare blocks no runtime.
+func (c *client) ClaimLoop(ctx context.Context, hooks ClaimHooks) error {
+	var wg sync.WaitGroup
+	loopCtx, cancel := context.WithCancel(ctx)
+	// Cancel first so a blocked Acquire returns, then wait for the handlers.
+	defer wg.Wait()
+	defer cancel()
+	fatal := make(chan error, 1)
+	stopped := func(cause error) error {
+		select {
+		case err := <-fatal:
+			return err
+		default:
+			if cause != nil && ctx.Err() == nil {
+				return cause
+			}
+			return ctx.Err()
+		}
+	}
 	errBackoff := claimBackoff
 	for {
 		var claimed, rejected, failed bool
 		for _, rt := range c.runtimes {
-			if err := ctx.Err(); err != nil {
-				return err
+			if loopCtx.Err() != nil {
+				return stopped(nil)
 			}
-			task, err := c.claim(ctx, rt.ID)
+			release := func() {}
+			if hooks.Acquire != nil {
+				var err error
+				if release, err = hooks.Acquire(loopCtx); err != nil {
+					return stopped(err)
+				}
+			}
+			task, err := c.claim(loopCtx, rt.ID)
 			switch {
 			case errors.Is(err, errClaimRejected):
+				release()
 				// Fail it so it is not stranded in dispatched.
 				if task.TaskID != "" {
-					c.failTask(ctx, *task, err.Error())
+					fctx, fcancel := context.WithTimeout(context.WithoutCancel(loopCtx), handBackTimeout)
+					c.failTask(fctx, *task, err.Error())
+					fcancel()
 				}
 				rejected = true
 			case err != nil:
+				release()
 				// A 404 means the runtime row was deleted; exiting lets the
 				// restart register every runtime again.
 				if IsAccessLost(err) {
@@ -378,9 +408,17 @@ func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context,
 				failed = true
 			case task != nil:
 				claimed = true
-				if err := c.runTask(ctx, *task, handle); err != nil {
-					return err
-				}
+				wg.Go(func() {
+					if err := c.runTask(ctx, loopCtx, *task, hooks, release); err != nil {
+						select {
+						case fatal <- err:
+						default:
+						}
+						cancel()
+					}
+				})
+			default:
+				release()
 			}
 		}
 		wait, sleep := pollInterval, c.waitPoll
@@ -398,28 +436,102 @@ func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context,
 		default:
 			errBackoff = claimBackoff
 		}
-		if !sleep(ctx, wait) {
-			return ctx.Err()
+		if !sleep(loopCtx, wait) {
+			return stopped(nil)
 		}
 	}
 }
 
-// runTask acknowledges a claimed task and runs handle. It returns an error
-// only when runtime access is lost.
-func (c *client) runTask(ctx context.Context, task Task, handle func(ctx context.Context, task Task)) error {
-	if err := c.StartTask(ctx, &task); err != nil {
+// prepareLeaseRefresh is how often a preparing task extends its lease.
+var prepareLeaseRefresh = 15 * time.Second
+
+// handBackTimeout bounds handing a never-started claim back during shutdown.
+const handBackTimeout = 10 * time.Second
+
+// runTask prepares, acknowledges and runs a claimed task, handing release to
+// the handler once it starts. Prepare and the start use loopCtx so a loop
+// shutdown never leaves a claim dispatched; ctx is what the started run sees.
+// It returns an error only when runtime access is lost.
+func (c *client) runTask(ctx, loopCtx context.Context, task Task, hooks ClaimHooks, release func()) error {
+	if hooks.Prepare != nil {
+		stop := c.keepPrepareLease(loopCtx, task)
+		hooks.Prepare(loopCtx, &task)
+		stop()
+	}
+	if loopCtx.Err() != nil {
+		c.handBack(loopCtx, task)
+		release()
+		return nil
+	}
+	if err := c.StartTask(loopCtx, &task); err != nil {
+		release()
 		switch {
 		case IsNotFound(err), IsConflict(err):
 			// The task is already gone, or another claim of it won.
 		case IsAccessLost(err):
 			return err
+		case loopCtx.Err() != nil:
+			// The start may or may not have landed; either way this process will not run it.
+			c.handBack(loopCtx, task)
 		default:
-			c.failTask(ctx, task, "start task: "+err.Error())
+			c.failTask(loopCtx, task, "start task: "+err.Error())
 		}
 		return nil
 	}
-	handle(ctx, task)
+	if ctx.Err() != nil {
+		// Cancelling an acknowledged task upstream is a no-op, so fail it for requeue instead.
+		c.handBack(ctx, task)
+		release()
+		return nil
+	}
+	hooks.Handle(ctx, task, release)
 	return nil
+}
+
+// handBack fails a never-started claim as runtime_offline, which the server
+// requeues only within the task's attempt budget and not for autopilot runs, as the stock daemon does for a claim it cannot run
+// (server/internal/daemon/daemon.go, "runtime went offline before the run started").
+func (c *client) handBack(ctx context.Context, task Task) {
+	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handBackTimeout)
+	defer cancel()
+	body := map[string]any{
+		"error":          "runtime went offline before the run started",
+		"failure_reason": "runtime_offline",
+	}
+	if err := c.taskDo(hctx, task, "/fail", body); err != nil {
+		slog.Warn("multica hand back claim failed", "task", task.TaskID, "error", err)
+	}
+}
+
+// keepPrepareLease extends the prepare lease of a task with skill refs until
+// the returned stop is called; a long download would otherwise let the server
+// requeue the dispatched task.
+func (c *client) keepPrepareLease(ctx context.Context, task Task) (stop func()) {
+	if len(task.AgentSkillRefs) == 0 {
+		return func() {}
+	}
+	lctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	path := fmt.Sprintf("/api/daemon/runtimes/%s/tasks/%s/prepare-lease",
+		url.PathEscape(task.RuntimeID), url.PathEscape(task.TaskID))
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(prepareLeaseRefresh)
+		defer tick.Stop()
+		for {
+			select {
+			case <-lctx.Done():
+				return
+			case <-tick.C:
+				rctx, rcancel := context.WithTimeout(lctx, 10*time.Second)
+				if err := c.do(rctx, http.MethodPost, path, "", map[string]any{}, nil); err != nil {
+					slog.Warn("multica extend prepare lease failed", "task", task.TaskID, "error", err)
+				}
+				rcancel()
+			}
+		}
+	}()
+	return func() { cancel(); <-done }
 }
 
 func (c *client) failTask(ctx context.Context, task Task, errMsg string) {

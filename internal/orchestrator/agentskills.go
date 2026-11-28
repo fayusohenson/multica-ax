@@ -55,26 +55,32 @@ func (o *Orchestrator) materializeAgentConfig(ctx context.Context, task multicac
 	return notices, nil
 }
 
-// materializeSkills replaces the session's skills with the claim's bundles
-// (inline ones as-is, hash-only refs downloaded). It returns notices for
-// skipped skills.
-func (o *Orchestrator) materializeSkills(ctx context.Context, task multicaclient.Task, sess Session) ([]string, error) {
-	var notices []string
-	skills := slices.Clone(task.AgentSkills)
+// prepareSkills downloads the claim's hash-only skill refs into AgentSkills.
+// Multica serves bundles only while the task is preparing, so it runs before
+// StartTask; a ref that fails becomes a notice, not a failed task.
+func (o *Orchestrator) prepareSkills(ctx context.Context, task *multicaclient.Task) {
 	for _, ref := range task.AgentSkillRefs {
 		rctx, cancel := context.WithTimeout(ctx, skillBundleTimeout(ref.SizeBytes))
-		bundle, err := o.multica.ResolveSkillBundle(rctx, task, ref)
+		bundle, err := o.multica.ResolveSkillBundle(rctx, *task, ref)
 		cancel()
-		if err != nil {
-			notices = append(notices, fmt.Sprintf("skill %q skipped: %v", ref.Name, err))
-			continue
-		}
-		if bundle.Source != ref.Source || bundle.ID != ref.ID {
-			return nil, fmt.Errorf("orchestrator: resolve skill bundle returned skill %q (source %s), requested %q (source %s)",
+		if err == nil && (bundle.Source != ref.Source || bundle.ID != ref.ID) {
+			err = fmt.Errorf("server returned skill %q (source %s), requested %q (source %s)",
 				bundle.ID, bundle.Source, ref.ID, ref.Source)
 		}
-		skills = append(skills, bundle)
+		if err != nil {
+			task.SkillNotices = append(task.SkillNotices, fmt.Sprintf("skill %q skipped: %v", ref.Name, err))
+			continue
+		}
+		task.AgentSkills = append(slices.Clone(task.AgentSkills), bundle)
 	}
+	task.AgentSkillRefs = nil
+}
+
+// materializeSkills replaces the session's skills with the claim's resolved
+// bundles. It returns notices for skipped skills.
+func (o *Orchestrator) materializeSkills(ctx context.Context, task multicaclient.Task, sess Session) ([]string, error) {
+	notices := slices.Clone(task.SkillNotices)
+	skills := task.AgentSkills
 
 	if err := sess.ClearSkills(ctx); err != nil {
 		return nil, fmt.Errorf("orchestrator: clear skills: %w", err)

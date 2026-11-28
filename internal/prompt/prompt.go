@@ -76,6 +76,29 @@ func branchName(identifier, title string) string {
 	return branch
 }
 
+const workflowObserverRule = "Follow the workflow block below; leave the issue's status to its assignee unless asked.\n"
+
+// workflowRules mirrors the stock daemon's step-command status rules
+// (writeIssueStatusRulesForWorkflow); without the status-map capability the
+// server always sends step commands. The --no-start rule is ours.
+const workflowRules = `Follow this workflow's status rules instead of the default in_progress/in_review flow. The block below is this issue's status contract: its statuses, the step it is at, and the commands that finish that step. Move the issue only with its commands, unless the step's instructions say otherwise.
+- You finished the work of your step: run its Step done command. Entering a step that hands off reassigns the issue and starts that handler's run.
+- Never pass --no-start when moving the issue along its workflow: the handler stays assigned but its run never starts, and the handoff is how that run starts.
+- What you received needs rework at an earlier step: run its Needs changes command, when it has one.
+- The issue's work continues beyond this turn (you dispatched sub-issues, or delivered one part with more underway): leave it at its current step.
+- You cannot proceed without something you are missing: follow its Can't proceed line, and comment on the blocker.
+- Your turn produced none of the issue's own deliverable (you answered a question or consulted on work owned elsewhere): write no status; questions and acknowledgements never touch status.
+`
+
+// mentionRules mirrors the stock daemon's Mentions section (writeMentions): a
+// mention link is a side effect, not a way to write a name.
+const mentionRules = `
+Mentions:
+- [@Name](mention://member/<user-id>) notifies a human; [@Name](mention://agent/<agent-id>) starts a new run for that agent.
+- Mention only to escalate to a human owner, hand another agent a concrete new task, or loop someone in because the user asked. Followers already see your comment, so do not mention merely to notify.
+- To name or credit someone, or to thank or sign off, write plain text: a stray mention starts a paid run whose only reply is another courtesy.
+`
+
 // compose builds a subset of the upstream prompt, plus the leader bridge note
 // for squad tasks.
 func compose(t multicaclient.Task) string {
@@ -114,8 +137,10 @@ func compose(t multicaclient.Task) string {
 	workflow := strings.TrimSpace(t.ProjectWorkflow)
 	if workflow != "" {
 		b.WriteString("\nProject workflow:\n")
-		if k.ownsIssue {
-			b.WriteString("Follow this workflow's status rules instead of the default in_progress/in_review flow.\n")
+		if k.ownsIssue && t.AssignedToAgent() {
+			b.WriteString(workflowRules)
+		} else if k.ownsIssue {
+			b.WriteString(workflowObserverRule)
 		}
 		b.WriteString(workflow + "\n")
 	}
@@ -159,6 +184,9 @@ func compose(t multicaclient.Task) string {
 		writeAutopilot(&b, t)
 	case multicaclient.KindDoc:
 		writeDocDiscussion(&b, t)
+	}
+	if t.Kind == multicaclient.KindIssue || t.Kind == multicaclient.KindDoc {
+		b.WriteString(mentionRules)
 	}
 	if t.AgentInstructions != "" {
 		b.WriteString("\nAgent instructions:\n" + t.AgentInstructions + "\n")

@@ -109,15 +109,15 @@ func requeueAfter(reason string) time.Duration {
 
 // +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxbridges,verbs=get;list;watch;update
 // +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxbridges/finalizers,verbs=update
-// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxbridges/status,verbs=update
+// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxbridges/status,verbs=patch
 // +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxbridgeclasses,verbs=get;list;watch
-// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxbridgeclasses/status,verbs=update
+// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxbridgeclasses/status,verbs=patch
 // +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxprofiles,verbs=get;list;watch
-// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxprofiles/status,verbs=update
+// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxprofiles/status,verbs=patch
 // +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxmodelendpoints,verbs=get;list;watch
-// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxmodelendpoints/status,verbs=update
+// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxmodelendpoints/status,verbs=patch
 // +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxagentcredentials,verbs=get;list;watch
-// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxagentcredentials/status,verbs=update
+// +kubebuilder:rbac:groups=multica-ax.dev,resources=multicaaxagentcredentials/status,verbs=patch
 // +kubebuilder:rbac:groups=multica-operator.dev,resources=multicatokens;multicaservers;multicaserviceaccounts;multicaagents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=multica-operator.dev,resources=multicaruntimes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;delete
@@ -554,7 +554,7 @@ func (r *MulticaAXBridgeReconciler) adopt(ctx context.Context, br *multicavaxv1a
 	}
 	for i := range profiles {
 		p := &profiles[i]
-		endpoints, err := acceptProfile(ctx, r.Client, r.APIReader, p, credNS)
+		endpoints, _, err := acceptProfile(ctx, r.Client, r.APIReader, p, credNS)
 		if cerr, ok := errors.AsType[*conditionError](err); ok {
 			adopted.Rejected[p.Name] = cerr.Reason
 			switch cerr.Reason {
@@ -745,8 +745,9 @@ func (r *MulticaAXBridgeReconciler) ensureWorker(ctx context.Context, br *multic
 		}
 	}
 	if recorded == nil || *recorded != here {
-		br.Status.WorkerDeployment = &multicavaxv1alpha1.NamespacedObjectReference{Namespace: here.Namespace, Name: here.Name}
-		if err := r.Status().Update(ctx, br); err != nil {
+		if err := r.patchStatusField(ctx, br, func(b *multicavaxv1alpha1.MulticaAXBridge) {
+			b.Status.WorkerDeployment = &multicavaxv1alpha1.NamespacedObjectReference{Namespace: here.Namespace, Name: here.Name}
+		}); err != nil {
 			return nil, fmt.Errorf("record the worker in status.workerDeployment: %w", err)
 		}
 	} else if err := r.drained(ctx, br, here); err != nil {
@@ -815,8 +816,7 @@ func (r *MulticaAXBridgeReconciler) ensureIdentity(ctx context.Context, br *mult
 		if err := r.deleteCredentialRBAC(ctx, br, old); err != nil {
 			return err
 		}
-		br.Status.CredentialNamespace = credNS
-		if err := r.Status().Update(ctx, br); err != nil {
+		if err := r.patchStatusField(ctx, br, func(b *multicavaxv1alpha1.MulticaAXBridge) { b.Status.CredentialNamespace = credNS }); err != nil {
 			return fmt.Errorf("record status.credentialNamespace: %w", err)
 		}
 	}
@@ -853,8 +853,7 @@ func (r *MulticaAXBridgeReconciler) ensureJournalClaim(ctx context.Context, br *
 				return err
 			}
 		}
-		br.Status.JournalClaim = ref
-		if err := r.Status().Update(ctx, br); err != nil {
+		if err := r.patchStatusField(ctx, br, func(b *multicavaxv1alpha1.MulticaAXBridge) { b.Status.JournalClaim = ref }); err != nil {
 			return fmt.Errorf("record status.journalClaim: %w", err)
 		}
 	}
@@ -908,7 +907,9 @@ func keepsRemoteObjects(br *multicavaxv1alpha1.MulticaAXBridge) bool {
 func (r *MulticaAXBridgeReconciler) setReady(ctx context.Context, br *multicavaxv1alpha1.MulticaAXBridge, observed *multicavaxv1alpha1.MulticaAXBridgeStatus, status metav1.ConditionStatus, reason, message string) error {
 	setCondition(&br.Status.Conditions, br.Generation, multicavaxv1alpha1.ConditionReady, status, reason, message)
 	br.Status.ObservedGeneration = br.Generation
-	return updateStatus(ctx, r.Client, br, *observed, br.Status)
+	base := br.DeepCopy()
+	base.Status = *observed
+	return updateStatus(ctx, r.Client, base, br)
 }
 
 var namespacePredicate = predicate.LabelChangedPredicate{}
@@ -978,4 +979,17 @@ func listBridges(ctx context.Context, c client.Reader, namespace string, classes
 	return slices.DeleteFunc(list.Items, func(br multicavaxv1alpha1.MulticaAXBridge) bool {
 		return !slices.Contains(classes, br.Spec.BridgeClassName)
 	})
+}
+
+// patchStatusField persists one status change via a copy, because a Patch
+// response would overwrite br's other in-memory status computed this reconcile.
+func (r *MulticaAXBridgeReconciler) patchStatusField(ctx context.Context, br *multicavaxv1alpha1.MulticaAXBridge, mutate func(*multicavaxv1alpha1.MulticaAXBridge)) error {
+	patched := br.DeepCopy()
+	mutate(patched)
+	if err := r.Status().Patch(ctx, patched, client.MergeFrom(br)); err != nil {
+		return err
+	}
+	mutate(br)
+	br.ResourceVersion = patched.ResourceVersion
+	return nil
 }

@@ -131,8 +131,8 @@ func TestHandleTask_DeliversSupplementAtTurnBoundary(t *testing.T) {
 	require.Equal(t, append(slices.Clone(usage), usage...), r.Usage, "both turns' usage is journaled")
 }
 
-// A follow-up turn that ends without text keeps the completed turn's answer.
-func TestHandleTask_EmptySupplementTurnKeepsCompletedAnswer(t *testing.T) {
+// A follow-up turn without text keeps the completed turn's answer.
+func TestHandleTask_EmptySupplementTurnKeepsEarlierAnswer(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	task := supplementTask()

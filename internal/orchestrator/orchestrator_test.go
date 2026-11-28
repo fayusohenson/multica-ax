@@ -1212,19 +1212,32 @@ func (f *fakeMultica) uploadAttempts() int {
 	return f.uploadCalls
 }
 
-// ClaimLoop hands the queued tasks to the handler one by one.
-func (f *fakeMultica) ClaimLoop(ctx context.Context, handle func(context.Context, multicaclient.Task)) error {
+// ClaimLoop mirrors the real loop: each queued task takes a slot, is prepared,
+// and runs in its own goroutine; the loop returns once they all finish.
+func (f *fakeMultica) ClaimLoop(ctx context.Context, hooks multicaclient.ClaimHooks) error {
 	f.mu.Lock()
 	tasks := append([]multicaclient.Task(nil), f.claimQueue...)
 	f.mu.Unlock()
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for _, task := range tasks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		release := func() {}
+		if hooks.Acquire != nil {
+			var err error
+			if release, err = hooks.Acquire(ctx); err != nil {
+				return err
+			}
+		}
 		if f.claimCh != nil {
 			f.claimCh <- struct{}{}
 		}
-		handle(ctx, task)
+		if hooks.Prepare != nil {
+			hooks.Prepare(ctx, &task)
+		}
+		wg.Go(func() { hooks.Handle(ctx, task, release) })
 	}
 	return nil
 }
@@ -1455,8 +1468,11 @@ func issueTask() multicaclient.Task {
 		Kind:        multicaclient.KindIssue,
 		IssueID:     "issue-1",
 		IssueTitle:  "Fix the thing",
-		Repos:       []multicaclient.Repo{{URL: "https://github.com/acme/repo.git", Name: "repo"}},
-		AuthToken:   "mat_supersecret",
+
+		IssueAssigneeType: "agent",
+		IssueAssigneeID:   "agent-1",
+		Repos:             []multicaclient.Repo{{URL: "https://github.com/acme/repo.git", Name: "repo"}},
+		AuthToken:         "mat_supersecret",
 	}
 }
 

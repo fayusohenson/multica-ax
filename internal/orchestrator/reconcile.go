@@ -26,6 +26,18 @@ func (o *Orchestrator) BeginReconcile(ctx context.Context) (func() error, error)
 	if err != nil {
 		return nil, fmt.Errorf("orchestrator: reconcile: list runs: %w", err)
 	}
+	// Recovered runs are still live, so each counts against MAX_CONCURRENCY
+	// until reconciled; taking the slots here, before claiming starts, keeps
+	// new claims from over-subscribing. They never wait for a slot.
+	releases := make([]func(), len(runs))
+	for i := range runs {
+		releases[i] = o.slots.force()
+	}
+	releaseAll := func() {
+		for _, release := range releases {
+			release()
+		}
+	}
 	unlocks := map[string]func(){}
 	lastRun := map[string]int{}
 	for i, r := range runs {
@@ -41,18 +53,24 @@ func (o *Orchestrator) BeginReconcile(ctx context.Context) (func() error, error)
 			for _, unlock := range unlocks {
 				unlock()
 			}
+			releaseAll()
 			return nil, fmt.Errorf("orchestrator: reconcile: lock task %q: %w", r.ActorName, err)
 		}
 		unlocks[r.ActorName] = unlock
 	}
-	return func() error { return o.reconcileRuns(ctx, runs, unlocks, lastRun) }, nil
+	return func() error {
+		defer releaseAll()
+		return o.reconcileRuns(ctx, runs, unlocks, lastRun, releases)
+	}, nil
 }
 
-func (o *Orchestrator) reconcileRuns(ctx context.Context, runs []journal.Run, unlocks map[string]func(), lastRun map[string]int) error {
+func (o *Orchestrator) reconcileRuns(ctx context.Context, runs []journal.Run, unlocks map[string]func(), lastRun map[string]int, releases []func()) error {
 	var errs []error
 	for i, r := range runs {
 		rctx, cancel := o.reconcileContext(ctx, &r)
-		if err := o.reconcileRun(rctx, &r); err != nil {
+		err := o.reconcileRun(rctx, &r)
+		releases[i]()
+		if err != nil {
 			o.metrics.IncReconcile("error")
 			errs = append(errs, err)
 		} else {

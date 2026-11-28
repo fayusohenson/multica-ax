@@ -312,13 +312,14 @@ func TestRealMulticaIssueRun(t *testing.T) {
 	var loops sync.WaitGroup
 	loops.Go(func() { orch.HeartbeatLoop(loopCtx) })
 	loops.Go(func() {
-		_ = mc.ClaimLoop(loopCtx, func(ctx context.Context, task multicaclient.Task) {
+		_ = mc.ClaimLoop(loopCtx, multicaclient.ClaimHooks{Handle: func(ctx context.Context, task multicaclient.Task, release func()) {
+			defer release()
 			err := orch.HandleTask(ctx, task)
 			select {
 			case done <- handled{task, err}:
 			default:
 			}
-		})
+		}})
 	})
 	// Registered after registerBridge's cleanup, so the loops stop before it
 	// deregisters.

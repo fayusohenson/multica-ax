@@ -123,7 +123,7 @@ or tier is dropped with a notice.
 6. **Finalize.** On the final `turn_end` the bridge reports per-model usage
    once (Multica sums every report), then completes the task, moves the
    issue to `in_review` (and `todo` or `backlog` to `in_progress` at start,
-   which the server does only for its Qoder provider), clears the task token
+   which the server does only for its Qoder provider; only when the issue is assigned to the task's own agent and has no project workflow), clears the task token
    and suspends the task. The TTL reaper deletes idle tasks
    and their gateways, including this bridge's AX tasks the journal has no
    record of once AX shows them idle past the TTL, then prunes terminal runs older than the TTL, keeping
