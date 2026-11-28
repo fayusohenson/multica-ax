@@ -58,3 +58,11 @@ on the install.
   `prior_session_id` names an older one starts a new conversation.
 - The bridge refuses a journal written by an earlier release; start it with
   an empty journal.
+
+A worker that restart-loops shows up on the bridge's `Ready` condition as
+`worker container restart-looping (exit N): <message>: <error>`, so a startup
+failure is visible without reading pod logs.
+
+`kubectl scale --replicas=0` on a bridge's worker Deployment pauses the
+bridge: the operator sets replicas only on create and clamps values above 1.
+Recreating the Deployment (placement move, manual delete) restores 1 replica.

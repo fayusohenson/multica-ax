@@ -1391,7 +1391,7 @@ func testConfig() config.Config {
 
 func newHarness(t *testing.T, cfg config.Config) *harness {
 	t.Helper()
-	store, err := journal.NewSQLite(filepath.Join(t.TempDir(), "journal.db"))
+	store, err := journal.NewSQLite(context.Background(), filepath.Join(t.TempDir(), "journal.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 

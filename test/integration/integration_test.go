@@ -194,7 +194,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	ctx, cancel := context.WithTimeout(context.Background(), max(5*time.Minute, cfg.AX.RunDeadline+2*time.Minute))
 	t.Cleanup(cancel)
 
-	store, err := journal.NewSQLite(filepath.Join(t.TempDir(), "journal.db"))
+	store, err := journal.NewSQLite(context.Background(), filepath.Join(t.TempDir(), "journal.db"))
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}

@@ -3,12 +3,14 @@ package journal
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 )
@@ -19,9 +21,13 @@ var sqliteDialect = newDialect(dialect{
 })
 
 // NewSQLite opens or creates the journal at path (directory 0700, file 0600).
-// The store holds an exclusive flock on <path>.lock for its lifetime so a
-// second process opening the same journal fails immediately.
-func NewSQLite(path string) (_ *SQLStore, err error) {
+// The store holds an exclusive flock on <path>.lock for its lifetime. A second
+// opener waits up to LockWait for the lock, then fails naming the holder.
+func NewSQLite(ctx context.Context, path string) (*SQLStore, error) {
+	return newSQLite(ctx, path, LockWait, time.Second)
+}
+
+func newSQLite(ctx context.Context, path string, wait, poll time.Duration) (_ *SQLStore, err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("journal: create directory: %w", err)
@@ -35,14 +41,9 @@ func NewSQLite(path string) (_ *SQLStore, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("journal: open lock file: %w", err)
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		// The kernel drops the flock when its holder dies, so a held lock means
-		// a live (often wedged) process; name it so the operator can find it.
-		if holder := readLockHolder(lockPath); holder != "" {
-			err = fmt.Errorf("%w (holder %s)", err, holder)
-		}
+	if err := acquireFlock(ctx, lock, lockPath, wait, poll); err != nil {
 		_ = lock.Close()
-		return nil, fmt.Errorf("journal: journal directory is locked by another process: %w", err)
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -88,6 +89,22 @@ func NewSQLite(path string) (_ *SQLStore, err error) {
 	return &SQLStore{db: db, d: sqliteDialect, lock: fileLock{lock}}, nil
 }
 
+// acquireFlock waits for the non-blocking flock. Only EWOULDBLOCK means "held"; any other error is final.
+func acquireFlock(ctx context.Context, lock *os.File, lockPath string, wait, poll time.Duration) error {
+	return waitForLock(ctx, wait, poll, "journal: journal directory is locked by another process",
+		func() (bool, error) {
+			err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				return false, nil
+			}
+			if err != nil {
+				return false, fmt.Errorf("journal: lock journal directory: %w", err)
+			}
+			return true, nil
+		},
+		func() string { return readLockHolder(lockPath) })
+}
+
 // fileLock is the flock NewSQLite holds; another process cannot take it while
 // this one lives, so writes need no check.
 type fileLock struct{ f *os.File }
@@ -102,8 +119,8 @@ func (l fileLock) release() error {
 	return err
 }
 
-// writeLockHolder records "pid <pid>" in the lock file. It is advisory only:
-// the flock is the lock, the stamp just names the holder in errors.
+// writeLockHolder records "host <hostname> pid <pid>" in the lock file. It is
+// advisory only: the flock is the lock, the stamp just names the holder.
 func writeLockHolder(lock *os.File, pid int) error {
 	if err := lock.Truncate(0); err != nil {
 		return err
@@ -111,7 +128,11 @@ func writeLockHolder(lock *os.File, pid int) error {
 	if _, err := lock.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(lock, "pid %d\n", pid); err != nil {
+	stamp := fmt.Sprintf("pid %d", pid)
+	if host, err := os.Hostname(); err == nil && host != "" {
+		stamp = "host " + host + " " + stamp
+	}
+	if _, err := fmt.Fprintln(lock, stamp); err != nil {
 		return err
 	}
 	return lock.Sync()

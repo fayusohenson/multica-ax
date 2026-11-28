@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/pprof"
 	"sync"
 	"syscall"
 	"time"
@@ -44,7 +45,28 @@ const (
 
 	suspendTimeout    = 30 * time.Second
 	deregisterTimeout = 10 * time.Second
+
+	// shutdownMargin is slack on top of the shutdown phases' own timeouts.
+	shutdownMargin = 60 * time.Second
 )
+
+// shutdownBudget is the longest a clean shutdown can take; it must stay below
+// workerpod.TerminationGracePeriod so the watchdog fires before SIGKILL.
+func shutdownBudget(deadline time.Duration) time.Duration {
+	return drainTimeout(deadline) + cancelDrainTimeout + suspendTimeout + deregisterTimeout + shutdownMargin
+}
+
+// startShutdownWatchdog exits with a goroutine dump if shutdown outlives its
+// budget, so a wedged process cannot outlive its pod and hold the journal lock.
+// It is never stopped: it must also cover the deferred journal close.
+func startShutdownWatchdog(budget time.Duration, logger *slog.Logger) {
+	time.AfterFunc(budget, func() {
+		// Same stream as the logger, so the error line is the log tail.
+		_ = pprof.Lookup("goroutine").WriteTo(os.Stdout, 2)
+		logger.Error("shutdown exceeded its budget; goroutine dump above")
+		os.Exit(1)
+	})
+}
 
 // drainTimeout derives the shutdown drain window from the run deadline.
 func drainTimeout(deadline time.Duration) time.Duration {
@@ -92,6 +114,8 @@ func run(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// Armed on cancellation so it also covers a startup canceled mid-wait.
+	context.AfterFunc(ctx, func() { startShutdownWatchdog(shutdownBudget(cfg.AX.RunDeadline), logger) })
 
 	startupFailed := func(msg string, err error) int {
 		if errors.Is(err, context.Canceled) {
@@ -313,7 +337,7 @@ func openJournal(ctx context.Context, cfg config.Config) (journal.Store, error) 
 	if cfg.Journal.Backend == "postgres" {
 		return journal.NewPostgres(ctx, cfg.Journal.PostgresURL, cfg.Multica.WorkspaceID+"/"+cfg.Multica.BridgeName)
 	}
-	return journal.NewSQLite(cfg.Journal.Path)
+	return journal.NewSQLite(ctx, cfg.Journal.Path)
 }
 
 // k8sClientset uses the in-cluster config, else KUBECONFIG or the default

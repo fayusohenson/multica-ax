@@ -100,15 +100,16 @@ const schemaVersion = 2
 // Close implements Store.
 func (s *SQLStore) Close() error {
 	var first error
-	if s.lock != nil {
-		first = s.lock.release()
-		s.lock = nil
-	}
+	// The db closes before the lock releases so a successor never overlaps it.
 	if s.db != nil {
-		if err := s.db.Close(); err != nil && first == nil {
+		first = s.db.Close()
+		s.db = nil
+	}
+	if s.lock != nil {
+		if err := s.lock.release(); err != nil && first == nil {
 			first = err
 		}
-		s.db = nil
+		s.lock = nil
 	}
 	return first
 }

@@ -264,7 +264,7 @@ func TestRealMulticaIssueRun(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
-	store, err := journal.NewSQLite(filepath.Join(t.TempDir(), "journal.db"))
+	store, err := journal.NewSQLite(context.Background(), filepath.Join(t.TempDir(), "journal.db"))
 	if err != nil {
 		t.Fatalf("open journal: %v", err)
 	}

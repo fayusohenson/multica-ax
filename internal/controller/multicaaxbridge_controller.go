@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -91,6 +92,9 @@ const registrationPoll = 10 * time.Second
 // uncached and not watched, and a deleted config Secret.
 const secretResync = time.Minute
 
+// workerContainer names the bridge container in the worker pod.
+const workerContainer = "bridge"
+
 // requeueAfter is soon for what another controller or the worker is expected
 // to clear, else secretResync.
 func requeueAfter(reason string) time.Duration {
@@ -129,6 +133,7 @@ func requeueAfter(reason string) time.Duration {
 // verbs it holds.
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;update;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list
 // The credential provider's Deployment lives in a configurable namespace, so
 // the Role that restarts it is hand-maintained in the chart's rbac.yaml.
 
@@ -183,8 +188,10 @@ func (r *MulticaAXBridgeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	case failed:
 		reason, msg = cerr.Reason, msg+"; "+cerr.Message
 		res.RequeueAfter = registrationPoll
+	case replicas == 0:
+		msg = fmt.Sprintf("worker Deployment %s is scaled to 0", dep.Name)
 	case !ready:
-		// The replica count is the message.
+		msg += r.workerCrashLoop(ctx, dep)
 	case servedRuntimes(&br, in.Adopted) < len(in.Render.Runtimes):
 		msg = fmt.Sprintf("worker Deployment %s is ready; waiting for the worker to register its runtimes (%d of %d known)",
 			dep.Name, servedRuntimes(&br, in.Adopted), len(in.Render.Runtimes))
@@ -786,14 +793,17 @@ func (r *MulticaAXBridgeReconciler) ensureWorker(ctx context.Context, br *multic
 	err := r.ensureOwned(ctx, br, dep, workerConflict(ctx, br, "Deployment", dep), func() {
 		if dep.ResourceVersion == "" {
 			dep.Spec.Selector = want.Spec.Selector
+			// Replicas are set on create only so a user scale to 0 sticks.
+			dep.Spec.Replicas = want.Spec.Replicas
+		} else if dep.Spec.Replicas != nil && *dep.Spec.Replicas > *want.Spec.Replicas {
+			// A second worker could never take the journal lock.
+			dep.Spec.Replicas = want.Spec.Replicas
 		}
 		// The API server defaults fields of the stored pod template, so the
 		// template is compared through its hash annotation, which covers the
 		// whole desired template, rather than field by field.
-		if ptr.Deref(dep.Spec.Replicas, 1) != ptr.Deref(want.Spec.Replicas, 1) ||
-			dep.Spec.Strategy.Type != want.Spec.Strategy.Type ||
+		if dep.Spec.Strategy.Type != want.Spec.Strategy.Type ||
 			dep.Spec.Template.Annotations[templateHashAnnotation] != want.Spec.Template.Annotations[templateHashAnnotation] {
-			dep.Spec.Replicas = want.Spec.Replicas
 			dep.Spec.Strategy = want.Spec.Strategy
 			dep.Spec.Template = want.Spec.Template
 		}
@@ -992,4 +1002,59 @@ func (r *MulticaAXBridgeReconciler) patchStatusField(ctx context.Context, br *mu
 	mutate(br)
 	br.ResourceVersion = patched.ResourceVersion
 	return nil
+}
+
+// workerCrashLoop describes a restart-looping worker container, so the
+// condition says why without a trip to the pod logs. Pods are not in the
+// manager's cache, so they are listed uncached.
+func (r *MulticaAXBridgeReconciler) workerCrashLoop(ctx context.Context, dep *appsv1.Deployment) string {
+	if dep.Spec.Selector == nil {
+		return ""
+	}
+	var pods corev1.PodList
+	if err := r.APIReader.List(ctx, &pods, client.InNamespace(dep.Namespace), client.MatchingLabels(dep.Spec.Selector.MatchLabels)); err != nil {
+		ctrl.LoggerFrom(ctx).V(1).Info("listing worker pods for crash-loop status failed", "error", err.Error())
+		return ""
+	}
+	for i := range pods.Items {
+		if pods.Items[i].DeletionTimestamp != nil {
+			continue
+		}
+		for _, cs := range pods.Items[i].Status.ContainerStatuses {
+			if cs.Name != workerContainer || (cs.Started != nil && *cs.Started) || cs.RestartCount == 0 {
+				continue
+			}
+			term := cs.LastTerminationState.Terminated
+			if term == nil || term.ExitCode == 0 {
+				continue
+			}
+			out := fmt.Sprintf("; worker container restart-looping (exit %d)", term.ExitCode)
+			if m := lastLine(term.Message, 300); m != "" {
+				out += ": " + m
+			}
+			return out
+		}
+	}
+	return ""
+}
+
+// lastLine returns the last non-empty line of s, cut to its last limit bytes.
+// A slog JSON line renders as "msg" or "msg: error", without the timestamp, so
+// the status does not change on every restart.
+func lastLine(s string, limit int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	l := strings.TrimSpace(lines[len(lines)-1])
+	var rec map[string]any
+	if json.Unmarshal([]byte(l), &rec) == nil {
+		if msg, ok := rec["msg"].(string); ok {
+			l = msg
+			if e, ok := rec["error"].(string); ok && e != "" {
+				l += ": " + e
+			}
+		}
+	}
+	if len(l) > limit {
+		l = "..." + strings.ToValidUTF8(l[len(l)-limit:], "")
+	}
+	return l
 }

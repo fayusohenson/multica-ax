@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -300,6 +301,7 @@ func TestReconcileCreatesWorker(t *testing.T) {
 	container := dep.Spec.Template.Spec.Containers[0]
 	require.Equal(t, testClass().Spec.Bridge.Image, container.Image)
 	require.Equal(t, []string{"--config", "/etc/multica-ax/config.json"}, container.Args)
+	require.Equal(t, corev1.TerminationMessageFallbackToLogsOnError, container.TerminationMessagePolicy)
 
 	env := workerEnv(t, c, br)
 	require.Equal(t, "ws-demo-1", env["MULTICA_WORKSPACE_ID"].Value)
@@ -325,6 +327,23 @@ func TestReconcileCreatesWorker(t *testing.T) {
 	require.Equal(t, &multicavaxv1alpha1.NamespacedObjectReference{Namespace: testNamespace, Name: dep.Name}, got.Status.WorkerDeployment)
 	require.Equal(t, "spiffe://cluster.local/ns/"+testNamespace+"/sa/multica-ax-workspace-1", got.Status.WorkerSPIFFEID)
 	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message, "0/1 replicas ready")
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: dep.Namespace, Name: dep.Name + "-abc", Labels: dep.Spec.Selector.MatchLabels},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "bridge", Image: "x"}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "bridge", RestartCount: 3,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 1, Message: "starting\n" + `{"time":"t","level":"ERROR","msg":"open journal","error":"directory is locked by another process"}` + "\n",
+			}},
+		}}},
+	}
+	require.NoError(t, c.Create(ctx, pod))
+	reconcileOK(t, r, br)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message,
+		"0/1 replicas ready; worker container restart-looping (exit 1): open journal: directory is locked by another process")
+	require.NoError(t, c.Delete(ctx, pod))
 
 	dep.Status.ReadyReplicas = 1
 	require.NoError(t, c.Status().Update(ctx, dep))
@@ -1008,4 +1027,73 @@ func optIn(t *testing.T, c client.Client, credNS string) {
 			require.NoError(t, err)
 		}
 	}
+}
+
+func TestScaledToZeroWorkerIsLeftAlone(t *testing.T) {
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"), testCredentialsCR("agent-1"))
+	reconcileOK(t, r, br)
+	dep := workerDeployment(t, c, br)
+	require.Equal(t, int32(1), *dep.Spec.Replicas)
+
+	updateObject(t, c, dep, func() { dep.Spec.Replicas = new(int32(0)) })
+	reconcileOK(t, r, br)
+	require.Equal(t, int32(0), *workerDeployment(t, c, br).Spec.Replicas, "a reconcile must not revert scale-to-0")
+	require.Equal(t, fmt.Sprintf("worker Deployment %s is scaled to 0", dep.Name),
+		requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message)
+
+	before := workerHash(t, c, br)
+	updateObject(t, c, br, func() { br.Spec.MaxConcurrency = 9 })
+	reconcileOK(t, r, br)
+	require.NotEqual(t, before, workerHash(t, c, br))
+	require.Equal(t, int32(0), *workerDeployment(t, c, br).Spec.Replicas, "a template change must keep the user's replica count")
+}
+
+func TestWorkerScaledAboveOneIsClamped(t *testing.T) {
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"), testCredentialsCR("agent-1"))
+	reconcileOK(t, r, br)
+	dep := workerDeployment(t, c, br)
+	updateObject(t, c, dep, func() { dep.Spec.Replicas = new(int32(2)) })
+	reconcileOK(t, r, br)
+	require.Equal(t, int32(1), *workerDeployment(t, c, br).Spec.Replicas)
+}
+
+func TestWorkerCrashLoopIgnoresStalePods(t *testing.T) {
+	ctx := context.Background()
+	br := testBridge()
+	r, c := newTestReconciler(t, br, testProfileCR("main"), testCredentialsCR("agent-1"))
+	reconcileOK(t, r, br)
+	dep := workerDeployment(t, c, br)
+	crashed := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Message: "old"}}
+	mk := func(name string, state corev1.ContainerState, started, terminating bool) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: dep.Namespace, Name: name, Labels: dep.Spec.Selector.MatchLabels},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "bridge", Image: "x"}}},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "bridge", RestartCount: 2, State: state, LastTerminationState: crashed, Started: &started,
+			}}},
+		}
+		if terminating {
+			pod.Finalizers = []string{"test/hold"}
+		}
+		require.NoError(t, c.Create(ctx, pod))
+		if terminating {
+			require.NoError(t, c.Delete(ctx, pod))
+		}
+	}
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	mk("terminating", corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}, false, true)
+	mk("started", running, true, false)
+	require.Empty(t, r.workerCrashLoop(ctx, dep))
+
+	// Running but not started (e.g. waiting on the journal lock) after a crash still counts.
+	mk("starting", running, false, false)
+	require.Equal(t, "; worker container restart-looping (exit 1): old", r.workerCrashLoop(ctx, dep))
+}
+
+func TestLastLineRendersSlogJSON(t *testing.T) {
+	require.Equal(t, "open journal: locked", lastLine("x\n"+`{"time":"t","level":"ERROR","msg":"open journal","error":"locked"}`+"\n", 300))
+	require.Equal(t, "starting", lastLine(`{"time":"t","level":"INFO","msg":"starting"}`, 300))
+	require.Equal(t, "plain text", lastLine("plain text", 300))
 }

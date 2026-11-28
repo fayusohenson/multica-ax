@@ -78,14 +78,18 @@ func NewPostgres(ctx context.Context, dsn, instanceID string) (_ *SQLStore, err 
 		return nil, fmt.Errorf("journal: acquire lock connection: %w", err)
 	}
 	lockKey := advisoryKey(instanceID)
-	var acquired bool
-	if err := lockConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&acquired); err != nil {
+	err = waitForLock(ctx, LockWait, time.Second, "journal: journal is locked by another instance",
+		func() (bool, error) {
+			var acquired bool
+			if err := lockConn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockKey).Scan(&acquired); err != nil {
+				return false, fmt.Errorf("journal: acquire advisory lock: %w", err)
+			}
+			return acquired, nil
+		},
+		func() string { return "" })
+	if err != nil {
 		_ = lockConn.Close()
-		return nil, fmt.Errorf("journal: acquire advisory lock: %w", err)
-	}
-	if !acquired {
-		_ = lockConn.Close()
-		return nil, errors.New("journal: journal is locked by another instance")
+		return nil, err
 	}
 	return &SQLStore{db: db, d: postgresDialect, lock: &advisoryLock{conn: lockConn, key: lockKey}}, nil
 }

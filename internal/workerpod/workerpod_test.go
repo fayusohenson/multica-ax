@@ -69,6 +69,7 @@ func TestBridgeChartMatchesWorkerPod(t *testing.T) {
 		"mountPath: " + JournalVolumeDir + "\n",
 		`args: ["--config", "` + ConfigDir + "/" + ConfigFile + `"]`,
 		"mountPath: " + ConfigDir + "\n",
+		"terminationMessagePolicy: FallbackToLogsOnError",
 	} {
 		require.Contains(t, deployment, want)
 	}

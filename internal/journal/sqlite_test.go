@@ -15,7 +15,7 @@ import (
 
 func newTestStore(t *testing.T) *SQLStore {
 	t.Helper()
-	s, err := NewSQLite(filepath.Join(t.TempDir(), "journal.db"))
+	s, err := NewSQLite(context.Background(), filepath.Join(t.TempDir(), "journal.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 	return s
@@ -23,7 +23,7 @@ func newTestStore(t *testing.T) *SQLStore {
 
 func TestSQLitePathWithURIReservedCharacters(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "journal ?#%db.db")
-	s, err := NewSQLite(path)
+	s, err := NewSQLite(context.Background(), path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -39,27 +39,54 @@ func TestSQLitePathWithURIReservedCharacters(t *testing.T) {
 
 func TestFileLockRejectsSecondProcess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "journal.db")
-	s1, err := NewSQLite(path)
+	s1, err := NewSQLite(context.Background(), path)
 	require.NoError(t, err)
 	defer func() { _ = s1.Close() }()
 
-	_, err = NewSQLite(path)
+	_, err = newSQLite(context.Background(), path, 50*time.Millisecond, 10*time.Millisecond)
 	require.ErrorContains(t, err, "journal: journal directory is locked by another process")
-	require.ErrorContains(t, err, "(holder pid ")
+	host, herr := os.Hostname()
+	require.NoError(t, herr)
+	require.ErrorContains(t, err, "(holder host "+host+" pid ")
 	holder, err := os.ReadFile(path + ".lock")
 	require.NoError(t, err)
-	require.Regexp(t, `^pid \d+$`, strings.TrimSpace(string(holder)))
+	require.Equal(t, fmt.Sprintf("host %s pid %d", host, os.Getpid()), strings.TrimSpace(string(holder)))
 
 	require.NoError(t, s1.Close())
-	s2, err := NewSQLite(path)
+	s2, err := NewSQLite(context.Background(), path)
 	require.NoError(t, err, "Close releases the lock")
 	require.NoError(t, s2.Close())
+}
+
+func TestSQLiteWaitsForLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	s1, err := NewSQLite(context.Background(), path)
+	require.NoError(t, err)
+	time.AfterFunc(100*time.Millisecond, func() { _ = s1.Close() })
+
+	s2, err := newSQLite(context.Background(), path, 10*time.Second, 10*time.Millisecond)
+	require.NoError(t, err)
+	require.NoError(t, s2.Close())
+}
+
+func TestSQLiteLockWaitHonorsContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal.db")
+	s1, err := NewSQLite(context.Background(), path)
+	require.NoError(t, err)
+	defer func() { _ = s1.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start := time.Now()
+	_, err = newSQLite(ctx, path, time.Minute, 10*time.Millisecond)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Less(t, time.Since(start), 5*time.Second)
 }
 
 func TestFilePermissions(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "journal.db")
-	s, err := NewSQLite(path)
+	s, err := NewSQLite(context.Background(), path)
 	require.NoError(t, err)
 	defer func() { _ = s.Close() }()
 
@@ -74,7 +101,7 @@ func TestFilePermissions(t *testing.T) {
 
 func TestSQLiteSchemaVersion(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "journal.db")
-	s, err := NewSQLite(path)
+	s, err := NewSQLite(context.Background(), path)
 	require.NoError(t, err)
 	var v int
 	require.NoError(t, s.db.QueryRow(`PRAGMA user_version`).Scan(&v))
@@ -87,7 +114,7 @@ func TestSQLiteSchemaVersion(t *testing.T) {
 		_, err = db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, other))
 		require.NoError(t, err)
 		require.NoError(t, db.Close())
-		_, err = NewSQLite(path)
+		_, err = NewSQLite(context.Background(), path)
 		require.ErrorContains(t, err, fmt.Sprintf("schema version %d does not match", other))
 	}
 }

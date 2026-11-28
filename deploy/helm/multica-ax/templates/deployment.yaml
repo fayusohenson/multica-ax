@@ -37,6 +37,7 @@ spec:
           image: {{ include "multica-ax.image" . | quote }}
           imagePullPolicy: {{ include "multica-ax.imagePullPolicy" . }}
           args: ["--config", "/etc/multica-ax/config.json"]
+          terminationMessagePolicy: FallbackToLogsOnError
           envFrom:
             - secretRef:
                 name: {{ include "multica-ax.envSecretName" . }}
@@ -56,7 +57,7 @@ spec:
               path: /healthz
               port: http
             periodSeconds: 10
-            failureThreshold: 30
+            failureThreshold: 90
           readinessProbe:
             httpGet:
               path: /readyz

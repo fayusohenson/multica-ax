@@ -21,7 +21,7 @@ type Probe struct {
 
 // The bridge's probes.
 var (
-	StartupProbe   = Probe{Path: LivePath, PeriodSeconds: 10, FailureThreshold: 30}
+	StartupProbe   = Probe{Path: LivePath, PeriodSeconds: 10, FailureThreshold: 90}
 	ReadinessProbe = Probe{Path: ReadyPath, PeriodSeconds: 10, FailureThreshold: 3}
 	LivenessProbe  = Probe{Path: LivePath, PeriodSeconds: 30, FailureThreshold: 3}
 )

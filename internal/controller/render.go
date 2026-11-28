@@ -787,15 +787,18 @@ func desiredDeployment(class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multi
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
-						Name:           "bridge",
-						Image:          render.BridgeImage,
-						Args:           []string{"--config", workerpod.ConfigDir + "/" + workerpod.ConfigFile},
-						Env:            render.Env,
-						Ports:          []corev1.ContainerPort{{Name: "http", ContainerPort: workerpod.HealthPort, Protocol: corev1.ProtocolTCP}},
-						Resources:      workerResources(class),
-						ReadinessProbe: httpProbe(workerpod.ReadinessProbe),
-						LivenessProbe:  httpProbe(workerpod.LivenessProbe),
-						StartupProbe:   httpProbe(workerpod.StartupProbe),
+						Name:      workerContainer,
+						Image:     render.BridgeImage,
+						Args:      []string{"--config", workerpod.ConfigDir + "/" + workerpod.ConfigFile},
+						Env:       render.Env,
+						Ports:     []corev1.ContainerPort{{Name: "http", ContainerPort: workerpod.HealthPort, Protocol: corev1.ProtocolTCP}},
+						Resources: workerResources(class),
+						// A crash-looping worker's last log lines then reach the
+						// pod status, where the reconciler can report them.
+						TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+						ReadinessProbe:           httpProbe(workerpod.ReadinessProbe),
+						LivenessProbe:            httpProbe(workerpod.LivenessProbe),
+						StartupProbe:             httpProbe(workerpod.StartupProbe),
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: new(false),
 							ReadOnlyRootFilesystem:   new(true),

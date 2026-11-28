@@ -92,7 +92,7 @@ func TestSameNamespaceRenderUnchanged(t *testing.T) {
 		encoded, err := json.Marshal(desiredDeployment(class, br, placement(class, br), render))
 		require.NoError(t, err)
 		sum := sha256.Sum256(encoded)
-		require.Equal(t, "a85ae0d58ab7b39a38a241e51a64a70b6243af0c2085bf96db4e77df6bba668f", hex.EncodeToString(sum[:]), "workerNamespace %q", ns)
+		require.Equal(t, "c4ddc2a4d5ca8bb648193a4e998e0fa834b36073eb2d9fa8938c7db5f152681a", hex.EncodeToString(sum[:]), "workerNamespace %q", ns)
 	}
 }
 

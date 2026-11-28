@@ -13,6 +13,7 @@ import (
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/fayusohenson/multica-ax/internal/setup"
@@ -154,4 +155,15 @@ func TestFormatReportPartialWritesNote(t *testing.T) {
 			require.Equal(t, want && failed, strings.Contains(buf.String(), "left in place"), action)
 		}
 	}
+}
+
+func TestShutdownBudgetFitsTerminationGracePeriod(t *testing.T) {
+	// drainTimeout is capped, so any run deadline is bounded by the huge case.
+	require.Less(t, shutdownBudget(24*time.Hour), workerpod.TerminationGracePeriod)
+}
+
+func TestJournalLockWaitOutlastsShutdownWithinStartupWindow(t *testing.T) {
+	window := time.Duration(workerpod.StartupProbe.PeriodSeconds*workerpod.StartupProbe.FailureThreshold) * time.Second
+	require.Less(t, shutdownBudget(24*time.Hour), journal.LockWait)
+	require.Less(t, journal.LockWait, window)
 }
