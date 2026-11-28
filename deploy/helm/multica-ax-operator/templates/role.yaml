@@ -78,18 +78,18 @@ rules:
 - apiGroups:
   - multica-ax.dev
   resources:
-  - multicaaxbridges/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - multica-ax.dev
-  resources:
   - multicaaxbridges
   verbs:
   - get
   - list
   - update
   - watch
+- apiGroups:
+  - multica-ax.dev
+  resources:
+  - multicaaxbridges/finalizers
+  verbs:
+  - update
 - apiGroups:
   - multica-operator.dev
   resources:
