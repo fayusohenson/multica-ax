@@ -5,5 +5,5 @@ cd "${MISE_PROJECT_ROOT:-.}"
 
 mkdir -p bin
 CGO_ENABLED=0 go build -o "bin/${BIN}" \
-  -ldflags "-X ${MODULE}/internal/version.Version=$(git describe --tags --always) -X ${MODULE}/internal/version.Commit=$(git rev-parse --short HEAD)" \
+  -ldflags "-X ${MODULE}/internal/version.Version=$(git describe --tags --always 2>/dev/null || echo dev) -X ${MODULE}/internal/version.Commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)" \
   ./cmd/multica-ax

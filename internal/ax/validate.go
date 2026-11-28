@@ -47,11 +47,11 @@ func ValidateTaskSpec(t *v1alpha1.Task) error {
 // validateObjectMeta checks the name and, when set, the atespace (the server
 // defaults an empty one).
 func validateObjectMeta(meta *v1alpha1.ObjectMeta) error {
-	if err := ValidateTaskName(meta.GetName()); err != nil {
+	if err := ValidateName(meta.GetName()); err != nil {
 		return fmt.Errorf("metadata.name: invalid value %q: %w", meta.GetName(), err)
 	}
 	if atespace := meta.GetAtespace(); atespace != "" {
-		if err := ValidateTaskName(atespace); err != nil {
+		if err := ValidateName(atespace); err != nil {
 			return fmt.Errorf("metadata.atespace: invalid value %q: %w", atespace, err)
 		}
 	}

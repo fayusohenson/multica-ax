@@ -41,12 +41,3 @@ run = "actionlint"
 [tasks.integration]
 description = "Run the kind integration suite (requires a kind cluster)"
 run = "go test -race -tags=integration ./test/integration -count=1 -v"
-
-[tasks.image-opencode-mock-model]
-description = "Build the opencode-mock-model integration test image from the dev opencode image"
-depends = ["image-opencode"]
-run = "docker build -f images/opencode-mock-model/Dockerfile -t multica-ax-opencode-mock-model:dev ."
-
-[tasks.image-fixture]
-description = "Build the integration fixture image (multica-agent-server --harness fixture)"
-run = "docker build -f images/fixture/Dockerfile -t multica-ax-fixture:dev ."

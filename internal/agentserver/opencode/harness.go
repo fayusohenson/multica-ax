@@ -1,8 +1,8 @@
 // Package opencode is an agentserver.Harness for OpenCode. It runs one
 // `opencode serve` child on a loopback port and drives it over the OpenCode V2
-// HTTP API; the OpenCode session ID is the harness state. The run config
-// reaches the child through OPENCODE_CONFIG_CONTENT, which OpenCode layers
-// above the workdir's own opencode.json, so nothing is written there.
+// HTTP API; the OpenCode session ID is the harness state. The turn's run
+// config reaches the child through OPENCODE_CONFIG_CONTENT, which OpenCode
+// layers above the workdir's own opencode.json, so nothing is written there.
 package opencode
 
 import (
@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,47 +43,26 @@ const (
 
 // Harness runs OpenCode turns. It must not be copied after first use.
 type Harness struct {
-	// Binary is the opencode executable; empty means "opencode" on PATH.
-	Binary string
-	// Logger defaults to slog.Default().
-	Logger *slog.Logger
-
 	mu    sync.Mutex
 	child *child
-	// content is the OPENCODE_CONFIG_CONTENT the next child starts with.
-	content string
-	// thinkingLevel is the model variant new sessions get.
-	thinkingLevel string
-	// turns counts the turns running on child, which is restarted with new
-	// content only when none is.
+	// turns counts the turns running on child, which is restarted with a new
+	// config only when none is.
 	turns int
 	// hc, when set, replaces the child process (tests).
 	hc *http.Client
 }
 
-// Configure renders cfg over the OPENCODE_CONFIG_CONTENT the agent server
-// inherited (the task's model gateways); the child picks it up on its next
-// start. Settings replace top-level keys; "mcp" and "skills" are written last
-// so they always reflect cfg.
-// shortcut: one config for every workdir, since all sessions share /workspace; key it by workdir if that changes.
-func (h *Harness) Configure(_ context.Context, _ string, cfg agentapi.RunConfig) error {
-	content, err := renderConfig(cfg)
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.content, h.thinkingLevel = content, cfg.ThinkingLevel
-	h.mu.Unlock()
-	return nil
+// Check implements agentserver.Harness.
+func (*Harness) Check(cfg agentapi.RunConfig) error {
+	_, err := renderConfig(cfg, nil)
+	return err
 }
 
-func renderConfig(cfg agentapi.RunConfig) (string, error) {
+// renderConfig renders cfg as OPENCODE_CONFIG_CONTENT. Settings replace
+// top-level keys; "mcp", "skills" and the endpoint's provider entry are
+// written last so they always reflect cfg.
+func renderConfig(cfg agentapi.RunConfig, skillDirs []string) (string, error) {
 	current := map[string]json.RawMessage{}
-	if base := os.Getenv("OPENCODE_CONFIG_CONTENT"); base != "" {
-		if err := json.Unmarshal([]byte(base), &current); err != nil || current == nil {
-			return "", errors.New("opencode: inherited OPENCODE_CONFIG_CONTENT is not a JSON object")
-		}
-	}
 	// Nobody can answer a permission prompt or a question form in a headless
 	// turn, so both would stall it; the task itself is the sandbox. websearch
 	// asks for a provider in a form, then calls a third-party search API that
@@ -104,24 +84,26 @@ func renderConfig(cfg agentapi.RunConfig) (string, error) {
 		current["permission"] = permission
 	}
 
+	if cfg.Endpoint != nil {
+		provider, err := withEndpoint(current["provider"], cfg.Endpoint)
+		if err != nil {
+			return "", err
+		}
+		current["provider"] = provider
+	}
+
 	servers := make(map[string]mcpServer, len(cfg.MCPServers))
 	for name, server := range cfg.MCPServers {
 		switch server.Type {
-		case "remote":
+		case agentapi.MCPRemote:
 			servers[name] = mcpServer{Type: "remote", URL: server.URL, Headers: server.Headers}
-		case "local":
-			if len(server.Command) == 0 {
-				return "", fmt.Errorf("opencode: mcp server %q has no command", name)
-			}
+		case agentapi.MCPLocal:
 			servers[name] = mcpServer{Type: "local", Command: server.Command, Environment: server.Env}
-		default:
-			return "", fmt.Errorf("opencode: mcp server %q has unknown type %q", name, server.Type)
 		}
 	}
-	skills := cfg.SkillDirs
-	if skills == nil {
-		skills = []string{}
-	}
+	// A later skills entry wins a name collision in OpenCode.
+	skills := append([]string{}, skillDirs...)
+	slices.Reverse(skills)
 	for key, value := range map[string]any{"mcp": servers, "skills": skills} {
 		encoded, err := json.Marshal(value)
 		if err != nil {
@@ -135,6 +117,64 @@ func renderConfig(cfg agentapi.RunConfig) (string, error) {
 		return "", fmt.Errorf("opencode: encode config: %w", err)
 	}
 	return string(encoded), nil
+}
+
+// endpointPackages maps an endpoint type to its AI SDK package, which sends
+// apiKey in the type's agentapi.DefaultAuthHeader.
+var endpointPackages = map[string]string{
+	agentapi.EndpointAnthropic:       "@ai-sdk/anthropic",
+	agentapi.EndpointOpenAIResponses: "@ai-sdk/openai",
+	agentapi.EndpointOpenAIChat:      "@ai-sdk/openai-compatible",
+	agentapi.EndpointGoogle:          "@ai-sdk/google",
+}
+
+// withEndpoint sets provider.<e.Name>, keeping the other providers.
+func withEndpoint(providers json.RawMessage, e *agentapi.Endpoint) (json.RawMessage, error) {
+	npm, ok := endpointPackages[e.Type]
+	if !ok {
+		return nil, fmt.Errorf("opencode: endpoint %q has unknown type %q", e.Name, e.Type)
+	}
+	if caps, _ := agentapi.HarnessCapabilities(agentapi.HarnessOpenCode); !caps.AcceptsModelID(e.Model) {
+		return nil, fmt.Errorf("opencode: endpoint %q model %q must not contain '#', OpenCode's variant separator", e.Name, e.Model)
+	}
+	current := map[string]json.RawMessage{}
+	if len(providers) > 0 {
+		if err := json.Unmarshal(providers, &current); err != nil || current == nil {
+			return nil, errors.New("opencode: provider must be a JSON object")
+		}
+	}
+	baseURL := e.BaseURL
+	if e.Type == agentapi.EndpointAnthropic && !strings.HasSuffix(strings.TrimRight(baseURL, "/"), "/v1") {
+		// The SDK's base includes /v1; the endpoint's is ANTHROPIC_BASE_URL's.
+		baseURL = strings.TrimRight(baseURL, "/") + "/v1"
+	}
+	options := map[string]any{"baseURL": baseURL, "apiKey": agentapi.CredentialPlaceholder}
+	switch {
+	case strings.EqualFold(e.AuthHeader, agentapi.DefaultAuthHeader(e.Type)):
+	case e.Type == agentapi.EndpointAnthropic && strings.EqualFold(e.AuthHeader, "Authorization"):
+		// authToken replaces x-api-key with a bearer header.
+		delete(options, "apiKey")
+		options["authToken"] = agentapi.CredentialPlaceholder
+	default:
+		header, value := strings.ToLower(e.AuthHeader), agentapi.CredentialPlaceholder
+		if header == "authorization" {
+			header, value = "Authorization", "Bearer "+value
+		}
+		options["headers"] = map[string]string{header: value}
+		// Without a key OpenCode drops the SDK's own auth header.
+		delete(options, "apiKey")
+	}
+	block, err := json.Marshal(map[string]any{
+		"npm":     npm,
+		"name":    e.Name,
+		"options": options,
+		"models":  map[string]any{e.Model: map[string]any{}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("opencode: encode provider %s: %w", e.Name, err)
+	}
+	current[e.Name] = block
+	return json.Marshal(current)
 }
 
 // denyWebTools appends webfetch and websearch denies to an OpenCode permission
@@ -179,7 +219,11 @@ type mcpServer struct {
 
 // Run implements agentserver.Harness.
 func (h *Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi.Event)) (string, error) {
-	hc, release, err := h.client(ctx)
+	content, err := renderConfig(t.Config, t.SkillDirs)
+	if err != nil {
+		return t.State, err
+	}
+	hc, release, err := h.client(ctx, content, t.SkillsRevision)
 	if err != nil {
 		return t.State, err
 	}
@@ -223,32 +267,35 @@ func (h *Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentap
 }
 
 // session creates the turn's OpenCode session on the first turn and attaches
-// to it afterwards, starting over when OpenCode no longer has it.
+// to it afterwards on the turn's model, starting over when OpenCode lost it.
 func (h *Harness) session(ctx context.Context, hc *http.Client, t agentserver.Turn) (*session, error) {
+	model := cliModel(t.Config)
 	if t.State != "" {
 		sess, err := attach(ctx, hc, t.State)
-		if !errors.Is(err, errSessionGone) {
+		switch {
+		case err == nil && model != "":
+			return sess, sess.switchModel(ctx, model)
+		case !errors.Is(err, errSessionGone):
 			return sess, err
 		}
-		h.logger().Warn("opencode session is gone; starting a new one", "session", t.SessionID, "opencode_session", t.State)
+		slog.Warn("opencode session is gone; starting a new one", "session", t.SessionID, "opencode_session", t.State)
 	}
-	return createSession(ctx, hc, t.Workdir, h.model(t.Model), t.Agent)
+	return createSession(ctx, hc, t.Workdir, model, t.Agent)
 }
 
-// model appends the thinking level as OpenCode's #variant, which it only
-// reads off a model reference; an explicit variant wins.
-func (h *Harness) model(model string) string {
-	h.mu.Lock()
-	level := h.thinkingLevel
-	h.mu.Unlock()
-	switch {
-	case level == "" || strings.Contains(model, "#"):
-		return model
-	case model == "":
-		h.logger().Warn("opencode thinking level needs a model; ignoring it", "thinking_level", level)
-		return model
+// cliModel is "endpoint/model", the provider being keyed by endpoint name,
+// plus the thinking level as OpenCode's #variant, which it only reads off a
+// model reference.
+func cliModel(cfg agentapi.RunConfig) string {
+	e := cfg.Endpoint
+	if e == nil {
+		return ""
 	}
-	return model + "#" + level
+	model := e.Name + "/" + e.Model
+	if cfg.ThinkingLevel != "" {
+		model += "#" + cfg.ThinkingLevel
+	}
+	return model
 }
 
 // settle optionally aborts the session, then waits for it to go idle. Both
@@ -259,11 +306,11 @@ func (h *Harness) settle(ctx context.Context, sess *session, abort bool) {
 	defer cancel()
 	if abort {
 		if err := sess.abort(settleCtx); err != nil {
-			h.logger().Warn("abort opencode session", "opencode_session", sess.id, "error", err)
+			slog.Warn("abort opencode session", "opencode_session", sess.id, "error", err)
 		}
 	}
 	if err := sess.waitIdle(settleCtx); err != nil {
-		h.logger().Warn("wait for opencode to go idle", "opencode_session", sess.id, "error", err)
+		slog.Warn("wait for opencode to go idle", "opencode_session", sess.id, "error", err)
 	}
 }
 
@@ -279,47 +326,30 @@ func (h *Harness) Close() error {
 	return err
 }
 
-func (h *Harness) logger() *slog.Logger {
-	if h.Logger != nil {
-		return h.Logger
-	}
-	return slog.Default()
-}
-
-// client returns a client for a running OpenCode server and a func that ends
-// the caller's turn on it. It starts the child when there is none or the
-// previous one died, and restarts it between turns when the config changed.
-func (h *Harness) client(ctx context.Context) (*http.Client, func(), error) {
+// client returns a client for an OpenCode server running content and a func
+// that ends the caller's turn on it. It starts the child when there is none or
+// the previous one died, and restarts it between turns when content or the
+// skills changed, so no turn depends on OpenCode's file watcher.
+func (h *Harness) client(ctx context.Context, content, skills string) (*http.Client, func(), error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.hc != nil {
 		return h.hc, func() {}, nil
 	}
-	if h.content == "" {
-		// A turn without a prior Configure still gets the harness defaults.
-		content, err := renderConfig(agentapi.RunConfig{})
-		if err != nil {
-			return nil, nil, err
-		}
-		h.content = content
-	}
-	if h.child != nil && !h.child.exited() && h.child.content != h.content {
+	if h.child != nil && !h.child.exited() && (h.child.content != content || h.child.skills != skills) {
 		if h.turns > 0 {
 			// shortcut: a turn on another session keeps the old config until the child is idle; queue the restart if sessions ever run concurrently.
-			h.logger().Warn("opencode config changed while a turn is running; restarting later")
+			slog.Warn("opencode config changed while a turn is running; restarting later")
 		} else if err := h.child.stop(); err != nil {
-			h.logger().Warn("stop opencode server for a config change", "error", err)
+			slog.Warn("stop opencode server for a config change", "error", err)
 		}
 	}
 	if h.child == nil || h.child.exited() {
-		binary := h.Binary
-		if binary == "" {
-			binary = "opencode"
-		}
-		c, err := startChild(ctx, binary, h.content)
+		c, err := startChild(ctx, content)
 		if err != nil {
 			return nil, nil, err
 		}
+		c.skills = skills
 		h.child = c
 	}
 	h.turns++
@@ -338,16 +368,17 @@ type child struct {
 	done    chan struct{}
 	hc      *http.Client
 	content string // its OPENCODE_CONFIG_CONTENT
+	skills  string // the skills revision it loaded
 }
 
-func startChild(ctx context.Context, binary, content string) (*child, error) {
+func startChild(ctx context.Context, content string) (*child, error) {
 	port, err := freePort()
 	if err != nil {
 		return nil, fmt.Errorf("opencode: pick a port: %w", err)
 	}
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	password := rand.Text()
-	cmd := exec.Command(binary, "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
+	cmd := exec.Command("opencode", "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
 	cmd.Env = append(os.Environ(), "OPENCODE_SERVER_PASSWORD="+password, "OPENCODE_CONFIG_CONTENT="+content)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
@@ -360,7 +391,7 @@ func startChild(ctx context.Context, binary, content string) (*child, error) {
 	c := &child{cmd: cmd, done: make(chan struct{}), hc: loopbackClient(addr, password), content: content}
 	go func() {
 		_ = cmd.Wait()
-		_ = c.signal(syscall.SIGKILL)
+		_ = agentserver.SignalGroup(cmd.Process, syscall.SIGKILL)
 		close(c.done)
 	}()
 	if err := c.awaitReady(ctx); err != nil {
@@ -415,26 +446,17 @@ func (c *child) stop() error {
 	if c.exited() {
 		return nil
 	}
-	if err := c.signal(syscall.SIGTERM); err != nil {
+	if err := agentserver.SignalGroup(c.cmd.Process, syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
 	select {
 	case <-c.done:
 		return nil
 	case <-time.After(stopGrace):
-		_ = c.signal(syscall.SIGKILL)
+		_ = agentserver.SignalGroup(c.cmd.Process, syscall.SIGKILL)
 		<-c.done
 		return errors.New("opencode: server did not exit after SIGTERM; killed it")
 	}
-}
-
-// signal signals the child's whole process group; a gone group is not an
-// error.
-func (c *child) signal(sig syscall.Signal) error {
-	if err := syscall.Kill(-c.cmd.Process.Pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	return nil
 }
 
 // loopbackClient resolves path-only requests against addr and authenticates

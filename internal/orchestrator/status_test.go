@@ -11,16 +11,16 @@ import (
 
 	v1 "github.com/google/ax/pkg/apis/v1alpha1"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/ax"
+	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/journal"
-	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
 // Events blocks forever, so only the status poll can end the run.
 func stalledSession(h *harness) {
-	h.prov.sess.eventsCh = make(chan provider.Event)
+	h.prov.sess.eventsCh = make(chan agentapi.Event)
 }
 
 func streamingHarness(t *testing.T) (*harness, *Orchestrator, *recAX, journal.Run) {
@@ -92,7 +92,7 @@ func TestStreamLoop_DeletedTaskDeletesActor(t *testing.T) {
 
 	_, gerr := sub.Client.GetGateway(context.Background(), h.cfg.AX.Atespace, r.ActorName)
 	require.ErrorIs(t, gerr, ax.ErrNotFound, "the task's gateway is deleted with it")
-	want := kube.TaskTokenCredentialRef(h.cfg.Credentials.Namespace, r.ActorName)
+	want := config.TaskTokenCredentialRef(h.cfg.Credentials.Namespace, r.ActorName)
 	require.Equal(t, []secretDelete{{namespace: want.Namespace, name: want.Secret}}, h.creds.deleteSnapshot())
 
 	got, gerr := h.store.Run(context.Background(), r.ID)
@@ -139,8 +139,9 @@ func TestStreamLoop_TransientStatusErrorKeepsStreaming(t *testing.T) {
 }
 
 // An interrupted turn is a cancellation, never an error transcript; the
-// cancel is acknowledged only when Multica reports it too, and a task Multica
-// still reports running is failed so it does not hang.
+// cancel is acknowledged only when Multica reports it too, a task Multica
+// still reports running is failed so it does not hang, and an unknown status
+// tries both.
 func TestStreamLoop_InterruptedTurnCancels(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -151,12 +152,12 @@ func TestStreamLoop_InterruptedTurnCancels(t *testing.T) {
 	}{
 		{name: "server still running", wantFails: 1},
 		{name: "server reports cancelled", serverStatus: "cancelled", wantAcks: 1},
-		{name: "server status unknown", statusErr: errors.New("temporary network error")},
+		{name: "server status unknown", statusErr: errors.New("temporary network error"), wantAcks: 1, wantFails: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, orch, sub, r := streamingHarness(t)
 			h.prov.sess.eventsCh = nil
-			h.prov.sess.events = []provider.Event{{ID: "2", Kind: provider.EventError, Text: "user", Cancelled: true}}
+			h.prov.sess.events = []agentapi.Event{{ID: "2", Kind: agentapi.EventError, Text: "user", Cancelled: true}}
 			if tc.serverStatus != "" {
 				h.mc.setTaskStatus(tc.serverStatus)
 			}
@@ -194,7 +195,7 @@ func TestHandleTask_CancelDoesNotFailTask(t *testing.T) {
 	require.True(t, isRemoteTermination(err))
 
 	require.Empty(t, h.mc.failedSnapshot(), "a cancelled task is never reported as failed")
-	got, gerr := h.store.Run(context.Background(), task.RunID)
+	got, gerr := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, gerr)
 	require.Equal(t, statusCancelled, got.Status)
 	require.Len(t, h.mc.cancelAckSnapshot(), 1)
@@ -214,7 +215,7 @@ func TestClaimLoop_RemoteTerminationDoesNotFailTask(t *testing.T) {
 	require.NoError(t, orch.ClaimLoop(context.Background()))
 	require.Empty(t, h.mc.failedSnapshot(), "a remotely ended task is never reported as failed")
 
-	got, err := h.store.Run(context.Background(), task.RunID)
+	got, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusCancelled, got.Status)
 }

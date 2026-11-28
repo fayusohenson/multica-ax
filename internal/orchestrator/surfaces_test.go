@@ -10,9 +10,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
 type touchCountingStore struct {
@@ -40,9 +40,8 @@ func conflictError() error {
 
 func issueSurfaceTask(status string) multicaclient.Task {
 	return multicaclient.Task{
-		Kind:        "issue",
+		Kind:        multicaclient.KindIssue,
 		TaskID:      "task-1",
-		RunID:       "run-1",
 		WorkspaceID: "ws-1",
 		AgentID:     "agent-1",
 		RuntimeID:   "rt-test",
@@ -56,7 +55,6 @@ func autopilotTask() multicaclient.Task {
 	return multicaclient.Task{
 		Kind:           multicaclient.KindAutopilot,
 		TaskID:         "task-ap",
-		RunID:          "run-ap",
 		WorkspaceID:    "ws-1",
 		AgentID:        "agent-1",
 		RuntimeID:      "rt-test",
@@ -71,7 +69,6 @@ func docTask() multicaclient.Task {
 	return multicaclient.Task{
 		Kind:        multicaclient.KindDoc,
 		TaskID:      "task-doc",
-		RunID:       "run-doc",
 		WorkspaceID: "ws-1",
 		AgentID:     "agent-1",
 		RuntimeID:   "rt-test",
@@ -89,7 +86,7 @@ func TestHandleTask_AutopilotTouchesNoIssue(t *testing.T) {
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	task := autopilotTask()
-	h.prov.sess.eventScripts = [][]provider.Event{{turnEnd("1")}, {msg("2", "triaged"), turnEndText("3", "triaged")}}
+	h.prov.sess.eventScripts = [][]agentapi.Event{{msg("2", "triaged"), turnEndText("3", "triaged")}}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
@@ -97,25 +94,23 @@ func TestHandleTask_AutopilotTouchesNoIssue(t *testing.T) {
 	require.Empty(t, h.mc.statusSnapshot())
 	require.Zero(t, h.mc.postCommentAttempts())
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
-	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[1])
-	require.Contains(t, prompts[1], "Autopilot run ID: ar-1")
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
+	requireTaskTurn(t, prompts[0], "Autopilot run ID: ar-1")
 
 	completions := h.mc.completionSnapshot()
 	require.Len(t, completions, 1)
 	require.Equal(t, "triaged", completions[0].output)
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
-	require.Equal(t, journal.RunKind(journal.RunKindAutopilot), r.Kind)
+	require.Equal(t, multicaclient.KindAutopilot, r.Kind)
 }
 
 func squadTask() multicaclient.Task {
 	return multicaclient.Task{
-		Kind:            "squad",
+		Kind:            multicaclient.KindSquad,
 		TaskID:          "task-squad",
-		RunID:           "run-squad",
 		WorkspaceID:     "ws-1",
 		AgentID:         "agent-leader",
 		RuntimeID:       "rt-test",
@@ -128,9 +123,8 @@ func squadTask() multicaclient.Task {
 
 func chatTask() multicaclient.Task {
 	return multicaclient.Task{
-		Kind:          "chat",
+		Kind:          multicaclient.KindChat,
 		TaskID:        "task-chat",
-		RunID:         "run-chat",
 		WorkspaceID:   "ws-1",
 		AgentID:       "agent-1",
 		RuntimeID:     "rt-test",
@@ -200,13 +194,13 @@ func TestIssueTransitions(t *testing.T) {
 			h.mc.setStatusErr = tc.clientErr
 
 			task := issueSurfaceTask(tc.status)
-			r := &journal.Run{ID: "run-1", TaskID: "task-1", Kind: "issue", IssueRevision: tc.revision}
+			r := &journal.Run{ID: "run-1", Kind: multicaclient.KindIssue, IssueRevision: tc.revision}
 
 			var err error
 			if tc.start {
 				err = orch.onStart(context.Background(), r, task)
 			} else {
-				err = orch.onFinalize(context.Background(), r, task, "")
+				err = orch.finalizeIssue(context.Background(), r, task)
 			}
 			if tc.wantErr {
 				require.Error(t, err)
@@ -231,11 +225,11 @@ func TestChatRun_NoIssueTransitions(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := chatTask()
 
-	h.prov.sess.events = []provider.Event{msg("1", "hello back"), turnEndText("2", "hello back")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "hello back"), turnEndText("2", "hello back")}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
 
@@ -247,81 +241,6 @@ func TestChatRun_NoIssueTransitions(t *testing.T) {
 	require.Len(t, h.mc.completionSnapshot(), 1, "chat turns still report completion")
 }
 
-func TestParseLeaderTurn(t *testing.T) {
-	cases := []struct {
-		name           string
-		text           string
-		wantOutcome    string
-		wantReason     string
-		wantDelegation string
-		wantErrSubstr  string
-	}{
-		{
-			name:           "formatted action",
-			text:           "OUTCOME: action\nREASON: Bob owns the API\n[@Bob](mention://agent/bob) please fix the handler.",
-			wantOutcome:    "action",
-			wantReason:     "Bob owns the API",
-			wantDelegation: "[@Bob](mention://agent/bob) please fix the handler.",
-		},
-		{
-			name:           "case-insensitive labels and value",
-			text:           "outcome: ACTION\nreason: Bob owns the API\n[@Bob](mention://agent/bob) please fix the handler.",
-			wantOutcome:    "action",
-			wantReason:     "Bob owns the API",
-			wantDelegation: "[@Bob](mention://agent/bob) please fix the handler.",
-		},
-		{
-			name:           "bold labels and no_action drops the comment",
-			text:           "**OUTCOME:** no_action\n**REASON:** progress update only\nNothing to do.",
-			wantOutcome:    "no_action",
-			wantReason:     "progress update only",
-			wantDelegation: "",
-		},
-		{
-			name:           "later REASON line stays in the comment",
-			text:           "OUTCOME: action\nREASON: Bob owns the API\nDelegating now.\nREASON: this line must not win",
-			wantOutcome:    "action",
-			wantReason:     "Bob owns the API",
-			wantDelegation: "Delegating now.\nREASON: this line must not win",
-		},
-		{
-			name:           "missing OUTCOME treats the whole text as an action",
-			text:           "I delegated this to Bob.\n[@Bob](mention://agent/bob) take it.",
-			wantOutcome:    "action",
-			wantDelegation: "I delegated this to Bob.\n[@Bob](mention://agent/bob) take it.",
-		},
-		{
-			name:           "failed with reason",
-			text:           "OUTCOME: failed\nREASON: no eligible member\nNobody can take this.",
-			wantOutcome:    "failed",
-			wantReason:     "no eligible member",
-			wantDelegation: "Nobody can take this.",
-		},
-		{
-			name:          "action without a comment",
-			text:          "OUTCOME: action\nREASON: Bob owns the API",
-			wantOutcome:   "action",
-			wantReason:    "Bob owns the API",
-			wantErrSubstr: "delegation comment",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			eval, delegation, err := parseLeaderTurn(tc.text)
-			if tc.wantErrSubstr != "" {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.wantErrSubstr)
-			} else {
-				require.NoError(t, err)
-			}
-			require.Equal(t, tc.wantOutcome, eval.Outcome)
-			require.Equal(t, tc.wantReason, eval.Reason)
-			require.Equal(t, tc.wantDelegation, delegation)
-		})
-	}
-}
-
 func TestSquadLeader_BlockedDelegation(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
@@ -331,7 +250,7 @@ func TestSquadLeader_BlockedDelegation(t *testing.T) {
 	h.mc.postCommentOutcomes = []multicaclient.TriggerOutcome{{
 		TargetType: "agent", TargetID: "agent-bob", Status: "blocked", ReasonCode: "agent_paused",
 	}}
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "OUTCOME: action"),
 		msg("2", "REASON: handing off"),
 		msg("3", "[@Bob](mention://agent/agent-bob) please take this."),
@@ -344,7 +263,7 @@ func TestSquadLeader_BlockedDelegation(t *testing.T) {
 	require.Contains(t, err.Error(), "agent_paused")
 	require.Contains(t, err.Error(), "do not repeat the delegation")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 
@@ -366,14 +285,14 @@ func TestSquadLeader_BlockedDelegation(t *testing.T) {
 func TestSquadLeader_Delivers(t *testing.T) {
 	cases := []struct {
 		name        string
-		events      []provider.Event
+		events      []agentapi.Event
 		wantComment string
 		wantOutcome string
 		wantReason  string
 	}{
 		{
 			name: "action posts the delegation and records the evaluation",
-			events: []provider.Event{
+			events: []agentapi.Event{
 				msg("1", "OUTCOME: action"),
 				msg("2", "REASON: Bob owns the API"),
 				msg("3", "[@Bob](mention://agent/bob) please fix the handler."),
@@ -385,7 +304,7 @@ func TestSquadLeader_Delivers(t *testing.T) {
 		},
 		{
 			name: "no_action records the evaluation without a comment",
-			events: []provider.Event{
+			events: []agentapi.Event{
 				msg("1", "OUTCOME: no_action"),
 				msg("2", "REASON: progress update only"),
 				msg("3", "Nothing to do."),
@@ -396,7 +315,7 @@ func TestSquadLeader_Delivers(t *testing.T) {
 		},
 		{
 			name:        "a missing REASON gets the bridge default",
-			events:      []provider.Event{msg("1", "OUTCOME: no_action"), turnEndText("2", "OUTCOME: no_action")},
+			events:      []agentapi.Event{msg("1", "OUTCOME: no_action"), turnEndText("2", "OUTCOME: no_action")},
 			wantOutcome: "no_action",
 			wantReason:  "Recorded by the multica-ax bridge (no_action)",
 		},
@@ -410,7 +329,7 @@ func TestSquadLeader_Delivers(t *testing.T) {
 
 			require.NoError(t, orch.HandleTask(context.Background(), task))
 
-			r, err := h.store.Run(context.Background(), task.RunID)
+			r, err := h.store.Run(context.Background(), task.TaskID)
 			require.NoError(t, err)
 			require.Equal(t, statusDone, r.Status)
 
@@ -437,7 +356,7 @@ func TestSquadLeader_RequiresIssue(t *testing.T) {
 	task := squadTask()
 	task.IssueID = ""
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "OUTCOME: no_action"),
 		turnEndText("2", "OUTCOME: no_action"),
 	}
@@ -446,7 +365,7 @@ func TestSquadLeader_RequiresIssue(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "issue")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 	require.Empty(t, h.mc.completionSnapshot(), "completion is not reported after a surface failure")
@@ -458,14 +377,14 @@ func TestIssueRun_CompletesWithFinalText(t *testing.T) {
 	task := issueTask()
 	task.Repos = nil
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "the final answer"),
 		turnEndText("2", "the final answer"),
 	}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
 
@@ -484,7 +403,7 @@ func TestIssueRun_HydratesBeforeJournal(t *testing.T) {
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
 	require.Equal(t, 1, h.mc.hydrateCount())
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, "7", r.IssueRevision, "the hydrated revision is durable in the run")
 
@@ -505,7 +424,7 @@ func TestIssueRun_HydrateFailureFailsBeforeJournal(t *testing.T) {
 	err := orch.HandleTask(context.Background(), task)
 	require.Error(t, err)
 
-	_, err = h.store.Run(context.Background(), task.RunID)
+	_, err = h.store.Run(context.Background(), task.TaskID)
 	require.Error(t, err, "no run record is written when hydration fails")
 
 	require.Empty(t, h.mc.statusSnapshot())
@@ -522,7 +441,7 @@ func TestIssueRun_HydratedTodoMovesThroughStartAndReview(t *testing.T) {
 
 	h.mc.hydrateStatus = "todo"
 	h.mc.hydrateRevision = "7"
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "the streamed final answer"),
 		turnEndText("2", "the streamed final answer"),
 	}
@@ -540,7 +459,7 @@ func TestIssueRun_HydratedTodoMovesThroughStartAndReview(t *testing.T) {
 	require.Len(t, completions, 1)
 	require.Equal(t, "the streamed final answer", completions[0].output)
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
 	require.Equal(t, "7", r.IssueRevision)
@@ -566,7 +485,7 @@ func TestIssueRun_StartTransitionFailureStopsBeforeTurn(t *testing.T) {
 	require.Zero(t, h.prov.sess.promptCount(), "no turn is submitted after a start failure")
 	require.Zero(t, h.mc.completionAttempts(), "completion is never reported after a start failure")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 }
@@ -580,13 +499,13 @@ func TestFinalize_CompleteTaskFailureDoesNotMarkDone(t *testing.T) {
 		Multica:     h.mc,
 		AX:          sub,
 		Credentials: h.creds,
-		ProviderFor: func(string, string) (provider.Provider, error) { return h.prov, nil },
+		AgentFor:    func(string) (Agent, error) { return h.prov, nil },
 		Cfg:         h.cfg,
 	})
 	task := issueTask()
 	task.Repos = nil
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "the work is done"),
 		turnEndText("2", "the work is done"),
 	}
@@ -596,11 +515,11 @@ func TestFinalize_CompleteTaskFailureDoesNotMarkDone(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "complete task")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 	require.Equal(t, 1, h.mc.completionAttempts(), "completion is attempted exactly once")
-	require.Equal(t, 1, store.touchCount(), "only ensureTask's touch runs; finalize's done-path housekeeping must not")
+	require.Equal(t, 2, store.touchCount(), "ensureTask's touch and the failure teardown's; finalize's done path never ran")
 }
 
 func TestSquadLeader_CommentFailureFailsWithoutReplayOrEvaluation(t *testing.T) {
@@ -608,7 +527,7 @@ func TestSquadLeader_CommentFailureFailsWithoutReplayOrEvaluation(t *testing.T) 
 	orch := h.orchestrator(newRecAX())
 	task := squadTask()
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "OUTCOME: action"),
 		msg("2", "REASON: handing off"),
 		msg("3", "[@Bob](mention://agent/agent-bob) please take this."),
@@ -620,7 +539,7 @@ func TestSquadLeader_CommentFailureFailsWithoutReplayOrEvaluation(t *testing.T) 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "post squad delegation")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 
@@ -634,7 +553,7 @@ func TestSquadLeader_EvaluationFailureFailsWithoutComment(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := squadTask()
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "OUTCOME: no_action"),
 		msg("2", "REASON: progress update only"),
 		turnEndText("3", "OUTCOME: no_action\nREASON: progress update only"),
@@ -645,7 +564,7 @@ func TestSquadLeader_EvaluationFailureFailsWithoutComment(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "record squad evaluation")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 

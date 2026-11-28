@@ -4,7 +4,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -17,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,23 +25,27 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/agentserver"
 	"github.com/fayusohenson/multica-ax/internal/agentserver/claudecode"
 	"github.com/fayusohenson/multica-ax/internal/agentserver/codex"
-	"github.com/fayusohenson/multica-ax/internal/agentserver/fixture"
 	"github.com/fayusohenson/multica-ax/internal/agentserver/opencode"
+)
+
+// Task image layout, pinned by TestTaskImageLayout.
+const (
+	workspaceDir = "/workspace"
+	skillsDir    = "/opt/multica/skills"
 )
 
 // harnesses builds each supported harness from the state directory.
 var harnesses = map[string]func(stateDir, home string) agentserver.Harness{
-	"claude-code": func(stateDir, home string) agentserver.Harness {
+	agentapi.HarnessClaudeCode: func(stateDir, home string) agentserver.Harness {
 		return claudecode.Harness{
 			StateDir:  filepath.Join(stateDir, "claude-code"),
 			SkillsDir: filepath.Join(home, ".claude", "skills"),
 		}
 	},
-	"codex": func(stateDir, _ string) agentserver.Harness {
+	agentapi.HarnessCodex: func(stateDir, _ string) agentserver.Harness {
 		return codex.Harness{StateDir: filepath.Join(stateDir, "codex")}
 	},
-	"fixture":  func(stateDir, _ string) agentserver.Harness { return fixture.Harness{StateDir: stateDir} },
-	"opencode": func(string, string) agentserver.Harness { return &opencode.Harness{} },
+	agentapi.HarnessOpenCode: func(string, string) agentserver.Harness { return &opencode.Harness{} },
 }
 
 func main() {
@@ -65,8 +69,8 @@ func run(logger *slog.Logger) error {
 	password := takePassword()
 	home, _ := os.UserHomeDir()
 	names := slices.Sorted(maps.Keys(harnesses))
-	harnessName := flag.String("harness", os.Getenv("MULTICA_AGENT_HARNESS"), "agent harness: "+strings.Join(names, ", "))
-	addr := flag.String("listen", ":"+cmp.Or(os.Getenv("MULTICA_AGENT_SERVER_PORT"), "4096"), "listen address")
+	harnessName := flag.String("harness", os.Getenv(agentapi.HarnessEnv), "agent harness: "+strings.Join(names, ", "))
+	addr := flag.String("listen", ":"+strconv.Itoa(agentapi.Port), "listen address")
 	stateDir := flag.String("state-dir", filepath.Join(home, ".multica-agent-server"), "session state directory")
 	flag.Parse()
 
@@ -74,7 +78,12 @@ func run(logger *slog.Logger) error {
 	if !ok {
 		return fmt.Errorf("unknown harness %q (want one of %s)", *harnessName, strings.Join(names, ", "))
 	}
-	srv, err := agentserver.New(build(*stateDir, home), filepath.Join(*stateDir, "sessions"), password, logger)
+	srv, err := agentserver.New(build(*stateDir, home), agentserver.Config{
+		Root:        filepath.Join(*stateDir, "sessions"),
+		Workdir:     workspaceDir,
+		ImageSkills: skillsDir,
+		Password:    password,
+	}, logger)
 	if err != nil {
 		return err
 	}

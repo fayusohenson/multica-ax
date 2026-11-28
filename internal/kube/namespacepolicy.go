@@ -12,6 +12,8 @@ import (
 	"k8s.io/client-go/kubernetes"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"sigs.k8s.io/yaml"
+
+	"github.com/fayusohenson/multica-ax/internal/workerpod"
 )
 
 // The namespace policy is a single ConfigMap the k8s.io credential provider
@@ -19,8 +21,7 @@ import (
 // cmd/credential-provider/kubernetes-secrets/nsauthz.go, including the
 // secretSelector that `ax install` writes.
 const (
-	namespacePolicyNamespace = "ate-system"
-	namespacePolicyConfigMap = "k8s-credential-provider-namespace-policy"
+	namespacePolicyConfigMap = workerpod.NamespacePolicyConfigMap
 	namespacePolicyKey       = "namespace-policy.yaml"
 )
 
@@ -59,11 +60,8 @@ type k8sNamespacePolicy struct {
 }
 
 // NewK8sNamespacePolicy returns a NamespacePolicy backed by clientset for the
-// policy ConfigMap in namespace ("ate-system" when blank).
+// policy ConfigMap in namespace.
 func NewK8sNamespacePolicy(clientset kubernetes.Interface, namespace string) NamespacePolicy {
-	if strings.TrimSpace(namespace) == "" {
-		namespace = namespacePolicyNamespace
-	}
 	return &k8sNamespacePolicy{clientset: clientset, namespace: namespace}
 }
 
@@ -71,7 +69,6 @@ func (p *k8sNamespacePolicy) configMaps() typedcorev1.ConfigMapInterface {
 	return p.clientset.CoreV1().ConfigMaps(p.namespace)
 }
 
-// Allowed implements NamespacePolicy.
 func (p *k8sNamespacePolicy) Allowed(ctx context.Context, atespace string) ([]string, error) {
 	cm, err := p.configMaps().Get(ctx, namespacePolicyConfigMap, metav1.GetOptions{})
 	switch {
@@ -98,16 +95,15 @@ func (p *k8sNamespacePolicy) Allowed(ctx context.Context, atespace string) ([]st
 	return out, nil
 }
 
-// EnsureAllowed implements NamespacePolicy. The ConfigMap is shared by every
-// atespace, so concurrent setup runs race; a lost race is retried.
+// The ConfigMap is shared by every atespace, so concurrent setup runs race; a
+// lost race is retried.
 func (p *k8sNamespacePolicy) EnsureAllowed(ctx context.Context, atespace, namespace string) error {
 	return retryLostRace(ctx, "update namespace policy", func() (bool, error) {
 		return p.ensureAllowedOnce(ctx, atespace, namespace)
 	})
 }
 
-// ensureAllowedOnce performs one read-modify-write round, reporting
-// done=false when a concurrent writer won.
+// ensureAllowedOnce reports done=false when a concurrent writer won the round.
 func (p *k8sNamespacePolicy) ensureAllowedOnce(ctx context.Context, atespace, namespace string) (bool, error) {
 	grant := namespacePolicyEntry{Atespace: atespace, AllowedNamespaces: []string{namespace}}
 	cm, err := p.configMaps().Get(ctx, namespacePolicyConfigMap, metav1.GetOptions{})
@@ -173,7 +169,6 @@ func (p *k8sNamespacePolicy) update(ctx context.Context, cm *corev1.ConfigMap, d
 	return true, nil
 }
 
-// parseNamespacePolicy decodes the policy document; blank is an empty policy.
 // Decoding is strict because a misnamed key would decode to an empty document
 // whose write-back deletes every other atespace's grants.
 func parseNamespacePolicy(doc string) (namespacePolicyDocument, error) {

@@ -24,25 +24,21 @@ WORKER_CPU="${INTEGRATION_WORKER_CPU:-1}"
 WORKER_MEMORY="${INTEGRATION_WORKER_MEMORY:-2Gi}"
 # Not AX's default ax-system, so nothing can lean on a default endpoint.
 AX_NAMESPACE="${INTEGRATION_AX_NAMESPACE:-ax-it}"
-# Pinned commits: SUBSTRATE_REF (v1.0.0) must match go.ate.dev/substrate and
-# AX_REF github.com/google/ax in go.mod. A checkout at SUBSTRATE_SRC or AX_SRC
-# is used as is.
-SUBSTRATE_REF="${SUBSTRATE_REF:-b34fbee742906494b5eb4f1f36987176bf8770a4}"
+# SUBSTRATE_REF and AX_REF default to the go.mod versions of
+# go.ate.dev/substrate and github.com/google/ax (set below). A checkout at
+# SUBSTRATE_SRC or AX_SRC is used as is.
 SUBSTRATE_SRC="${SUBSTRATE_SRC:-${ROOT}/.state/src/substrate}"
 # A release tag installs the published Substrate images instead of building them.
 SUBSTRATE_IMAGE_TAG="${INTEGRATION_SUBSTRATE_IMAGE_TAG:-}"
 SUBSTRATE_IMAGE_REPO="${SUBSTRATE_IMAGE_REPO:-ghcr.io/agent-substrate/substrate}"
-AX_REF="${AX_REF:-775f5ad60ad86ee0bc68266b6b10ed745230ac4f}"
 AX_SRC="${AX_SRC:-${ROOT}/.state/src/ax}"
 AX_IMAGE_REPO="${AX_IMAGE_REPO:-localhost:${REGISTRY_PORT}/ax}"
 AX_CLI="${ROOT}/.state/bin/ax"
 KUBECONFIG_PATH="${INTEGRATION_KUBECONFIG:-${ROOT}/.state/.kubeconfig}"
 FIXTURE_IMAGE="${FIXTURE_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-fixture}:${FIXTURE_IMAGE_TAG:-it}"
 ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE:-ghcr.io/fayusohenson/multica-ax-actor-base:dev}"
-OPENCODE_ACTOR_IMAGE="${OPENCODE_ACTOR_IMAGE:-ghcr.io/fayusohenson/multica-ax-actor-opencode:dev}"
+TASK_IMAGE="${TASK_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-task}:${TASK_IMAGE_TAG:-it}"
 OPENCODE_MOCK_MODEL_IMAGE="${OPENCODE_MOCK_MODEL_REPO:-localhost:${REGISTRY_PORT}/multica-ax-opencode-mock-model}:${OPENCODE_MOCK_MODEL_TAG:-it}"
-CLAUDE_CODE_IMAGE="${CLAUDE_CODE_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-claude-code}:${CLAUDE_CODE_IMAGE_TAG:-it}"
-CODEX_IMAGE="${CODEX_IMAGE_REPO:-localhost:${REGISTRY_PORT}/multica-ax-actor-codex}:${CODEX_IMAGE_TAG:-it}"
 # Workers the operator renders run as multica-ax-<bridge>; add them here.
 INGRESS_SPIFFE_IDS="${INTEGRATION_INGRESS_SPIFFE_IDS:-spiffe://cluster.local/ns/${CREDENTIAL_NS}/sa/multica-ax,spiffe://cluster.local/ns/${AX_NAMESPACE}/sa/ax-server,spiffe://cluster.local/ns/ate-system/sa/atenet-client}"
 
@@ -72,17 +68,32 @@ docker info >/dev/null 2>&1 || die "Docker is not reachable; start Docker and re
 if [[ "${KIND_NODE_IMAGE}" =~ ^kindest/node:v1\.([0-9]+)\. ]] && ((BASH_REMATCH[1] < 37)); then
   die "KIND_NODE_IMAGE=${KIND_NODE_IMAGE} is too old; Kubernetes v1.37+ is required"
 fi
+# module_ref MODULE prints the git ref of MODULE's go.mod version: the tag, or
+# a pseudo-version's commit prefix.
+module_ref() {
+  local version
+  version="$(cd "${ROOT}" && go list -m -f '{{.Version}}' "$1")"
+  if [[ "${version}" =~ [.-][0-9]{14}-([0-9a-f]{12})$ ]]; then
+    echo "${BASH_REMATCH[1]}"
+  else
+    echo "${version%+incompatible}"
+  fi
+}
+SUBSTRATE_REF="${SUBSTRATE_REF:-$(module_ref go.ate.dev/substrate)}"
+AX_REF="${AX_REF:-$(module_ref github.com/google/ax)}"
 # checkout DIR URL REF clones URL at REF into DIR unless DIR exists, and
 # warns when an existing checkout is elsewhere.
 checkout() {
   if [[ ! -d "$1" ]]; then
     git clone --filter=blob:none --no-checkout "$2" "$1"
-    git -C "$1" fetch --depth 1 origin "$3"
+    # A commit no branch or tag reaches needs its full hash.
+    git -C "$1" rev-parse --verify --quiet "$3^{commit}" >/dev/null || git -C "$1" fetch --depth 1 origin "$3"
     git -C "$1" checkout "$3"
   fi
-  local head
+  local head want
   head="$(git -C "$1" rev-parse HEAD 2>/dev/null || true)"
-  if [[ -n "${head}" && "${head}" != "$3" ]]; then
+  want="$(git -C "$1" rev-parse --verify --quiet "$3^{commit}" || true)"
+  if [[ -n "${head}" && "${head}" != "${want}" ]]; then
     echo "warning: $1 is at ${head}, not the pinned $3" >&2
   fi
 }
@@ -147,6 +158,7 @@ echo "Creating namespaces and the credential-provider policy..."
 for ns in ate-system "${CREDENTIAL_NS}" "${WORKER_NS}"; do
   k create namespace "${ns}" --dry-run=client -o yaml | k apply -f - >/dev/null
 done
+# The namespace policy format below must match internal/kube/namespacepolicy.go.
 k apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: ConfigMap
@@ -256,36 +268,29 @@ echo "Installing AX in ${AX_NAMESPACE}..."
 
 INTEGRATION_KUBECONFIG="${KUBECONFIG_PATH}" "${ROOT}/.mise/tasks/kind-multica"
 
+export MISE_PROJECT_ROOT="${ROOT}" ACTOR_BASE_IMAGE TASK_IMAGE FIXTURE_IMAGE OPENCODE_MOCK_MODEL_IMAGE
+
 echo "Building the fixture image..."
-docker build -f "${ROOT}/images/fixture/Dockerfile" -t "${FIXTURE_IMAGE}" "${ROOT}"
+"${ROOT}/.mise/tasks/image-fixture"
 fixture_ref="$(push_digest "${FIXTURE_IMAGE}")"
 echo "${fixture_ref}" >"${ROOT}/.state/.fixture-agent-image"
 
-echo "Building the actor images and the opencode-mock-model image..."
-docker build -t "${ACTOR_BASE_IMAGE}" "${ROOT}/images/base" >/dev/null
-docker build -f "${ROOT}/images/opencode/Dockerfile" --build-arg ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE}" \
-  -t "${OPENCODE_ACTOR_IMAGE}" "${ROOT}" >/dev/null
-docker build -f "${ROOT}/images/opencode-mock-model/Dockerfile" --build-arg ACTOR_IMAGE="${OPENCODE_ACTOR_IMAGE}" \
-  -t "${OPENCODE_MOCK_MODEL_IMAGE}" "${ROOT}" >/dev/null
+echo "Building the task image and the opencode-mock-model image..."
+"${ROOT}/.mise/tasks/image-base" >/dev/null
+"${ROOT}/.mise/tasks/image-task" >/dev/null
+task_ref="$(push_digest "${TASK_IMAGE}")"
+echo "${task_ref}" >"${ROOT}/.state/.task-image"
+"${ROOT}/.mise/tasks/image-opencode-mock-model" >/dev/null
 opencode_mock_model_ref="$(push_digest "${OPENCODE_MOCK_MODEL_IMAGE}")"
 echo "${opencode_mock_model_ref}" >"${ROOT}/.state/.opencode-mock-model-image"
-docker build -f "${ROOT}/images/claude-code/Dockerfile" --build-arg ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE}" \
-  -t "${CLAUDE_CODE_IMAGE}" "${ROOT}" >/dev/null
-claude_code_ref="$(push_digest "${CLAUDE_CODE_IMAGE}")"
-echo "${claude_code_ref}" >"${ROOT}/.state/.claude-code-image"
-docker build -f "${ROOT}/images/codex/Dockerfile" --build-arg ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE}" \
-  -t "${CODEX_IMAGE}" "${ROOT}" >/dev/null
-codex_ref="$(push_digest "${CODEX_IMAGE}")"
-echo "${codex_ref}" >"${ROOT}/.state/.codex-image"
 
 cat <<EOF
 
 kind cluster ready: ${CTX}
 kubeconfig:          ${KUBECONFIG_PATH}
 fixture image:       ${fixture_ref}
+task image:          ${task_ref}
 opencode-mock-model image: ${opencode_mock_model_ref}
-claude-code image:   ${claude_code_ref}
-codex image:         ${codex_ref}
 multica backend:     $(cat "${ROOT}/.state/.multica-backend" 2>/dev/null || echo "not installed")
 
 Run the suite with:

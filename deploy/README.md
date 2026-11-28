@@ -32,13 +32,14 @@ Secret and ConfigMap. Its names match a release named `multica-ax`.
 | `image.digest` | `""` | Renders `repository@digest`. Use it in production. |
 | `image.pullPolicy` | `""` | Empty: `IfNotPresent` for a digest, `Always` for a tag. |
 | `replicaCount` | `1` | Values above 1 fail to render: one bridge per journal. |
-| `journal.backend` | `sqlite` | `postgres` renders no PVC. Keep `journal.path` in its own directory. |
+| `journal.backend` | `sqlite` | SQLite is `/var/lib/multica-ax/journal/journal.db` on the PVC; `postgres` renders no PVC. |
 | `credentials.namespace` | release namespace | A different namespace gets its own Secret Role. |
 | `credentials.providerNamespace` | `ate-system` | Must match the credential provider's install namespace. |
 | `routerTLS.enabled` | `true` | `false` drops the projected certificate and the `ATENET_ROUTER_*` env. |
 | `networkPolicy.enabled` | `false` | Allows ingress to port 8085 only, from `networkPolicy.fromLabels` pods. |
 
-Profiles live under `config.provider_profiles`; every option is in
+Model endpoints and profiles live under `config.model_endpoints` and
+`config.provider_profiles`; every option is in
 [`docs/configuration.md`](../docs/configuration.md#profiles).
 
 Changing `config.*` rolls the pods (`checksum/config`). With
@@ -49,11 +50,10 @@ key names only. After rotating a Secret value, run
 ### Runtime user
 
 The bridge image is distroless nonroot (UID/GID 65532), and the chart sets
-`runAsNonRoot`, `fsGroup` 65532 and `RuntimeDefault` seccomp. For SQLite, an
-init container (`journal-ownership`) chowns the journal volume. The journal
-directory must be owned by the bridge (it is chmodded to `0700`), and
-`fsGroup` sets only the group. The root filesystem is read-only, with an
-`emptyDir` at `/tmp`.
+`runAsNonRoot`, `fsGroup` 65532 and `RuntimeDefault` seccomp. `fsGroup` makes
+the journal volume writable, and the bridge creates its own `0700` `journal/`
+directory in it, so the volume's driver must support `fsGroup`. The root
+filesystem is read-only, with an `emptyDir` at `/tmp`.
 
 ### Router TLS
 

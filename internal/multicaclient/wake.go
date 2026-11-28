@@ -53,9 +53,6 @@ func newWakeDialer() *websocket.Dialer {
 }
 
 func (c *client) WakeLoop(ctx context.Context, hooks WakeHooks) error {
-	if len(c.runtimes) == 0 {
-		return errors.New("multica: not registered")
-	}
 	backoff, lost, unsupported := wakeBackoff, false, false
 	for {
 		connected, err := c.listenWake(ctx, hooks)
@@ -165,11 +162,8 @@ func (c *client) dialWake(ctx context.Context) (*websocket.Conn, error) {
 	}
 	u.RawQuery = url.Values{"runtime_ids": {strings.Join(c.runtimeIDs(), ",")}}.Encode()
 	h := http.Header{}
-	h.Set("Authorization", "Bearer "+c.token)
+	c.setAuth(h, c.token)
 	h.Set("X-Client-Capabilities", clientCapabilities)
-	if c.wsID != "" {
-		h.Set("X-Workspace-ID", c.wsID)
-	}
 	conn, resp, err := c.wsDialer.DialContext(ctx, u.String(), h)
 	if resp != nil {
 		drainClose(resp.Body)

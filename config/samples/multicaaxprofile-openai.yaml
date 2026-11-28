@@ -1,13 +1,22 @@
-# An OpenAI-compatible gateway with a custom auth header and a raw egress rule.
+# OpenCode and Codex on OpenAI and a self-hosted gateway, with a raw egress
+# rule. Codex only runs on the OpenAIResponses endpoint.
 apiVersion: multica-ax.dev/v1alpha1
 kind: MulticaAXProfile
 metadata:
   name: openai-gateway
   namespace: multica-system
 spec:
-  model: openai/gpt-5.2
-  modelProvider: gw.internal.example
-  modelAuthHeader: X-Gateway-Key
+  bridgeRef:
+    name: workspace-ws-demo-1
+  modelEndpoints:
+    - name: openai
+    - name: gateway
+  harnesses:
+    - OpenCode
+    - Codex
+  defaultModel: gateway/llama-4-maverick
+  defaultModels:
+    Codex: openai/gpt-5.2
   networkProfile: Locked
   gitCredentials:
     - host: github.com
@@ -19,7 +28,8 @@ spec:
       secretRef:
         name: internal-forge-pat
   agentConfig:
-    theme: dark
+    openCode:
+      theme: dark
   extraGatewayRules:
     - https:
         hostnames:

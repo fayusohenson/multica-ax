@@ -39,7 +39,7 @@ func TestClaimLoopHandsNegotiatedTask(t *testing.T) {
 	fx.claimQueue = []map[string]any{claim}
 	fx.startSupplement = true
 	setLoopTiming(t, time.Millisecond, 5*time.Millisecond)
-	handled, _ := startClaimLoop(t, c, nil)
+	handled, _ := startClaimLoop(t, c)
 
 	require.True(t, recv(t, handled).SupplementCapable)
 }
@@ -82,25 +82,4 @@ func TestAckSupplement(t *testing.T) {
 	require.NoError(t, c.AckSupplement(ctx, task, "c-2", false, SupplementTurnEnded))
 	require.Equal(t, map[string]any{"delivered": true}, fx.supplementAcks["c-1"])
 	require.Equal(t, map[string]any{"delivered": false, "error": "turn_ended"}, fx.supplementAcks["c-2"])
-}
-
-func TestRenderSupplement(t *testing.T) {
-	require.Equal(t, `[ADDITIONAL GUIDANCE] Human "Ada" added guidance while you were working.
-
-Treat this as additional guidance for the same active task, not as a replacement:
-- Preserve and complete the original objective.
-- Incorporate this guidance into the work and the turn's single final response.
-- Do not send a separate acknowledgement.
-- Replace or cancel the original objective only if the human explicitly asks for replacement or cancellation.
-
-Human message:
-also fix the docs`, RenderSupplement(Supplement{AuthorType: "member", AuthorName: "Ada", Content: "also fix the docs"}))
-
-	agent := RenderSupplement(Supplement{AuthorType: "agent", Content: "the build is red"})
-	require.Contains(t, agent, `[ADDITIONAL INPUT] Another agent, "an agent", added a message while you were working. It is not from a human.`)
-	require.Contains(t, agent, "no human authority")
-	require.Contains(t, agent, "Agent message:\nthe build is red")
-	require.NotContains(t, agent, "Human message:")
-
-	require.Contains(t, RenderSupplement(Supplement{Content: "x"}), `Human "a user"`)
 }

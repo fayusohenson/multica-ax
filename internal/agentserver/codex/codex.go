@@ -6,15 +6,13 @@
 // provider and the bridge's MCP servers), the user-level skills directory and
 // the session rollouts that resume reads, so no user config leaks in. The
 // event mapping follows codex-rs/exec/src/exec_events.rs and
-// event_processor_with_jsonl_output.rs at the release images/codex/Dockerfile
+// event_processor_with_jsonl_output.rs at the release images/task/Dockerfile
 // pins.
 package codex
 
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,9 +30,10 @@ import (
 )
 
 const (
-	// defaultBaseURL is used when OPENAI_BASE_URL is unset.
-	defaultBaseURL = "https://api.openai.com/v1"
-	configFile     = "config.toml"
+	configFile = "config.toml"
+	// apiKeyEnv is the provider's env_key; the egress gateway replaces the
+	// placeholder it carries.
+	apiKeyEnv = "CODEX_API_KEY"
 )
 
 // mcpServerName is the pattern Codex enforces on MCP server names
@@ -43,41 +42,61 @@ var mcpServerName = regexp.MustCompile(`^[a-zA-Z0-9_:@/.-]+$`)
 
 // Harness runs Codex turns.
 type Harness struct {
-	// Binary is the codex executable; empty means "codex" on PATH.
-	Binary string
 	// StateDir holds one CODEX_HOME per workdir.
 	StateDir string
 }
 
 func (h Harness) codexHome(workdir string) string {
-	sum := sha256.Sum256([]byte(workdir))
-	return filepath.Join(h.StateDir, hex.EncodeToString(sum[:8]))
+	return cli.WorkdirStateDir(h.StateDir, workdir)
 }
 
-// Configure implements agentserver.Harness. cfg.Settings is ignored: the
-// bridge rejects agent_config for codex profiles.
-func (h Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunConfig) error {
+// Check implements agentserver.Harness.
+func (Harness) Check(cfg agentapi.RunConfig) error {
+	if caps, _ := agentapi.HarnessCapabilities(agentapi.HarnessCodex); !caps.AgentConfig && len(cfg.Settings) > 0 {
+		return errors.New("codex: agent_config is not supported")
+	}
+	_, err := render(cfg)
+	return err
+}
+
+func render(cfg agentapi.RunConfig) (string, error) {
+	base, err := providerBaseURL(cfg.Endpoint)
+	if err != nil {
+		return "", err
+	}
+	return configTOML(base, cfg)
+}
+
+func (h Harness) configure(workdir string, cfg agentapi.RunConfig, skillDirs []string) (string, error) {
 	if h.StateDir == "" {
-		return errors.New("codex: StateDir is required")
+		return "", errors.New("codex: StateDir is required")
+	}
+	config, err := render(cfg)
+	if err != nil {
+		return "", err
 	}
 	home := h.codexHome(workdir)
 	if err := os.MkdirAll(home, 0o700); err != nil {
-		return err
-	}
-	config, err := configTOML(baseURL(), cfg)
-	if err != nil {
-		return err
+		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(home, configFile), []byte(config), 0o600); err != nil {
-		return err
+		return "", err
 	}
 	// $CODEX_HOME/skills is still scanned as a user skill root (and its
 	// symlinks followed); Codex keeps its own .system directory there.
-	return cli.LinkSkills(filepath.Join(home, "skills"), cfg.SkillDirs)
+	return home, cli.LinkSkills(filepath.Join(home, "skills"), skillDirs)
 }
 
-func baseURL() string {
-	return cmp.Or(os.Getenv("OPENAI_BASE_URL"), defaultBaseURL)
+// providerBaseURL requires an endpoint Codex can call with a bearer
+// CODEX_API_KEY; without one Codex would fall back to its built-in provider.
+func providerBaseURL(e *agentapi.Endpoint) (string, error) {
+	if e == nil {
+		return "", errors.New("codex: the run config names no model endpoint")
+	}
+	if caps, _ := agentapi.HarnessCapabilities(agentapi.HarnessCodex); !caps.Accepts(e.Type, e.AuthHeader) {
+		return "", fmt.Errorf("codex: endpoint %q is %s with auth_header %s; Codex needs %s", e.Name, e.Type, e.AuthHeader, caps.Requirement())
+	}
+	return e.BaseURL, nil
 }
 
 // configTOML renders a harness-owned model provider (codex-rs/model-provider-info/src/lib.rs)
@@ -107,13 +126,13 @@ func configTOML(baseURL string, cfg agentapi.RunConfig) (string, error) {
 [model_providers.multica]
 name = "multica"
 base_url = %s
-env_key = "CODEX_API_KEY"
+env_key = %s
 wire_api = "responses"
 supports_websockets = false
 request_max_retries = 3
 stream_max_retries = 3
 stream_idle_timeout_ms = 300000
-`, tomlString(baseURL))
+`, tomlString(baseURL), tomlString(apiKeyEnv))
 	for _, name := range slices.Sorted(maps.Keys(servers)) {
 		server := servers[name]
 		if !mcpServerName.MatchString(name) {
@@ -121,7 +140,7 @@ stream_idle_timeout_ms = 300000
 		}
 		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", tomlString(name))
 		switch server.Type {
-		case "remote":
+		case agentapi.MCPRemote:
 			if server.URL == "" {
 				return "", fmt.Errorf("mcp server %q has no url", name)
 			}
@@ -129,10 +148,7 @@ stream_idle_timeout_ms = 300000
 			if len(server.Headers) > 0 {
 				fmt.Fprintf(&b, "http_headers = %s\n", tomlTable(server.Headers))
 			}
-		case "local":
-			if len(server.Command) == 0 {
-				return "", fmt.Errorf("mcp server %q has no command", name)
-			}
+		case agentapi.MCPLocal:
 			fmt.Fprintf(&b, "command = %s\n", tomlString(server.Command[0]))
 			args := make([]string, 0, len(server.Command)-1)
 			for _, arg := range server.Command[1:] {
@@ -142,8 +158,6 @@ stream_idle_timeout_ms = 300000
 			if len(server.Env) > 0 {
 				fmt.Fprintf(&b, "env = %s\n", tomlTable(server.Env))
 			}
-		default:
-			return "", fmt.Errorf("mcp server %q has unknown type %q", name, server.Type)
 		}
 		// The bridge already approved these servers; without this, tools
 		// that lack read-only annotations are denied under approval "never".
@@ -181,14 +195,12 @@ func tomlString(s string) string {
 
 // Run implements agentserver.Harness.
 func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi.Event)) (string, error) {
-	home := h.codexHome(t.Workdir)
-	// Codex refuses a CODEX_HOME that does not exist; without a config.toml
-	// it would also fall back to the built-in provider.
-	if err := ensureConfig(home); err != nil {
+	home, err := h.configure(t.Workdir, t.Config, t.SkillDirs)
+	if err != nil {
 		return t.State, err
 	}
 	return cli.RunResumable(ctx, t.State, emit, threadGone, func(state string, emit func(agentapi.Event)) (string, error) {
-		return h.run(ctx, t, home, state, emit)
+		return runCLI(ctx, t, home, state, emit)
 	})
 }
 
@@ -198,35 +210,26 @@ func threadGone(err error) bool {
 	return strings.Contains(err.Error(), "thread/resume")
 }
 
-func (h Harness) run(ctx context.Context, t agentserver.Turn, home, state string, emit func(agentapi.Event)) (string, error) {
+func runCLI(ctx context.Context, t agentserver.Turn, home, state string, emit func(agentapi.Event)) (string, error) {
 	// The AX task is the sandbox, so Codex's own sandbox and approvals are
 	// off; that also skips the trusted-directory check.
 	args := []string{"exec", "--json", "--color", "never", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "-C", t.Workdir}
-	if t.Model != "" {
-		args = append(args, "-m", t.Model)
+	var model string
+	if e := t.Config.Endpoint; e != nil {
+		model = e.Model
+		args = append(args, "-m", model)
 	}
 	if state != "" {
 		args = append(args, "resume", state)
 	}
 	args = append(args, "-")
 
-	binary := h.Binary
-	if binary == "" {
-		binary = "codex"
-	}
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd := exec.CommandContext(ctx, "codex", args...)
 	cmd.Dir = t.Workdir
-	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
-	// The provider reads CODEX_API_KEY; OPENAI_API_KEY is what other tools
-	// and images set.
-	if os.Getenv("CODEX_API_KEY") == "" {
-		if key := os.Getenv("OPENAI_API_KEY"); key != "" {
-			cmd.Env = append(cmd.Env, "CODEX_API_KEY="+key)
-		}
-	}
+	cmd.Env = append(os.Environ(), "CODEX_HOME="+home, apiKeyEnv+"="+agentapi.CredentialPlaceholder)
 	cmd.Stdin = strings.NewReader(t.Prompt)
 
-	p := parser{state: state, model: t.Model, emit: emit, started: map[string]bool{}}
+	p := parser{state: state, model: model, emit: emit, started: map[string]bool{}}
 	err := cli.Run(ctx, cmd, p.line)
 	switch {
 	case ctx.Err() != nil:
@@ -242,23 +245,6 @@ func (h Harness) run(ctx context.Context, t agentserver.Turn, home, state string
 	default:
 		return p.state, errors.New("codex exited without completing the turn")
 	}
-}
-
-// ensureConfig writes a config.toml without MCP servers when Configure has not
-// run for this workdir yet.
-func ensureConfig(home string) error {
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		return err
-	}
-	path := filepath.Join(home, configFile)
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	config, err := configTOML(baseURL(), agentapi.RunConfig{})
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(config), 0o600)
 }
 
 // parser maps `codex exec --json` lines onto agentapi events.
@@ -421,7 +407,7 @@ func toolInput(it item) (name string, input json.RawMessage, text string, ok boo
 		if len(input) == 0 || string(input) == "null" {
 			input = json.RawMessage("{}")
 		}
-		return "mcp:" + it.Server + "/" + it.Tool, input, cli.CompactJSON(input), true
+		return "mcp:" + it.Server + "/" + it.Tool, input, agentserver.CompactJSON(input), true
 	case "file_change":
 		input, _ = json.Marshal(map[string]any{"changes": it.Changes})
 		return "apply_patch", input, changeSummary(it), true
@@ -458,7 +444,7 @@ func resultText(it item) string {
 			}
 		}
 		if b.Len() == 0 && len(it.Result.StructuredContent) > 0 && string(it.Result.StructuredContent) != "null" {
-			return cli.CompactJSON(it.Result.StructuredContent)
+			return agentserver.CompactJSON(it.Result.StructuredContent)
 		}
 		return b.String()
 	case "file_change":

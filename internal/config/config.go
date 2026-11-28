@@ -1,5 +1,4 @@
-// Package config loads and validates the bridge configuration from
-// environment variables and a strict JSON config file.
+// Package config loads and validates the bridge configuration.
 package config
 
 import (
@@ -12,56 +11,59 @@ import (
 	"maps"
 	"net"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/egress"
+	"github.com/fayusohenson/multica-ax/internal/loopback"
+	"github.com/fayusohenson/multica-ax/internal/workerpod"
 )
 
 // Profile describes a Multica agent profile.
 type Profile struct {
-	// Harness selects the agent CLI: "opencode" (default), "claude-code" or
-	// "codex".
-	Harness string `json:"harness,omitempty"`
+	// DisplayName titles the profile's Multica host; default the profile name.
+	DisplayName string `json:"display_name,omitempty"`
 	// TaskImage overrides ax.task_image for this profile's tasks; it must
-	// carry the harness's agent server.
-	TaskImage     string   `json:"task_image,omitempty"`
-	Model         string   `json:"model"`          // required; "provider/id" or a bare model id
-	Agents        []string `json:"agents"`         // opencode agent names
-	GitHosts      []string `json:"git_hosts"`      // default ["github.com","api.github.com"]
-	ModelProvider string   `json:"model_provider"` // family name ("anthropic") or a custom hostname
+	// carry the agent servers of the profile's harnesses.
+	TaskImage      string   `json:"task_image,omitempty"`
+	ModelEndpoints []string `json:"model_endpoints"`
+	// Harnesses allowlists runtimes to register; empty means every compatible harness.
+	Harnesses []string `json:"harnesses,omitempty"`
+	// DefaultModel ("endpoint/model") applies to each harness that may use its
+	// endpoint; DefaultModels overrides it per harness.
+	DefaultModel  string            `json:"default_model,omitempty"`
+	DefaultModels map[string]string `json:"default_models,omitempty"`
+	Agents        []string          `json:"agents"`    // opencode agent names
+	GitHosts      []string          `json:"git_hosts"` // default ["github.com","api.github.com"]
 
 	// GitAuth overrides the credential of git hosts, keyed by a GitHosts
 	// entry: the header and prefix (default "Authorization: Basic ") and the
 	// Secret (default multica-<profile>-git-<host>, key "token").
 	GitAuth map[string]HostAuth `json:"git_auth,omitempty"`
 
-	// ModelAuthHeader and ModelAuthPrefix override the provider's default
-	// egress credential header and prefix.
-	ModelAuthHeader string `json:"model_auth_header,omitempty"`
-	ModelAuthPrefix string `json:"model_auth_prefix,omitempty"`
-
 	// MCPHosts allowlists hosts agent-configured remote MCP servers may reach.
 	MCPHosts []string `json:"mcp_hosts,omitempty"`
 	// MCPLocal allows agent-configured local (command) MCP servers.
 	MCPLocal bool `json:"mcp_local,omitempty"`
-	// MCPServers are operator-owned remote MCP servers; their hosts are
-	// implicitly allowlisted, and they win name collisions with agent servers.
+	// MCPServers' hosts are implicitly allowlisted, and they win name
+	// collisions with agent-configured servers.
 	MCPServers map[string]MCPServer `json:"mcp_servers,omitempty"`
-	// MCPAuth declares gateway-injected credentials, keyed by MCP host.
+	// MCPAuth is keyed by MCP host.
 	MCPAuth map[string]HostAuth `json:"mcp_auth,omitempty"`
-	// MCPShareModelHost lets MCP traffic to the model host ride the model rule.
+	// MCPShareModelHost lets MCP traffic to a model endpoint's host ride its rule.
 	MCPShareModelHost bool `json:"mcp_share_model_host,omitempty"`
 
-	// AgentConfig is a harness-native config fragment applied every run:
-	// merged into opencode.json for OpenCode, passed as --settings for Claude
-	// Code. Hygiene only, not a security boundary.
-	AgentConfig json.RawMessage `json:"agent_config,omitempty"`
+	// AgentConfig is a harness-native config fragment per harness, applied
+	// every run. Hygiene only, not a security boundary.
+	AgentConfig map[string]json.RawMessage `json:"agent_config,omitempty"`
 
 	// WebTools is "builtin" (default) or "off", which turns off the
 	// harness's own URL-fetch and web-search tools, e.g. in favour of MCP ones.
@@ -71,31 +73,34 @@ type Profile struct {
 	// `ax ssh` access can open a shell in the sandbox.
 	Debug bool `json:"debug,omitempty"`
 
-	// RuntimeName is the Multica display name of the profile's runtime;
-	// empty means "<harness label> (AX, <profile>)".
-	RuntimeName string `json:"runtime_name,omitempty"`
-
 	// NetworkProfile selects the pass-through egress preset: "developer"
 	// (default) or "locked".
-	NetworkProfile string `json:"network_profile,omitempty"`
-	// AllowedHosts adds pass-through hosts on top of the preset.
-	AllowedHosts []string `json:"allowed_hosts,omitempty"`
-	// BlockedHosts removes hosts from the preset and from AllowedHosts.
+	NetworkProfile string   `json:"network_profile,omitempty"`
+	AllowedHosts   []string `json:"allowed_hosts,omitempty"`
+	// BlockedHosts also removes hosts from AllowedHosts.
 	BlockedHosts []string `json:"blocked_hosts,omitempty"`
 
 	// ExtraGatewayRules are raw ateapi.v1.EgressRule JSON objects appended to
 	// the derived rules. They may not touch a host with a credentialed rule.
-	ExtraGatewayRules []json.RawMessage `json:"extra_gateway_rules,omitempty"`
-	// ExtraRules is the parsed form of ExtraGatewayRules, populated by Load.
-	ExtraRules []*ateapipb.EgressRule `json:"-"`
+	ExtraGatewayRules []json.RawMessage      `json:"extra_gateway_rules,omitempty"`
+	ExtraRules        []*ateapipb.EgressRule `json:"-"`
 }
 
-// Agent harnesses.
-const (
-	HarnessOpenCode   = "opencode"
-	HarnessClaudeCode = "claude-code"
-	HarnessCodex      = "codex"
-)
+// TaskShape is p without the settings each run applies itself, so changing
+// them keeps a created task: web tools, default models, model endpoints (their
+// hosts reach the task as gateway rules), the harness allowlist and other
+// harnesses' agent_config.
+func (p Profile) TaskShape(harness string) Profile {
+	p.WebTools = ""
+	p.DefaultModel, p.DefaultModels = "", nil
+	p.ModelEndpoints, p.Harnesses = nil, nil
+	if fragment, ok := p.AgentConfig[harness]; ok {
+		p.AgentConfig = map[string]json.RawMessage{harness: fragment}
+	} else {
+		p.AgentConfig = nil
+	}
+	return p
+}
 
 // Network profile presets.
 const (
@@ -113,133 +118,187 @@ const (
 const DefaultBridgeName = "Multica AX"
 
 // DefaultJournalPath is the sqlite journal when journal.path is unset.
-const DefaultJournalPath = "/var/lib/multica-ax/journal.db"
+const DefaultJournalPath = workerpod.JournalPath
 
-// MCPServer is one operator-owned remote MCP server (https only).
+// MCPServer is an operator-owned remote MCP server (https only).
 type MCPServer struct {
 	URL string `json:"url"`
 }
 
 // HostAuth declares a gateway-injected credential for one host (mcp_auth,
-// git_auth). An empty Header means "Authorization" with the field's default
-// prefix; SecretName and SecretKey override the deterministic Secret
-// reference.
+// git_auth). An empty Header means "Authorization"; a nil Prefix defaults per
+// egress.AuthPrefix. SecretName and SecretKey override the deterministic
+// Secret reference.
 type HostAuth struct {
-	Header     string `json:"header,omitempty"`
-	Prefix     string `json:"prefix,omitempty"`
-	SecretName string `json:"secret_name,omitempty"`
-	SecretKey  string `json:"secret_key,omitempty"`
+	Header     string  `json:"header,omitempty"`
+	Prefix     *string `json:"prefix,omitempty"`
+	SecretName string  `json:"secret_name,omitempty"`
+	SecretKey  string  `json:"secret_key,omitempty"`
 }
 
-// HostCredential is an egress credential the gateway injects on requests to
-// Host. An empty Header means "Authorization" with the "Bearer " prefix.
-// SecretName and SecretKey override the deterministic Secret reference.
+// HostCredential is injected on requests to Host, defaulted like HostAuth.
 type HostCredential struct {
-	Host       string `json:"host"`
-	Header     string `json:"header,omitempty"`
-	Prefix     string `json:"prefix,omitempty"`
-	SecretName string `json:"secret_name,omitempty"`
-	SecretKey  string `json:"secret_key,omitempty"`
+	Host       string  `json:"host"`
+	Header     string  `json:"header,omitempty"`
+	Prefix     *string `json:"prefix,omitempty"`
+	SecretName string  `json:"secret_name,omitempty"`
+	SecretKey  string  `json:"secret_key,omitempty"`
 }
 
 // Binding holds agent-scoped credentials for a Multica agent ID.
 type Binding struct {
-	// Credentials apply only to runs of this agent.
 	Credentials []HostCredential `json:"credentials,omitempty"`
 }
 
-// Config is the top-level runtime configuration.
+// Config is the runtime configuration; fields lists each scalar's JSON path,
+// environment variable and default.
 type Config struct {
 	Multica struct {
 		ServerURL      string `json:"server_url"`
 		Token          string `json:"token"`
 		WorkspaceID    string `json:"workspace_id"`
-		BridgeName     string `json:"bridge_name"`     // default "Multica AX"
-		MaxConcurrency int    `json:"max_concurrency"` // default 3
+		BridgeName     string `json:"bridge_name"`
+		MaxConcurrency int    `json:"max_concurrency"`
 	} `json:"multica"`
 	AX struct {
-		ServerEndpoint string        `json:"server_endpoint"` // AX_SERVER_ENDPOINT, host:port
-		Atespace       string        `json:"atespace"`        // AX_ATESPACE
-		TaskImage      string        `json:"task_image"`      // AX_TASK_IMAGE, digest-pinned
-		TaskMemoryMB   int32         `json:"task_memory_mb"`  // default 2048
-		TaskCPUMillis  int32         `json:"task_cpu_millis"` // default 2000
-		TaskTTL        time.Duration `json:"task_ttl"`        // AX_TASK_TTL, default 168h
-		RunDeadline    time.Duration `json:"run_deadline"`    // AX_RUN_DEADLINE, default 1h
+		ServerEndpoint string `json:"server_endpoint"` // host:port
+		// Target and TLS are parsed from ServerEndpoint.
+		Target        string        `json:"-"`
+		TLS           bool          `json:"-"`
+		Atespace      string        `json:"atespace"`
+		TaskImage     string        `json:"task_image"` // digest-pinned
+		TaskMemoryMB  int32         `json:"task_memory_mb"`
+		TaskCPUMillis int32         `json:"task_cpu_millis"`
+		TaskTTL       time.Duration `json:"task_ttl"`
+		RunDeadline   time.Duration `json:"run_deadline"`
+		// APICAFile and APITokenFile are the TLS roots and bearer token for
+		// an https:// server endpoint.
+		APICAFile    string `json:"-"`
+		APITokenFile string `json:"-"`
 	} `json:"ax"`
 	Atenet struct {
-		RouterEndpoint       string `json:"router_endpoint"`         // ATENET_ROUTER_ENDPOINT, http(s) URL
-		RouterCAFile         string `json:"router_ca_file"`          // default: system roots
-		RouterClientCertFile string `json:"router_client_cert_file"` // default: none
-		RouterClientKeyFile  string `json:"router_client_key_file"`  // default: none
-		RouterServerName     string `json:"router_server_name"`      // default: the endpoint host
-	} `json:"atenet"`
-	Credentials struct {
-		Namespace          string `json:"namespace"`           // CREDENTIAL_NAMESPACE
-		ProviderNamespace  string `json:"provider_namespace"`  // default "ate-system"
-		ProviderDeployment string `json:"provider_deployment"` // default "k8s-credential-provider"
-	} `json:"credentials"`
-	Journal struct {
-		Backend     string `json:"backend"` // "sqlite" (default) | "postgres"
-		Path        string `json:"path"`    // default "/var/lib/multica-ax/journal.db"
-		PostgresURL string `json:"postgres_url"`
-	} `json:"journal"`
-	// AgentServerPassword comes from MULTICA_AGENT_SERVER_PASSWORD only; it is
-	// kept here so a reload can detect rotation.
-	AgentServerPassword string             `json:"-"`
-	Profiles            map[string]Profile `json:"provider_profiles"` // required
-	Bindings            map[string]Binding `json:"agent_bindings"`
-}
-
-// fileConfig mirrors Config with string and pointer fields so unset JSON keys
-// are distinguishable from zero values.
-type fileConfig struct {
-	Multica *struct {
-		ServerURL      string          `json:"server_url"`
-		Token          json.RawMessage `json:"token"`
-		WorkspaceID    string          `json:"workspace_id"`
-		BridgeName     string          `json:"bridge_name"`
-		MaxConcurrency *int            `json:"max_concurrency"`
-	} `json:"multica"`
-	AX *struct {
-		ServerEndpoint string `json:"server_endpoint"`
-		Atespace       string `json:"atespace"`
-		TaskImage      string `json:"task_image"`
-		TaskMemoryMB   *int32 `json:"task_memory_mb"`
-		TaskCPUMillis  *int32 `json:"task_cpu_millis"`
-		TaskTTL        string `json:"task_ttl"`
-		RunDeadline    string `json:"run_deadline"`
-	} `json:"ax"`
-	Atenet *struct {
-		RouterEndpoint       string `json:"router_endpoint"`
+		RouterEndpoint string `json:"router_endpoint"` // http(s) URL
+		// RouterConnect is the CONNECT-TLS tunnel's host:port.
+		RouterConnect        string `json:"-"`
 		RouterCAFile         string `json:"router_ca_file"`
 		RouterClientCertFile string `json:"router_client_cert_file"`
 		RouterClientKeyFile  string `json:"router_client_key_file"`
 		RouterServerName     string `json:"router_server_name"`
 	} `json:"atenet"`
-	Credentials *struct {
+	Credentials struct {
 		Namespace          string `json:"namespace"`
 		ProviderNamespace  string `json:"provider_namespace"`
 		ProviderDeployment string `json:"provider_deployment"`
 	} `json:"credentials"`
-	Journal *struct {
-		Backend     string          `json:"backend"`
-		Path        string          `json:"path"`
-		PostgresURL json.RawMessage `json:"postgres_url"`
+	Journal struct {
+		Backend     string `json:"backend"` // "sqlite" | "postgres"
+		Path        string `json:"path"`
+		PostgresURL string `json:"postgres_url"`
 	} `json:"journal"`
-	Profiles map[string]Profile `json:"provider_profiles"`
-	Bindings map[string]Binding `json:"agent_bindings"`
+	// BridgeNamespace is set, by the operator, only when the credential
+	// namespace is shared: every credential Secret must then opt in to it.
+	BridgeNamespace string `json:"-"`
+	// AgentServerPassword is kept so a reload can detect rotation.
+	AgentServerPassword string                   `json:"-"`
+	Endpoints           map[string]ModelEndpoint `json:"model_endpoints"`
+	Profiles            map[string]Profile       `json:"provider_profiles"` // required
+	Bindings            map[string]Binding       `json:"agent_bindings"`
 }
 
-// topLevelKeys is the allowlist of top-level JSON config keys.
-var topLevelKeys = map[string]bool{
-	"multica":           true,
-	"ax":                true,
-	"atenet":            true,
-	"credentials":       true,
-	"journal":           true,
-	"provider_profiles": true,
-	"agent_bindings":    true,
+// Environment variables for the scalar settings.
+const (
+	EnvServerURL            = "MULTICA_SERVER_URL"
+	EnvToken                = "MULTICA_TOKEN"
+	EnvWorkspaceID          = "MULTICA_WORKSPACE_ID"
+	EnvBridgeName           = "MULTICA_BRIDGE_NAME"
+	EnvMaxConcurrency       = "MAX_CONCURRENCY"
+	EnvAXServerEndpoint     = "AX_SERVER_ENDPOINT"
+	EnvAXAtespace           = "AX_ATESPACE"
+	EnvAXTaskImage          = "AX_TASK_IMAGE"
+	EnvAXTaskMemoryMB       = "AX_TASK_MEMORY_MB"
+	EnvAXTaskCPUMillis      = "AX_TASK_CPU_MILLIS"
+	EnvAXTaskTTL            = "AX_TASK_TTL"
+	EnvAXRunDeadline        = "AX_RUN_DEADLINE"
+	EnvAXAPICAFile          = "AX_API_CA_FILE"
+	EnvAXAPITokenFile       = "AX_API_TOKEN_FILE"
+	EnvRouterEndpoint       = "ATENET_ROUTER_ENDPOINT"
+	EnvRouterCAFile         = "ATENET_ROUTER_CA_FILE"
+	EnvRouterClientCertFile = "ATENET_ROUTER_CLIENT_CERT_FILE"
+	EnvRouterClientKeyFile  = "ATENET_ROUTER_CLIENT_KEY_FILE"
+	EnvRouterServerName     = "ATENET_ROUTER_SERVER_NAME"
+	EnvCredentialNamespace  = "CREDENTIAL_NAMESPACE"
+	EnvProviderNamespace    = "CREDENTIAL_PROVIDER_NAMESPACE"
+	EnvProviderDeployment   = "CREDENTIAL_PROVIDER_DEPLOYMENT"
+	EnvBridgeNamespace      = "BRIDGE_NAMESPACE"
+	EnvJournalBackend       = "JOURNAL_BACKEND"
+	EnvJournalPath          = "JOURNAL_PATH"
+	EnvJournalPostgresURL   = "JOURNAL_POSTGRES_URL"
+	EnvAgentServerPassword  = agentapi.PasswordEnv
+)
+
+// field is one scalar setting. path is "" when it is environment-only;
+// envOnly keeps a secret out of the file even though it has a path.
+type field struct {
+	path       string
+	env        string
+	def        string
+	envOnly    bool
+	reloadable bool
+	ptr        func(*Config) any // *string, *int, *int32 or *time.Duration
 }
+
+var fields = []field{
+	{path: "multica.server_url", env: EnvServerURL, ptr: func(c *Config) any { return &c.Multica.ServerURL }},
+	{path: "multica.token", env: EnvToken, envOnly: true, ptr: func(c *Config) any { return &c.Multica.Token }},
+	{path: "multica.workspace_id", env: EnvWorkspaceID, ptr: func(c *Config) any { return &c.Multica.WorkspaceID }},
+	{path: "multica.bridge_name", env: EnvBridgeName, def: DefaultBridgeName, ptr: func(c *Config) any { return &c.Multica.BridgeName }},
+	{path: "multica.max_concurrency", env: EnvMaxConcurrency, def: "3", ptr: func(c *Config) any { return &c.Multica.MaxConcurrency }},
+	{path: "ax.server_endpoint", env: EnvAXServerEndpoint, ptr: func(c *Config) any { return &c.AX.ServerEndpoint }},
+	{path: "ax.atespace", env: EnvAXAtespace, ptr: func(c *Config) any { return &c.AX.Atespace }},
+	{path: "ax.task_image", env: EnvAXTaskImage, ptr: func(c *Config) any { return &c.AX.TaskImage }},
+	{path: "ax.task_memory_mb", env: EnvAXTaskMemoryMB, def: "2048", ptr: func(c *Config) any { return &c.AX.TaskMemoryMB }},
+	{path: "ax.task_cpu_millis", env: EnvAXTaskCPUMillis, def: "2000", ptr: func(c *Config) any { return &c.AX.TaskCPUMillis }},
+	{path: "ax.task_ttl", env: EnvAXTaskTTL, def: "168h", ptr: func(c *Config) any { return &c.AX.TaskTTL }},
+	{path: "ax.run_deadline", env: EnvAXRunDeadline, def: "1h", ptr: func(c *Config) any { return &c.AX.RunDeadline }},
+	{env: EnvAXAPICAFile, ptr: func(c *Config) any { return &c.AX.APICAFile }},
+	{env: EnvAXAPITokenFile, ptr: func(c *Config) any { return &c.AX.APITokenFile }},
+	// The router dial settings are read each time a task's tunnel is built.
+	{path: "atenet.router_endpoint", env: EnvRouterEndpoint, ptr: func(c *Config) any { return &c.Atenet.RouterEndpoint }},
+	{path: "atenet.router_ca_file", env: EnvRouterCAFile, ptr: func(c *Config) any { return &c.Atenet.RouterCAFile }},
+	{path: "atenet.router_client_cert_file", env: EnvRouterClientCertFile, ptr: func(c *Config) any { return &c.Atenet.RouterClientCertFile }},
+	{path: "atenet.router_client_key_file", env: EnvRouterClientKeyFile, ptr: func(c *Config) any { return &c.Atenet.RouterClientKeyFile }},
+	{path: "atenet.router_server_name", env: EnvRouterServerName, ptr: func(c *Config) any { return &c.Atenet.RouterServerName }},
+	{path: "credentials.namespace", env: EnvCredentialNamespace, ptr: func(c *Config) any { return &c.Credentials.Namespace }},
+	// Only setup reads the provider's location.
+	{path: "credentials.provider_namespace", env: EnvProviderNamespace, def: workerpod.CredentialProviderNamespace, reloadable: true, ptr: func(c *Config) any { return &c.Credentials.ProviderNamespace }},
+	{path: "credentials.provider_deployment", env: EnvProviderDeployment, def: workerpod.CredentialProviderDeployment, reloadable: true, ptr: func(c *Config) any { return &c.Credentials.ProviderDeployment }},
+	{env: EnvBridgeNamespace, ptr: func(c *Config) any { return &c.BridgeNamespace }},
+	{path: "journal.backend", env: EnvJournalBackend, def: "sqlite", ptr: func(c *Config) any { return &c.Journal.Backend }},
+	{path: "journal.path", env: EnvJournalPath, def: DefaultJournalPath, ptr: func(c *Config) any { return &c.Journal.Path }},
+	{path: "journal.postgres_url", env: EnvJournalPostgresURL, envOnly: true, ptr: func(c *Config) any { return &c.Journal.PostgresURL }},
+	{env: EnvAgentServerPassword, ptr: func(c *Config) any { return &c.AgentServerPassword }},
+}
+
+type fileConfig struct {
+	Endpoints map[string]ModelEndpoint `json:"model_endpoints"`
+	Profiles  map[string]Profile       `json:"provider_profiles"`
+	Bindings  map[string]Binding       `json:"agent_bindings"`
+}
+
+var mapSections = []string{"model_endpoints", "provider_profiles", "agent_bindings"}
+
+var topLevelKeys = func() map[string]bool {
+	keys := map[string]bool{}
+	for _, k := range mapSections {
+		keys[k] = true
+	}
+	for _, f := range fields {
+		if section, _, ok := strings.Cut(f.path, "."); ok {
+			keys[section] = true
+		}
+	}
+	return keys
+}()
 
 var defaultGitHosts = []string{"github.com", "api.github.com"}
 
@@ -247,40 +306,37 @@ var defaultGitHosts = []string{"github.com", "api.github.com"}
 // by a lowercase sha256 digest. The CRD patterns for task images repeat it.
 var digestPinned = regexp.MustCompile(`^[^\s@]+@sha256:[0-9a-f]{64}$`)
 
-// ValidDigest reports whether image is pinned as "<ref>@sha256:<64 lowercase
-// hex>"; the server rejects uppercase digests.
+// ValidDigest reports whether image is digest-pinned; the server rejects
+// uppercase digests.
 func ValidDigest(image string) bool {
 	return digestPinned.MatchString(image)
 }
 
-// maxAgentConfigBytes caps the agent_config fragment written into every run.
+const maxDisplayName = 100
+
 const maxAgentConfigBytes = 64 << 10
 
-// agentConfigReservedKeys are opencode.json keys the bridge rewrites per run.
-var agentConfigReservedKeys = []string{"mcp", "skills"}
-
-func defaultConfig() Config {
-	cfg := Config{}
-	cfg.Multica.BridgeName = DefaultBridgeName
-	cfg.Multica.MaxConcurrency = 3
-	cfg.AX.TaskTTL = 168 * time.Hour
-	cfg.AX.RunDeadline = time.Hour
-	cfg.AX.TaskMemoryMB = 2048
-	cfg.AX.TaskCPUMillis = 2000
-	cfg.Credentials.ProviderNamespace = "ate-system"
-	cfg.Credentials.ProviderDeployment = "k8s-credential-provider"
-	cfg.Journal.Backend = "sqlite"
-	cfg.Journal.Path = DefaultJournalPath
-	cfg.Profiles = map[string]Profile{}
-	cfg.Bindings = map[string]Binding{}
+// Defaults is the configuration before env and file apply.
+func Defaults() Config {
+	cfg := Config{
+		Endpoints: map[string]ModelEndpoint{},
+		Profiles:  map[string]Profile{},
+		Bindings:  map[string]Binding{},
+	}
+	for _, f := range fields {
+		if f.def != "" {
+			if err := setEnv(f, f.ptr(&cfg), f.def); err != nil {
+				panic(err)
+			}
+		}
+	}
 	return cfg
 }
 
-// Load builds the configuration from defaults, then env (KEY=VALUE pairs),
-// then the optional JSON config file, and validates the result. Unknown JSON
-// keys are rejected.
+// Load applies env (KEY=VALUE pairs), then the optional JSON config file, over
+// the defaults and validates the result.
 func Load(env []string, jsonConfig []byte) (Config, error) {
-	cfg := defaultConfig()
+	cfg := Defaults()
 	if err := cfg.applyEnv(env); err != nil {
 		return Config{}, err
 	}
@@ -289,13 +345,44 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 			return Config{}, err
 		}
 	}
+	cfg.BridgeNamespace = strings.TrimSpace(cfg.BridgeNamespace)
+	for name, e := range cfg.Endpoints {
+		cfg.Endpoints[name] = e.normalized()
+	}
 	for name, p := range cfg.Profiles {
-		cfg.Profiles[name] = p.normalized()
+		p = p.normalized()
+		p.DisplayName = cmp.Or(p.DisplayName, name)
+		cfg.Profiles[name] = p
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// RestartRequiredChanges lists the changed fields only a restart applies: the
+// JSON path, or "env:<NAME>" for an environment-only setting.
+func RestartRequiredChanges(old, next Config) []string {
+	var changed []string
+	for _, f := range fields {
+		if f.reloadable || reflect.ValueOf(f.ptr(&old)).Elem().Interface() == reflect.ValueOf(f.ptr(&next)).Elem().Interface() {
+			continue
+		}
+		changed = append(changed, cmp.Or(f.path, "env:"+f.env))
+	}
+	slices.Sort(changed)
+	return changed
+}
+
+// WithReloadable returns c with next's reloadable settings.
+func (c Config) WithReloadable(next Config) Config {
+	c.Endpoints, c.Profiles, c.Bindings = next.Endpoints, next.Profiles, next.Bindings
+	for _, f := range fields {
+		if f.reloadable {
+			reflect.ValueOf(f.ptr(&c)).Elem().Set(reflect.ValueOf(f.ptr(&next)).Elem())
+		}
+	}
+	return c
 }
 
 func (c *Config) applyEnv(env []string) error {
@@ -305,83 +392,47 @@ func (c *Config) applyEnv(env []string) error {
 			vars[k] = v
 		}
 	}
-
-	strs := map[string]*string{
-		"MULTICA_SERVER_URL":             &c.Multica.ServerURL,
-		"MULTICA_TOKEN":                  &c.Multica.Token,
-		"MULTICA_WORKSPACE_ID":           &c.Multica.WorkspaceID,
-		"MULTICA_BRIDGE_NAME":            &c.Multica.BridgeName,
-		"ATENET_ROUTER_ENDPOINT":         &c.Atenet.RouterEndpoint,
-		"ATENET_ROUTER_CA_FILE":          &c.Atenet.RouterCAFile,
-		"ATENET_ROUTER_CLIENT_CERT_FILE": &c.Atenet.RouterClientCertFile,
-		"ATENET_ROUTER_CLIENT_KEY_FILE":  &c.Atenet.RouterClientKeyFile,
-		"ATENET_ROUTER_SERVER_NAME":      &c.Atenet.RouterServerName,
-		"CREDENTIAL_NAMESPACE":           &c.Credentials.Namespace,
-		"CREDENTIAL_PROVIDER_NAMESPACE":  &c.Credentials.ProviderNamespace,
-		"CREDENTIAL_PROVIDER_DEPLOYMENT": &c.Credentials.ProviderDeployment,
-		"AX_TASK_IMAGE":                  &c.AX.TaskImage,
-		"AX_SERVER_ENDPOINT":             &c.AX.ServerEndpoint,
-		"AX_ATESPACE":                    &c.AX.Atespace,
-		"JOURNAL_BACKEND":                &c.Journal.Backend,
-		"JOURNAL_PATH":                   &c.Journal.Path,
-		"JOURNAL_POSTGRES_URL":           &c.Journal.PostgresURL,
-		"MULTICA_AGENT_SERVER_PASSWORD":  &c.AgentServerPassword,
-	}
-	// Empty variables are ignored: Helm often renders unset values as "".
-	for key, dst := range strs {
-		if v := vars[key]; v != "" {
-			*dst = v
-		}
-	}
-
-	if v := vars["MAX_CONCURRENCY"]; v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			return fmt.Errorf("invalid MAX_CONCURRENCY %q: %w", v, err)
-		}
-		c.Multica.MaxConcurrency = n
-	}
-	for _, e := range []struct {
-		key string
-		dst *int32
-	}{
-		{"AX_TASK_MEMORY_MB", &c.AX.TaskMemoryMB},
-		{"AX_TASK_CPU_MILLIS", &c.AX.TaskCPUMillis},
-	} {
-		if v := vars[e.key]; v != "" {
-			n, err := strconv.ParseInt(v, 10, 32)
-			if err != nil {
-				return fmt.Errorf("invalid %s %q: %w", e.key, v, err)
+	for _, f := range fields {
+		// Empty variables are ignored: Helm often renders unset values as "".
+		if v := vars[f.env]; v != "" {
+			if err := setEnv(f, f.ptr(c), v); err != nil {
+				return err
 			}
-			*e.dst = int32(n)
-		}
-	}
-	for _, e := range []struct {
-		key string
-		dst *time.Duration
-	}{
-		{"AX_TASK_TTL", &c.AX.TaskTTL},
-		{"AX_RUN_DEADLINE", &c.AX.RunDeadline},
-	} {
-		if v := vars[e.key]; v != "" {
-			d, err := time.ParseDuration(v)
-			if err != nil {
-				return fmt.Errorf("invalid %s %q: %w", e.key, v, err)
-			}
-			*e.dst = d
 		}
 	}
 	return nil
 }
 
-func (c *Config) applyFile(data []byte) error {
-	// Check top-level keys first so an unknown key is reported regardless of
-	// errors elsewhere in the document.
-	var top map[string]json.RawMessage
-	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&top); err != nil {
-		return err
+func setEnv(f field, dst any, v string) error {
+	switch dst := dst.(type) {
+	case *string:
+		*dst = v
+	case *int:
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid %s %q: %w", f.env, v, err)
+		}
+		*dst = n
+	case *int32:
+		n, err := strconv.ParseInt(v, 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid %s %q: %w", f.env, v, err)
+		}
+		*dst = int32(n)
+	case *time.Duration:
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return fmt.Errorf("invalid %s %q: %w", f.env, v, err)
+		}
+		*dst = d
 	}
-	if err := checkRemovedKeys(top); err != nil {
+	return nil
+}
+
+func (c *Config) applyFile(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var top map[string]json.RawMessage
+	if err := dec.Decode(&top); err != nil {
 		return err
 	}
 	for k := range top {
@@ -390,73 +441,59 @@ func (c *Config) applyFile(data []byte) error {
 		}
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	var fc fileConfig
-	if err := dec.Decode(&fc); err != nil {
-		return mapJSONError(err)
+	// Members are applied in document order so a repeated section merges into
+	// the earlier one, as encoding/json decodes into a struct or map.
+	members, err := objectMembers(data)
+	if err != nil {
+		return err
 	}
+	sections := map[string]map[string]json.RawMessage{}
+	var fc fileConfig
+	for _, m := range members {
+		if slices.Contains(mapSections, m.key) {
+			doc, err := json.Marshal(map[string]json.RawMessage{m.key: m.value})
+			if err != nil {
+				return err
+			}
+			strict := json.NewDecoder(bytes.NewReader(doc))
+			strict.DisallowUnknownFields()
+			if err := strict.Decode(&fc); err != nil {
+				return mapJSONError(err)
+			}
+			continue
+		}
+		section, err := sectionKeys(m.key, m.value)
+		if err != nil {
+			return err
+		}
+		if sections[m.key] == nil {
+			sections[m.key] = map[string]json.RawMessage{}
+		}
+		maps.Copy(sections[m.key], section)
+	}
+	for _, f := range fields {
+		section, key, _ := strings.Cut(f.path, ".")
+		if raw, ok := sections[section][key]; ok {
+			if err := setFile(f, f.ptr(c), raw); err != nil {
+				return err
+			}
+		}
+	}
+
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New("trailing data after JSON config")
 	}
 
 	// The file is usually a ConfigMap, so secrets are rejected even when
 	// empty: their presence invites a real value pasted in later.
-	if fc.Multica != nil && fc.Multica.Token != nil {
-		return errors.New("multica.token is not allowed in the config file; set MULTICA_TOKEN in the environment")
-	}
-	if fc.Journal != nil && fc.Journal.PostgresURL != nil {
-		return errors.New("journal.postgres_url is not allowed in the config file; set JOURNAL_POSTGRES_URL in the environment")
-	}
-
-	if m := fc.Multica; m != nil {
-		override(&c.Multica.ServerURL, m.ServerURL)
-		override(&c.Multica.WorkspaceID, m.WorkspaceID)
-		override(&c.Multica.BridgeName, m.BridgeName)
-		if m.MaxConcurrency != nil {
-			c.Multica.MaxConcurrency = *m.MaxConcurrency
+	for _, f := range fields {
+		section, key, _ := strings.Cut(f.path, ".")
+		if _, ok := sections[section][key]; ok && f.envOnly {
+			return fmt.Errorf("%s is not allowed in the config file; set %s in the environment", f.path, f.env)
 		}
 	}
-	if a := fc.Atenet; a != nil {
-		override(&c.Atenet.RouterEndpoint, a.RouterEndpoint)
-		override(&c.Atenet.RouterCAFile, a.RouterCAFile)
-		override(&c.Atenet.RouterClientCertFile, a.RouterClientCertFile)
-		override(&c.Atenet.RouterClientKeyFile, a.RouterClientKeyFile)
-		override(&c.Atenet.RouterServerName, a.RouterServerName)
-	}
-	if cr := fc.Credentials; cr != nil {
-		override(&c.Credentials.Namespace, cr.Namespace)
-		override(&c.Credentials.ProviderNamespace, cr.ProviderNamespace)
-		override(&c.Credentials.ProviderDeployment, cr.ProviderDeployment)
-	}
-	if ax := fc.AX; ax != nil {
-		override(&c.AX.ServerEndpoint, ax.ServerEndpoint)
-		override(&c.AX.Atespace, ax.Atespace)
-		override(&c.AX.TaskImage, ax.TaskImage)
-		if ax.TaskMemoryMB != nil {
-			c.AX.TaskMemoryMB = *ax.TaskMemoryMB
-		}
-		if ax.TaskCPUMillis != nil {
-			c.AX.TaskCPUMillis = *ax.TaskCPUMillis
-		}
-		if ax.TaskTTL != "" {
-			d, err := time.ParseDuration(ax.TaskTTL)
-			if err != nil {
-				return fmt.Errorf("invalid duration for ax.task_ttl: %w", err)
-			}
-			c.AX.TaskTTL = d
-		}
-		if ax.RunDeadline != "" {
-			d, err := time.ParseDuration(ax.RunDeadline)
-			if err != nil {
-				return fmt.Errorf("invalid duration for ax.run_deadline: %w", err)
-			}
-			c.AX.RunDeadline = d
-		}
-	}
-	if j := fc.Journal; j != nil {
-		override(&c.Journal.Backend, j.Backend)
-		override(&c.Journal.Path, j.Path)
+	if fc.Endpoints != nil {
+		c.Endpoints = fc.Endpoints
 	}
 	if fc.Profiles != nil {
 		c.Profiles = fc.Profiles
@@ -467,68 +504,127 @@ func (c *Config) applyFile(data []byte) error {
 	return nil
 }
 
-// checkRemovedKeys rejects a key dropped with the single legacy runtime,
-// naming what replaced it. Malformed sections are left for the strict decode.
-func checkRemovedKeys(top map[string]json.RawMessage) error {
-	removed := func(key, replacement string) error {
-		return fmt.Errorf("config key %q was removed: %s", key, replacement)
+// sectionKeys matches keys case-insensitively and lets a later duplicate win,
+// as encoding/json decodes into a struct.
+func sectionKeys(name string, raw json.RawMessage) (map[string]json.RawMessage, error) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, fmt.Errorf("config key %q: %w", name, err)
 	}
-	if _, ok := top["default_profile"]; ok {
-		return removed("default_profile", "every claim runs with the profile of the runtime it arrived on")
+	if object == nil {
+		return nil, nil
 	}
-	var multica map[string]json.RawMessage
-	if json.Unmarshal(top["multica"], &multica) == nil {
-		for _, k := range []struct{ key, replacement string }{
-			{"native_runtimes", "every profile always registers its own runtime"},
-			{"legacy_runtime", "the single runtime is gone; bind agents to the runtime of their profile"},
-			{"provider", "each runtime is typed by its profile's harness (opencode, claude, codex)"},
-		} {
-			if _, ok := multica[k.key]; ok {
-				return removed("multica."+k.key, k.replacement)
-			}
+	members, err := objectMembers(raw)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]json.RawMessage{}
+	for _, m := range members {
+		i := slices.IndexFunc(fields, func(f field) bool { return strings.EqualFold(f.path, name+"."+m.key) })
+		if i < 0 {
+			return nil, fmt.Errorf("unknown config key %q", m.key)
 		}
+		_, fieldKey, _ := strings.Cut(fields[i].path, ".")
+		out[fieldKey] = m.value
 	}
-	var bindings map[string]map[string]json.RawMessage
-	if json.Unmarshal(top["agent_bindings"], &bindings) == nil {
-		for _, agentID := range slices.Sorted(maps.Keys(bindings)) {
-			if _, ok := bindings[agentID]["profile"]; ok {
-				return removed("agent_bindings."+agentID+".profile", "an agent runs with the profile of the runtime it is bound to")
+	return out, nil
+}
+
+type member struct {
+	key   string
+	value json.RawMessage
+}
+
+// objectMembers keeps document order and repeated keys.
+func objectMembers(raw []byte) ([]member, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	var out []member
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		m := member{key: tok.(string)}
+		if err := dec.Decode(&m.value); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// setFile leaves the environment's value for an empty string or null.
+func setFile(f field, dst any, raw json.RawMessage) error {
+	decode := func(v any) error {
+		err := json.Unmarshal(raw, v)
+		if te, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+			return fmt.Errorf("json: cannot unmarshal %s into Go struct field fileConfig.%s of type %s", te.Value, f.path, te.Type)
+		}
+		return err
+	}
+	switch dst := dst.(type) {
+	case *string:
+		var s string
+		if err := decode(&s); err != nil {
+			return err
+		}
+		override(dst, s)
+	case *int:
+		var n *int
+		if err := decode(&n); err != nil {
+			return err
+		}
+		if n != nil {
+			*dst = *n
+		}
+	case *int32:
+		var n *int32
+		if err := decode(&n); err != nil {
+			return err
+		}
+		if n != nil {
+			*dst = *n
+		}
+	case *time.Duration:
+		var s string
+		if err := decode(&s); err != nil {
+			return err
+		}
+		if s != "" {
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				return fmt.Errorf("invalid duration for %s: %w", f.path, err)
 			}
+			*dst = d
 		}
 	}
 	return nil
 }
 
-// override sets *dst to v unless v is empty.
 func override(dst *string, v string) {
 	if v != "" {
 		*dst = v
 	}
 }
 
-// NormalizeHost lowercases and trims a hostname (or other case-insensitive
-// identifier); hosts match case-insensitively on the wire.
-func NormalizeHost(h string) string {
-	return strings.ToLower(strings.TrimSpace(h))
-}
-
-// MulticaEgressHost returns the host of serverURL that tasks reach through
-// an egress gateway rule. It is "", with the reason, when the host cannot be
-// a rule: loopback and IP hosts resolve on the gateway itself, so a task
-// cannot reach them through it.
+// MulticaEgressHost returns the host tasks reach serverURL on through a
+// gateway rule, or "" and a reason: loopback and IP hosts resolve on the
+// gateway itself.
 func MulticaEgressHost(serverURL string) (host, reason string) {
 	host = URLHost(serverURL)
 	if host == "" {
 		return "", "it has no parseable host"
 	}
-	if reason := deniedRuleHost(host, true); reason != "" {
+	if reason := egress.DeniedHost(host, true); reason != "" {
 		return "", reason
 	}
 	return host, ""
 }
 
-// MulticaEgressPort returns the port tasks reach the https serverURL on, or
-// 0 for the default 443.
+// MulticaEgressPort returns 0 for the default 443.
 func MulticaEgressPort(serverURL string) int32 {
 	u, err := url.Parse(strings.TrimSpace(serverURL))
 	if err != nil {
@@ -540,10 +636,9 @@ func MulticaEgressPort(serverURL string) int32 {
 	return 0
 }
 
-// CheckServerURL checks a Multica server URL. The token it carries is a
-// bearer credential, so it must be https; plain http is allowed only on
-// loopback, for local development.
-// Errors never echo userinfo or an unparseable URL.
+// CheckServerURL requires https, as the token is a bearer credential; plain
+// http is allowed only on loopback. Errors never echo userinfo or an
+// unparseable URL.
 func CheckServerURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -554,7 +649,7 @@ func CheckServerURL(raw string) error {
 	if u.Host == "" || userinfo {
 		return fmt.Errorf("%q is not an absolute URL with a host and no credentials", u)
 	}
-	if u.Scheme != "https" && (u.Scheme != "http" || !LoopbackHost(u.Hostname())) {
+	if !loopback.AllowedURL(u) {
 		return fmt.Errorf("%q must be https (http is only allowed on loopback)", u)
 	}
 	// The host and port become an egress gateway rule.
@@ -569,42 +664,91 @@ func CheckServerURL(raw string) error {
 	return nil
 }
 
-// URLHost returns the normalized hostname (no port) of rawURL, or "" when it
-// has none.
+// ParseAXEndpoint treats "host:port", "grpc://" and "http://" as plaintext, as
+// ax-server serves it, and "https://" as TLS, e.g. through a proxy. A URL path
+// is rejected because grpc.NewClient reports it only as a cryptic resolver
+// error.
+func ParseAXEndpoint(endpoint string) (target string, tls bool, err error) {
+	target = endpoint
+	if scheme, rest, ok := strings.Cut(endpoint, "://"); ok {
+		switch strings.ToLower(scheme) {
+		case "https":
+			tls = true
+		case "http", "grpc":
+		default:
+			return "", false, errors.New("scheme must be https, http or grpc")
+		}
+		target = rest
+	}
+	if strings.Contains(target, "/") {
+		return "", false, errors.New("must be a host:port gRPC endpoint without a URL path")
+	}
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		return "", false, errors.New("must be a host:port gRPC endpoint")
+	}
+	return target, tls, nil
+}
+
+// DefaultRouterConnectPort is the atenet router's CONNECT-TLS listener port.
+const DefaultRouterConnectPort = 8444
+
+// RouterConnectAddress is the CONNECT-TLS tunnel's host:port for
+// routerEndpoint.
+func RouterConnectAddress(routerEndpoint string) (string, error) {
+	u, err := url.Parse(strings.TrimRight(routerEndpoint, "/"))
+	if err != nil {
+		return "", fmt.Errorf("parse router endpoint %q: %w", routerEndpoint, err)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("router endpoint %q has no host", routerEndpoint)
+	}
+	if u.Port() != "" {
+		return u.Host, nil
+	}
+	return net.JoinHostPort(u.Hostname(), strconv.Itoa(DefaultRouterConnectPort)), nil
+}
+
+// URLHost returns the normalized hostname of rawURL.
 func URLHost(rawURL string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return ""
 	}
-	return NormalizeHost(u.Hostname())
+	return egress.NormalizeHost(u.Hostname())
 }
 
-// normalizeHosts normalizes every entry, keeping empty results so validate
-// can reject them instead of silently dropping a typo.
+// normalizeHosts keeps empty results so validate can reject them instead of
+// silently dropping a typo.
 func normalizeHosts(hosts []string) []string {
 	if len(hosts) == 0 {
 		return nil
 	}
 	out := make([]string, len(hosts))
 	for i, h := range hosts {
-		out[i] = NormalizeHost(h)
+		out[i] = egress.NormalizeHost(h)
 	}
 	return out
 }
 
-// normalized applies defaults and canonicalizes host-valued fields.
 func (p Profile) normalized() Profile {
-	p.Harness = strings.ToLower(strings.TrimSpace(p.Harness))
-	if p.Harness == "" {
-		p.Harness = HarnessOpenCode
-	}
+	p.DisplayName = strings.TrimSpace(p.DisplayName)
 	p.TaskImage = strings.TrimSpace(p.TaskImage)
-	p.RuntimeName = strings.TrimSpace(p.RuntimeName)
+	p.DefaultModel = strings.TrimSpace(p.DefaultModel)
+	for i, h := range p.Harnesses {
+		p.Harnesses[i] = strings.ToLower(strings.TrimSpace(h))
+	}
+	if len(p.DefaultModels) > 0 {
+		models := make(map[string]string, len(p.DefaultModels))
+		for h, m := range p.DefaultModels {
+			models[strings.ToLower(strings.TrimSpace(h))] = strings.TrimSpace(m)
+		}
+		p.DefaultModels = models
+	}
 	if p.GitHosts == nil {
 		p.GitHosts = slices.Clone(defaultGitHosts)
 	}
 	for i, h := range p.GitHosts {
-		p.GitHosts[i] = NormalizeHost(h)
+		p.GitHosts[i] = egress.NormalizeHost(h)
 	}
 	// Unknown values are left as-is for validate to reject.
 	switch strings.ToLower(strings.TrimSpace(p.NetworkProfile)) {
@@ -620,8 +764,17 @@ func (p Profile) normalized() Profile {
 	p.AllowedHosts = normalizeHosts(p.AllowedHosts)
 	p.BlockedHosts = normalizeHosts(p.BlockedHosts)
 	// A JSON null decodes into a non-nil RawMessage; treat it as absent.
-	if s := strings.TrimSpace(string(p.AgentConfig)); s == "" || s == "null" {
+	if p.AgentConfig != nil {
+		fragments := make(map[string]json.RawMessage, len(p.AgentConfig))
+		for h, raw := range p.AgentConfig {
+			if s := strings.TrimSpace(string(raw)); s != "" && s != "null" {
+				fragments[strings.ToLower(strings.TrimSpace(h))] = raw
+			}
+		}
 		p.AgentConfig = nil
+		if len(fragments) > 0 {
+			p.AgentConfig = fragments
+		}
 	}
 	p.MCPAuth = normalizeHostAuth(p.MCPAuth)
 	p.GitAuth = normalizeHostAuth(p.GitAuth)
@@ -634,12 +787,11 @@ func normalizeHostAuth(in map[string]HostAuth) map[string]HostAuth {
 	}
 	out := make(map[string]HostAuth, len(in))
 	for host, cred := range in {
-		out[NormalizeHost(host)] = cred
+		out[egress.NormalizeHost(host)] = cred
 	}
 	return out
 }
 
-// validate checks the config.
 func (c *Config) validate() error {
 	if c.Multica.ServerURL == "" {
 		return errors.New("missing required field MULTICA_SERVER_URL")
@@ -649,6 +801,9 @@ func (c *Config) validate() error {
 	}
 	if c.Multica.Token == "" {
 		return errors.New("missing required field MULTICA_TOKEN")
+	}
+	if c.AgentServerPassword == "" {
+		return errors.New("missing required field MULTICA_AGENT_SERVER_PASSWORD: the agent server would run without authentication")
 	}
 	if c.Multica.MaxConcurrency <= 0 {
 		return fmt.Errorf("multica.max_concurrency (MAX_CONCURRENCY) must be positive, got %d", c.Multica.MaxConcurrency)
@@ -663,24 +818,17 @@ func (c *Config) validate() error {
 		ru.Scheme != "http" && ru.Scheme != "https" {
 		return fmt.Errorf("ATENET_ROUTER_ENDPOINT %q must be an absolute http or https URL with a host", c.Atenet.RouterEndpoint)
 	}
+	c.Atenet.RouterConnect, _ = RouterConnectAddress(c.Atenet.RouterEndpoint)
 	if c.Credentials.Namespace == "" {
 		return errors.New("missing required field CREDENTIAL_NAMESPACE")
 	}
+	c.AX.ServerEndpoint = strings.TrimSpace(c.AX.ServerEndpoint)
 	if c.AX.ServerEndpoint == "" {
 		return errors.New("missing required field AX_SERVER_ENDPOINT")
 	}
-	target := c.AX.ServerEndpoint
-	if scheme, rest, ok := strings.Cut(target, "://"); ok {
-		if s := strings.ToLower(scheme); s != "https" && s != "http" && s != "grpc" {
-			return fmt.Errorf("AX_SERVER_ENDPOINT %q scheme must be https, http or grpc", c.AX.ServerEndpoint)
-		}
-		target = rest
-	}
-	if strings.Contains(target, "/") {
-		return fmt.Errorf("AX_SERVER_ENDPOINT %q must be a host:port gRPC endpoint without a URL path", c.AX.ServerEndpoint)
-	}
-	if _, _, err := net.SplitHostPort(target); err != nil {
-		return fmt.Errorf("AX_SERVER_ENDPOINT %q must be a host:port gRPC endpoint", c.AX.ServerEndpoint)
+	var err error
+	if c.AX.Target, c.AX.TLS, err = ParseAXEndpoint(c.AX.ServerEndpoint); err != nil {
+		return fmt.Errorf("AX_SERVER_ENDPOINT %q %w", c.AX.ServerEndpoint, err)
 	}
 	if c.AX.Atespace == "" {
 		return errors.New("missing required field AX_ATESPACE")
@@ -708,7 +856,7 @@ func (c *Config) validate() error {
 		return errors.New("missing required field provider_profiles")
 	}
 	switch c.Journal.Backend {
-	case "", "sqlite":
+	case "sqlite":
 		if strings.TrimSpace(c.Journal.Path) == "" {
 			return errors.New("missing required field journal.path (JOURNAL_PATH) when the journal backend is sqlite")
 		}
@@ -717,29 +865,31 @@ func (c *Config) validate() error {
 			return errors.New("missing required field journal.postgres_url (JOURNAL_POSTGRES_URL) when the journal backend is postgres")
 		}
 	default:
-		return fmt.Errorf("journal.backend %q must be \"\" (sqlite), sqlite, or postgres", c.Journal.Backend)
+		return fmt.Errorf("journal.backend %q must be sqlite or postgres", c.Journal.Backend)
 	}
-	multicaHost, _ := MulticaEgressHost(c.Multica.ServerURL)
 	for agentID, b := range c.Bindings {
 		hosts := map[string]bool{}
 		for i, cred := range b.Credentials {
 			if isBlank(cred.Host) {
 				return fmt.Errorf("agent_bindings: agent %q credential %d has no host", agentID, i)
 			}
-			host := NormalizeHost(cred.Host)
-			if reason := deniedRuleHost(host, true); reason != "" {
+			host := egress.NormalizeHost(cred.Host)
+			if reason := egress.DeniedHost(host, true); reason != "" {
 				return fmt.Errorf("agent_bindings: agent %q credential host %q is not allowed: %s", agentID, cred.Host, reason)
 			}
 			if hosts[host] {
 				return fmt.Errorf("agent_bindings: agent %q declares credentials for host %q twice; the gateway rejects two rules sharing a hostname", agentID, host)
 			}
-			if host == multicaHost {
-				return fmt.Errorf("agent_bindings: agent %q credential host %q is the Multica server host, which carries the task token", agentID, host)
-			}
 			hosts[host] = true
 		}
 	}
-	for name, p := range c.Profiles {
+	for _, name := range slices.Sorted(maps.Keys(c.Endpoints)) {
+		if err := validateEndpoint(name, c.Endpoints[name]); err != nil {
+			return err
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {
+		p := c.Profiles[name]
 		rules, err := c.validateProfile(name, p)
 		if err != nil {
 			return err
@@ -747,25 +897,26 @@ func (c *Config) validate() error {
 		p.ExtraRules = rules
 		c.Profiles[name] = p
 	}
-	if _, _, err := c.OpenCodeGateways(); err != nil {
-		return fmt.Errorf("provider_profiles: %w", err)
-	}
 	return nil
 }
 
-// validateProfile checks one normalized profile and returns its parsed extra
-// gateway rules.
 func (c *Config) validateProfile(name string, p Profile) ([]*ateapipb.EgressRule, error) {
-	if p.Model == "" {
-		return nil, fmt.Errorf("provider_profiles: profile %q has no model", name)
+	if n := utf8.RuneCountInString(p.DisplayName); n > maxDisplayName {
+		return nil, fmt.Errorf("provider_profiles: profile %q display_name exceeds %d characters", name, maxDisplayName)
+	}
+	if p.TaskImage != "" && !ValidDigest(p.TaskImage) {
+		return nil, fmt.Errorf("provider_profiles: profile %q task_image %q must be pinned by a sha256 digest", name, p.TaskImage)
+	}
+	if err := c.validateProfileModels(name, p); err != nil {
+		return nil, err
 	}
 	switch p.NetworkProfile {
-	case "", NetworkProfileDeveloper, NetworkProfileLocked:
+	case NetworkProfileDeveloper, NetworkProfileLocked:
 	default:
 		return nil, fmt.Errorf("provider_profiles: profile %q network_profile %q must be developer or locked", name, p.NetworkProfile)
 	}
 	switch p.WebTools {
-	case "", WebToolsBuiltin, WebToolsOff:
+	case WebToolsBuiltin, WebToolsOff:
 	default:
 		return nil, fmt.Errorf("provider_profiles: profile %q web_tools %q must be builtin or off", name, p.WebTools)
 	}
@@ -784,7 +935,7 @@ func (c *Config) validateProfile(name string, p Profile) ([]*ateapipb.EgressRule
 			if host == "" {
 				return nil, fmt.Errorf("provider_profiles: profile %q %s entry %d is empty", name, hosts.field, i)
 			}
-			if reason := deniedRuleHost(host, hosts.credentialed); reason != "" {
+			if reason := egress.DeniedHost(host, hosts.credentialed); reason != "" {
 				return nil, fmt.Errorf("provider_profiles: profile %q %s entry %q is not allowed: %s", name, hosts.field, host, reason)
 			}
 		}
@@ -802,225 +953,49 @@ func (c *Config) validateProfile(name string, p Profile) ([]*ateapipb.EgressRule
 			return nil, fmt.Errorf("provider_profiles: profile %q git_auth host %q is not in git_hosts", name, host)
 		}
 	}
-	if err := validateModelProvider(name, p); err != nil {
+	if err := validateMCP(name, p); err != nil {
 		return nil, err
 	}
-	if err := validateHarness(name, p); err != nil {
-		return nil, err
-	}
-	if err := validateAgentConfig(name, p.Harness, p.AgentConfig); err != nil {
-		return nil, err
-	}
-	allowOnly, err := mcpAllowOnlyHosts(name, p)
+	rules, err := parseExtraRules(name, p.ExtraGatewayRules)
 	if err != nil {
 		return nil, err
 	}
-	multicaHost, _ := MulticaEgressHost(c.Multica.ServerURL)
-	credentialed, err := credentialedRuleSources(name, p, multicaHost)
-	if err != nil {
+	if err := checkExtraRuleCredentials(name, rules, c.Credentials.Namespace); err != nil {
 		return nil, err
 	}
-	// The gateway rejects two rules sharing a hostname. An allow-only MCP host
-	// is fine when a credential rule for it is not otherwise emitted.
-	for host, what := range allowOnly {
-		if _, ok := p.MCPAuth[host]; ok {
-			continue
-		}
-		if p.MCPShareModelHost && host == p.ModelHost() {
-			continue
-		}
-		if prev, ok := credentialed[host]; ok {
-			return nil, fmt.Errorf("provider_profiles: profile %q egress rule for host %q is declared twice (%s and %s); the gateway rejects two rules sharing a hostname — cover the host with mcp_auth, or set mcp_share_model_host for the model provider's host",
-				name, host, prev, what)
-		}
-	}
-	rules, err := extraGatewayRules(name, p.ExtraGatewayRules, credentialed)
-	if err != nil {
+	p.ExtraRules = rules
+	if err := c.checkProfileHosts(name, p); err != nil {
 		return nil, err
-	}
-	// Extra rules are never overridden, so an agent's credential on one of
-	// their hosts would fail every claim of that agent on this profile.
-	for i, rule := range rules {
-		for _, h := range EgressRuleHostnames(rule) {
-			host := NormalizeHost(h)
-			for _, agentID := range slices.Sorted(maps.Keys(c.Bindings)) {
-				if slices.ContainsFunc(c.Bindings[agentID].Credentials, func(cred HostCredential) bool { return NormalizeHost(cred.Host) == host }) {
-					return nil, fmt.Errorf("agent_bindings: agent %q credential host %q is selected by profile %q extra_gateway_rules[%d]; extra rules extend the rule set but never override a credential",
-						agentID, host, name, i)
-				}
-			}
-		}
 	}
 	return rules, nil
 }
 
-// validateModelProvider checks that model_provider derives a usable model
-// egress rule: a built-in family or a bare gateway hostname.
-func validateModelProvider(name string, p Profile) error {
-	m := NormalizeHost(p.ModelProvider)
-	if m == "" {
-		return nil
-	}
-	if !strings.Contains(m, ".") {
-		if p.ModelHost() == "" {
-			return fmt.Errorf("provider_profiles: profile %q model_provider %q is neither a built-in provider family (anthropic, google, openai, openrouter, mistral) nor a gateway hostname", name, p.ModelProvider)
-		}
-		return nil
-	}
-	// A dotted model_provider becomes a literal rule hostname; anything but a
-	// bare host would never match gateway traffic.
-	if u, err := url.Parse("https://" + m); err != nil || u.Hostname() != m || u.Port() != "" {
-		return fmt.Errorf("provider_profiles: profile %q model_provider %q must be a bare hostname (no scheme, port, or path) or a built-in provider family", name, p.ModelProvider)
-	}
-	if reason := deniedRuleHost(m, true); reason != "" {
-		return fmt.Errorf("provider_profiles: profile %q model_provider %q is not allowed: %s", name, p.ModelProvider, reason)
-	}
-	return nil
-}
-
-// deniedRuleHost returns why host cannot be a derived egress rule's hostname,
-// or "" if it can. The gateway refuses the hostnames deniedEgressHostname
-// lists and allows a wildcard only on pass-through rules.
-func deniedRuleHost(host string, credentialed bool) string {
-	if reason := deniedEgressHostname(host); reason != "" {
-		return reason
-	}
-	if err := checkHostnameWildcard(host); err != nil {
-		return err.Error()
-	}
-	if credentialed && strings.HasPrefix(host, "*.") {
-		return "a credential cannot be injected on a wildcard host; name each host that gets it"
-	}
-	return ""
-}
-
-// mcpAllowOnlyHosts validates the profile's MCP declarations and returns the
-// hosts of its allow-only MCP sources (operator servers and mcp_hosts), each
-// mapped to a description for error messages.
-func mcpAllowOnlyHosts(profile string, p Profile) (map[string]string, error) {
-	hosts := map[string]string{}
+func validateMCP(profile string, p Profile) error {
 	for name, server := range p.MCPServers {
 		if isBlank(name) {
-			return nil, fmt.Errorf("provider_profiles: profile %q mcp_servers has an empty server name", profile)
+			return fmt.Errorf("provider_profiles: profile %q mcp_servers has an empty server name", profile)
 		}
 		u, err := url.Parse(strings.TrimSpace(server.URL))
 		if err != nil || u.Host == "" || u.Scheme != "https" {
-			return nil, fmt.Errorf("provider_profiles: profile %q mcp_servers entry %q has an unusable url %q (must be https)", profile, name, server.URL)
+			return fmt.Errorf("provider_profiles: profile %q mcp_servers entry %q has an unusable url %q (must be https)", profile, name, server.URL)
 		}
-		host := NormalizeHost(u.Hostname())
-		if reason := deniedRuleHost(host, false); reason != "" {
-			return nil, fmt.Errorf("provider_profiles: profile %q mcp_servers entry %q host %q is not allowed: %s", profile, name, host, reason)
-		}
-		if _, ok := hosts[host]; !ok {
-			hosts[host] = fmt.Sprintf("mcp_servers entry %q", name)
+		host := egress.NormalizeHost(u.Hostname())
+		if reason := egress.DeniedHost(host, false); reason != "" {
+			return fmt.Errorf("provider_profiles: profile %q mcp_servers entry %q host %q is not allowed: %s", profile, name, host, reason)
 		}
 	}
 	for host := range p.MCPAuth {
 		if host == "" {
-			return nil, fmt.Errorf("provider_profiles: profile %q mcp_auth has an empty host", profile)
+			return fmt.Errorf("provider_profiles: profile %q mcp_auth has an empty host", profile)
 		}
-		if reason := deniedRuleHost(host, true); reason != "" {
-			return nil, fmt.Errorf("provider_profiles: profile %q mcp_auth host %q is not allowed: %s", profile, host, reason)
+		if reason := egress.DeniedHost(host, true); reason != "" {
+			return fmt.Errorf("provider_profiles: profile %q mcp_auth host %q is not allowed: %s", profile, host, reason)
 		}
-	}
-	for _, host := range p.MCPHosts {
-		if _, ok := hosts[host]; !ok {
-			hosts[host] = "mcp_hosts"
-		}
-	}
-	return hosts, nil
-}
-
-// validateHarness checks the fields whose meaning depends on the harness.
-// Claude Code and Codex send a fixed credential header, so model_auth_header
-// may only name one the CLI actually sends: the gateway leaves a request
-// without the configured header untouched.
-func validateHarness(name string, p Profile) error {
-	if p.TaskImage != "" && !ValidDigest(p.TaskImage) {
-		return fmt.Errorf("provider_profiles: profile %q task_image %q must be pinned by a sha256 digest", name, p.TaskImage)
-	}
-	custom := p.CustomModelHost() != ""
-	header := strings.ToLower(strings.TrimSpace(p.ModelAuthHeader))
-	switch p.Harness {
-	case HarnessOpenCode:
-		return nil
-	case HarnessClaudeCode:
-		if p.ModelFamily() != "anthropic" && !custom {
-			return fmt.Errorf("provider_profiles: profile %q harness claude-code needs model_provider anthropic or an Anthropic-compatible gateway hostname", name)
-		}
-		if header != "" && header != "x-api-key" && (header != "authorization" || !custom) {
-			return fmt.Errorf("provider_profiles: profile %q harness claude-code sends x-api-key, or a bearer Authorization to a gateway; model_auth_header %q is not supported", name, p.ModelAuthHeader)
-		}
-	case HarnessCodex:
-		if !hasFamily(NormalizeHost(p.ModelProvider), "openai") && !custom {
-			return fmt.Errorf("provider_profiles: profile %q harness codex needs model_provider openai or an OpenAI-compatible gateway hostname", name)
-		}
-		if header != "" && header != "authorization" {
-			return fmt.Errorf("provider_profiles: profile %q harness codex authenticates with an Authorization bearer token; model_auth_header %q is not supported", name, p.ModelAuthHeader)
-		}
-		if len(p.AgentConfig) > 0 {
-			return fmt.Errorf("provider_profiles: profile %q harness codex does not support agent_config", name)
-		}
-	default:
-		return fmt.Errorf("provider_profiles: profile %q harness %q must be opencode, claude-code or codex", name, p.Harness)
-	}
-	if len(p.Agents) > 0 {
-		return fmt.Errorf("provider_profiles: profile %q agents is only supported by the opencode harness", name)
 	}
 	return nil
 }
 
-// EffectiveHarness is the profile's harness; a blank one (a profile built in
-// code rather than loaded) means OpenCode.
-func (p Profile) EffectiveHarness() string {
-	if p.Harness == "" {
-		return HarnessOpenCode
-	}
-	return p.Harness
-}
-
-// NativeProvider is the Multica provider type native to the profile's
-// harness, so Multica offers that provider's model and thinking pickers.
-func (p Profile) NativeProvider() string {
-	switch p.EffectiveHarness() {
-	case HarnessClaudeCode:
-		return "claude"
-	case HarnessCodex:
-		return "codex"
-	default:
-		return "opencode"
-	}
-}
-
-// NativeRuntimeName is the display name of the native runtime of profile name.
-func (p Profile) NativeRuntimeName(name string) string {
-	if p.RuntimeName != "" {
-		return p.RuntimeName
-	}
-	label := "OpenCode"
-	switch p.EffectiveHarness() {
-	case HarnessClaudeCode:
-		label = "Claude Code"
-	case HarnessCodex:
-		label = "Codex"
-	}
-	return fmt.Sprintf("%s (AX, %s)", label, name)
-}
-
-// HarnessModel is the model reference the profile's harness expects: OpenCode
-// takes "provider/id[#variant]" as is, the other harnesses take the bare id.
-func (p Profile) HarnessModel(model string) string {
-	if p.EffectiveHarness() == HarnessOpenCode {
-		return model
-	}
-	if _, id, ok := strings.Cut(model, "/"); ok {
-		return id
-	}
-	return model
-}
-
-// TaskImageFor is the task image for a profile: its own override, else
-// ax.task_image.
+// TaskImageFor is the profile's task_image, else ax.task_image.
 func (c Config) TaskImageFor(p Profile) string {
 	if p.TaskImage != "" {
 		return p.TaskImage
@@ -1028,222 +1003,36 @@ func (c Config) TaskImageFor(p Profile) string {
 	return c.AX.TaskImage
 }
 
-// validateAgentConfig checks a raw agent_config fragment: absent or null is
-// fine, otherwise it must be a bounded JSON object without reserved keys.
-// OpenCode's own keys are not checked; its schema moves independently.
+// validateAgentConfig leaves the harness's own keys unchecked since its schema
+// moves independently.
 func validateAgentConfig(profile, harness string, raw json.RawMessage) error {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return nil
 	}
+	caps, _ := agentapi.HarnessCapabilities(harness)
+	if !caps.AgentConfig {
+		return fmt.Errorf("provider_profiles: profile %q harness %s does not support agent_config", profile, harness)
+	}
 	if len(trimmed) > maxAgentConfigBytes {
-		return fmt.Errorf("provider_profiles: profile %q agent_config exceeds %d bytes", profile, maxAgentConfigBytes)
+		return fmt.Errorf("provider_profiles: profile %q agent_config[%s] exceeds %d bytes", profile, harness, maxAgentConfigBytes)
 	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
-		return fmt.Errorf("provider_profiles: profile %q agent_config must be a JSON object", profile)
+		return fmt.Errorf("provider_profiles: profile %q agent_config[%s] must be a JSON object", profile, harness)
 	}
-	if harness != HarnessOpenCode {
-		return nil
-	}
-	for _, reserved := range agentConfigReservedKeys {
+	for _, reserved := range caps.ReservedConfigKeys {
 		if _, ok := object[reserved]; ok {
-			return fmt.Errorf("provider_profiles: profile %q agent_config sets reserved key %q: bridge-owned, written per run", profile, reserved)
+			return fmt.Errorf("provider_profiles: profile %q agent_config[%s] sets reserved key %q: bridge-owned, written per run", profile, harness, reserved)
 		}
 	}
 	return nil
-}
-
-// OpenCodeGateway is one custom gateway projected into OpenCode's provider
-// config, keyed by the OpenCode provider key of the models routed through it.
-type OpenCodeGateway struct {
-	// Profile is the first profile (by name) that contributed the gateway.
-	Profile string
-	BaseURL string
-	// Models are the bare model ids, sorted.
-	Models []string
-}
-
-// OpenCodeGateways collects the custom gateways of every OpenCode profile,
-// merged by provider key so a claim may pick any model the runtime offers.
-// Built-in providers contribute nothing (the image carries their env). The
-// warnings describe profiles that cannot be projected; the error reports one
-// provider key routed through two gateways, which Load rejects.
-func (c Config) OpenCodeGateways() (map[string]OpenCodeGateway, []string, error) {
-	gateways := map[string]OpenCodeGateway{}
-	var warnings []string
-	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {
-		p := c.Profiles[name]
-		host := p.CustomModelHost()
-		if p.EffectiveHarness() != HarnessOpenCode || host == "" {
-			continue
-		}
-		if family := p.ModelAuthFamily(); family != "" {
-			warnings = append(warnings, fmt.Sprintf(
-				"profile %q: custom %s host %q cannot be projected into the OpenCode provider config; "+
-					"the model route needs a built-in host or an openai-compatible gateway", name, family, host))
-			continue
-		}
-		providerKey, modelKey, ok := SplitModelRef(p.Model)
-		if !ok {
-			warnings = append(warnings, fmt.Sprintf("profile %q: model reference %q is not provider/id[#variant]", name, p.Model))
-			continue
-		}
-		baseURL := OpenAICompatibleBaseURL(host)
-		gw, seen := gateways[providerKey]
-		if !seen {
-			gateways[providerKey] = OpenCodeGateway{Profile: name, BaseURL: baseURL, Models: []string{modelKey}}
-			continue
-		}
-		if gw.BaseURL != baseURL {
-			return nil, nil, fmt.Errorf(
-				"profile %q disagrees with profile %q on gateway for OpenCode provider %q: %s vs %s "+
-					"(the OpenCode provider config merges provider blocks across every live profile, so one provider key must name one gateway)",
-				name, gw.Profile, providerKey, gw.BaseURL, baseURL)
-		}
-		if !slices.Contains(gw.Models, modelKey) {
-			gw.Models = append(gw.Models, modelKey)
-			slices.Sort(gw.Models)
-			gateways[providerKey] = gw
-		}
-	}
-	return gateways, warnings, nil
-}
-
-// OpenAICompatibleBaseURL is the API base of a custom gateway host; every
-// openai-compatible gateway the bridge targets serves its API under /v1.
-func OpenAICompatibleBaseURL(host string) string {
-	return "https://" + host + "/v1"
-}
-
-// SplitModelRef splits an OpenCode "provider/id[#variant]" model reference on
-// the first slash into its provider key and model id (variant stripped).
-func SplitModelRef(model string) (providerKey, modelKey string, ok bool) {
-	providerKey, rest, found := strings.Cut(model, "/")
-	modelKey, _, _ = strings.Cut(rest, "#")
-	if !found || providerKey == "" || modelKey == "" || strings.Contains(providerKey, "#") {
-		return "", "", false
-	}
-	return providerKey, modelKey, true
-}
-
-// CustomModelHost is ModelProvider as a gateway hostname: its normalized
-// value when dotted, else "" for a built-in family or an unset provider.
-func (p Profile) CustomModelHost() string {
-	if m := NormalizeHost(p.ModelProvider); strings.Contains(m, ".") {
-		return m
-	}
-	return ""
-}
-
-// ModelHost maps ModelProvider to its API hostname. A dotted value is a
-// literal hostname; known families accept "<family>" and "<family>-...". An
-// unknown undotted value yields "".
-func (p Profile) ModelHost() string {
-	if host := p.CustomModelHost(); host != "" {
-		return host
-	}
-	m := NormalizeHost(p.ModelProvider)
-	switch p.ModelFamily() {
-	case "anthropic":
-		return "api.anthropic.com"
-	case "google":
-		return "generativelanguage.googleapis.com"
-	}
-	switch {
-	case hasFamily(m, "openai"):
-		return "api.openai.com"
-	case hasFamily(m, "openrouter"):
-		return "openrouter.ai"
-	case hasFamily(m, "mistral"):
-		return "api.mistral.ai"
-	default:
-		return ""
-	}
-}
-
-// ModelFamily reports the provider family of ModelProvider: "anthropic",
-// "google", or "" for every other (openai-compatible) provider.
-func (p Profile) ModelFamily() string {
-	m := NormalizeHost(p.ModelProvider)
-	switch {
-	case hasFamily(m, "anthropic"):
-		return "anthropic"
-	case hasFamily(m, "google"), hasFamily(m, "gemini"):
-		return "google"
-	default:
-		return ""
-	}
-}
-
-// ModelAuthFamily reports which dedicated auth header the model provider
-// uses after ModelAuthHeader overrides: "anthropic" (x-api-key), "google"
-// (x-goog-api-key), or "" for Authorization/Bearer. Header names are
-// case-insensitive.
-func (p Profile) ModelAuthFamily() string {
-	switch strings.ToLower(strings.TrimSpace(p.ModelAuthHeader)) {
-	case "":
-		return p.ModelFamily()
-	case "x-api-key":
-		return "anthropic"
-	case "x-goog-api-key":
-		return "google"
-	default:
-		return ""
-	}
-}
-
-func hasFamily(provider, family string) bool {
-	return provider == family || strings.HasPrefix(provider, family+"-")
-}
-
-// AuthHeader applies the credential header defaults shared by MCP and
-// agent-scoped credentials: no header means "Authorization" with a "Bearer "
-// prefix unless a prefix is given; a named header is sent with prefix as is.
-func AuthHeader(header, prefix string) (string, string) {
-	if header == "" {
-		return "Authorization", cmp.Or(prefix, "Bearer ")
-	}
-	return header, prefix
-}
-
-// AuthHeader is the header and value prefix the gateway replaces for c.
-func (c HostAuth) AuthHeader() (header, prefix string) {
-	return AuthHeader(c.Header, c.Prefix)
-}
-
-// GitAuthHeader is the header and value prefix the gateway replaces for a
-// git host: "Authorization: Basic " unless git_auth overrides it.
-func (p Profile) GitAuthHeader(host string) (header, prefix string) {
-	c := p.GitAuth[host]
-	if c.Header == "" {
-		return "Authorization", cmp.Or(c.Prefix, "Basic ")
-	}
-	return c.Header, c.Prefix
-}
-
-// AuthHeader is the header and value prefix the gateway replaces for c.
-func (c HostCredential) AuthHeader() (header, prefix string) {
-	return AuthHeader(c.Header, c.Prefix)
 }
 
 func isBlank(s string) bool {
 	return strings.TrimSpace(s) == ""
 }
 
-// LoopbackHost reports whether host is localhost, a localhost subdomain
-// (RFC 6761) or a loopback IP.
-func LoopbackHost(host string) bool {
-	host = strings.ToLower(host)
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-// mapJSONError rewrites encoding/json's `json: unknown field "x"` error into
-// the canonical unknown-key error and passes other errors through.
 func mapJSONError(err error) error {
 	if _, key, found := strings.Cut(err.Error(), `unknown field "`); found {
 		if key, _, _ := strings.Cut(key, `"`); key != "" {

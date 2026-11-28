@@ -7,31 +7,32 @@ import (
 	"fmt"
 	"net/url"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
+	"github.com/fayusohenson/multica-ax/internal/prompt"
 )
 
 // Artifact delivery limits. Reads may be retried; uploads never are, because
 // an ambiguous upload response may have succeeded.
 const (
 	maxArtifactsPerTurn  = 10
-	maxArtifactBytes     = 10 << 20
+	maxArtifactBytes     = agentclient.MaxFileContentBytes
 	artifactReadTimeout  = 20 * time.Second
 	artifactReadAttempts = 3
 )
+
+var artifactReasonTooLarge = fmt.Sprintf("not attached because it exceeds the %d MB limit", maxArtifactBytes>>20)
 
 // Notice reasons appended to the reply for files that were not attached.
 const (
 	artifactReasonUnconfirmed      = "delivery could not be confirmed; check the attachments before retrying"
 	artifactReasonRefused          = "not attached because Multica refused the upload"
-	artifactReasonNotSaved         = "not attached because Multica could not save the attachment"
 	artifactReasonNotOffered       = "not attached because the agent did not offer the file for download"
-	artifactReasonTooLarge         = "not attached because it exceeds the 10 MB limit"
 	artifactReasonUnreadable       = "not attached because the file could not be read"
 	artifactReasonOutsideWorkspace = "not attached because it is outside the session workspace"
 	// The task credential is never persisted, so a restarted bridge cannot
@@ -39,22 +40,17 @@ const (
 	artifactReasonCredentialMissing = "not attached because the task credential is unavailable after a restart"
 )
 
-type artifactNotice struct {
-	name   string
-	reason string
-}
-
-// deliverArtifacts reads the turn's files through the provider session and
+// deliverArtifacts reads the turn's unique files through the session and
 // uploads them to Multica with the task credential. A file that cannot be
 // attached gets a notice in the returned reply; only context cancellation is
 // an error.
-func (o *Orchestrator) deliverArtifacts(ctx context.Context, r *journal.Run, task multicaclient.Task, sess provider.Session, reply string, files []provider.FileRef) (string, error) {
-	var notices []artifactNotice
-	for i, file := range uniqueArtifacts(files) {
+func (o *Orchestrator) deliverArtifacts(ctx context.Context, r *journal.Run, task multicaclient.Task, sess Session, reply string, files []agentapi.File) (string, error) {
+	var notices []prompt.FileNotice
+	for i, file := range files {
 		if ctx.Err() != nil {
 			break
 		}
-		source := resolveArtifactSource(file)
+		source := resolveArtifactSource(file, sess.Workdir())
 		name := artifactName(file, source)
 		reason := source.reason
 		switch {
@@ -64,11 +60,11 @@ func (o *Orchestrator) deliverArtifacts(ctx context.Context, r *journal.Run, tas
 			reason = o.deliverArtifact(ctx, task, sess, source, name)
 		}
 		if reason != "" {
-			notices = append(notices, artifactNotice{name: name, reason: reason})
+			notices = append(notices, prompt.FileNotice{Name: name, Reason: reason})
 		}
 	}
 
-	reply = appendArtifactNotices(reply, notices)
+	reply = prompt.WithFileNotices(reply, notices)
 	if err := ctx.Err(); err != nil {
 		return reply, fmt.Errorf("orchestrator: deliver artifacts for run %q: %w", r.ID, err)
 	}
@@ -77,7 +73,7 @@ func (o *Orchestrator) deliverArtifacts(ctx context.Context, r *journal.Run, tas
 
 // deliverArtifact transfers one resolved file and returns a notice reason, or
 // "" on success.
-func (o *Orchestrator) deliverArtifact(ctx context.Context, task multicaclient.Task, sess provider.Session, source artifactSource, name string) string {
+func (o *Orchestrator) deliverArtifact(ctx context.Context, task multicaclient.Task, sess Session, source artifactSource, name string) string {
 	fctx, cancel := context.WithTimeout(ctx, artifactReadTimeout)
 	defer cancel()
 
@@ -95,7 +91,7 @@ func (o *Orchestrator) deliverArtifact(ctx context.Context, task multicaclient.T
 		return ""
 	}
 
-	id, err := o.multica.UploadAttachment(fctx, task, name, data)
+	_, err := o.multica.UploadAttachment(fctx, task, name, data)
 	switch {
 	case errors.Is(err, multicaclient.ErrTaskCredentialRequired):
 		// The upload was never sent, so this is a definite skip.
@@ -103,17 +99,16 @@ func (o *Orchestrator) deliverArtifact(ctx context.Context, task multicaclient.T
 	case err != nil && definitivelyRefused(err):
 		return artifactReasonRefused
 	case err != nil:
-		// The upload may have succeeded; never retry it.
+		// The upload may have succeeded (an empty attachment id included);
+		// never retry it.
 		return artifactReasonUnconfirmed
-	case strings.TrimSpace(id) == "":
-		return artifactReasonNotSaved
 	}
 	return ""
 }
 
 // readArtifact reads a workspace file, retrying only clearly transient
 // failures. A partial response is terminal: a timeout may hide a slow success.
-func readArtifact(ctx, fctx context.Context, sess provider.Session, p string) ([]byte, string) {
+func readArtifact(ctx, fctx context.Context, sess Session, p string) ([]byte, string) {
 	var (
 		data     []byte
 		err      error
@@ -129,7 +124,7 @@ func readArtifact(ctx, fctx context.Context, sess provider.Session, p string) ([
 	switch {
 	case err == nil:
 		return data, ""
-	case errors.Is(err, provider.ErrFileUnavailable):
+	case errors.Is(err, agentclient.ErrFileUnavailable):
 		return nil, artifactReasonNotOffered
 	case attempts == artifactReadAttempts:
 		return nil, fmt.Sprintf("not attached because the file could not be read after %d attempts", artifactReadAttempts)
@@ -145,22 +140,8 @@ func transientArtifactReadError(fctx, ctx context.Context, err error) bool {
 	return ctx.Err() == nil && fctx.Err() == nil &&
 		!errors.Is(err, context.DeadlineExceeded) &&
 		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, provider.ErrSessionClosed) &&
-		!errors.Is(err, provider.ErrFileUnavailable)
-}
-
-func uniqueArtifacts(files []provider.FileRef) []provider.FileRef {
-	seen := make(map[string]bool, len(files))
-	unique := make([]provider.FileRef, 0, len(files))
-	for _, file := range files {
-		uri := strings.TrimSpace(file.URI)
-		if uri == "" || seen[uri] {
-			continue
-		}
-		seen[uri] = true
-		unique = append(unique, file)
-	}
-	return unique
+		!errors.Is(err, agentclient.ErrSessionClosed) &&
+		!errors.Is(err, agentclient.ErrFileUnavailable)
 }
 
 // artifactSource is what one file reference resolves to: inline data (a
@@ -175,7 +156,7 @@ type artifactSource struct {
 // resolveArtifactSource maps a provider file reference (a data: URI, a
 // file:// URI or a plain path) to a transferable source. Only paths inside
 // the workspace can be read through the session.
-func resolveArtifactSource(file provider.FileRef) artifactSource {
+func resolveArtifactSource(file agentapi.File, workdir string) artifactSource {
 	uri := strings.TrimSpace(file.URI)
 	if rest, ok := strings.CutPrefix(uri, "data:"); ok {
 		meta, payload, found := strings.Cut(rest, ",")
@@ -198,10 +179,10 @@ func resolveArtifactSource(file provider.FileRef) artifactSource {
 		p = u.Path
 	}
 	switch {
-	case p == workspaceDir:
+	case p == workdir:
 		p = "."
-	case strings.HasPrefix(p, workspaceDir+"/"):
-		p = strings.TrimPrefix(p, workspaceDir+"/")
+	case strings.HasPrefix(p, workdir+"/"):
+		p = strings.TrimPrefix(p, workdir+"/")
 	case strings.HasPrefix(p, "/"):
 		return artifactSource{reason: artifactReasonOutsideWorkspace}
 	}
@@ -215,8 +196,7 @@ func resolveArtifactSource(file provider.FileRef) artifactSource {
 	return artifactSource{path: cleaned}
 }
 
-// artifactName is the upload and notice name for one artifact.
-func artifactName(file provider.FileRef, source artifactSource) string {
+func artifactName(file agentapi.File, source artifactSource) string {
 	name := strings.TrimSpace(file.Name)
 	if name == "" && source.path != "" {
 		name = path.Base(source.path)
@@ -226,28 +206,4 @@ func artifactName(file provider.FileRef, source artifactSource) string {
 		return "attachment"
 	}
 	return name
-}
-
-// artifactNoticeName renders a notice name as inert Markdown: quoted, with
-// code-span and link characters escaped.
-func artifactNoticeName(name string) string {
-	return artifactNoticeEscaper.Replace(strconv.Quote(name))
-}
-
-var artifactNoticeEscaper = strings.NewReplacer("`", "\\`", "[", "\\[", "]", "\\]")
-
-func appendArtifactNotices(reply string, notices []artifactNotice) string {
-	if len(notices) == 0 {
-		return reply
-	}
-	var b strings.Builder
-	b.WriteString(reply)
-	if strings.TrimSpace(reply) != "" {
-		b.WriteString("\n\n")
-	}
-	b.WriteString("Files not attached:")
-	for _, notice := range notices {
-		fmt.Fprintf(&b, "\n- %s: %s", artifactNoticeName(notice.name), notice.reason)
-	}
-	return b.String()
 }

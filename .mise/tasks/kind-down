@@ -17,4 +17,4 @@ fi
 
 rm -rf "${ROOT}/.state/bin" "${ROOT}/.state/.kind-config.yaml" "${ROOT}/.state/.kubeconfig" \
   "${ROOT}/.state/.fixture-agent-image" "${ROOT}/.state/.opencode-mock-model-image" \
-  "${ROOT}/.state/.claude-code-image" "${ROOT}/.state/.codex-image" "${ROOT}/.state/.multica-backend"
+  "${ROOT}/.state/.task-image" "${ROOT}/.state/.multica-backend"

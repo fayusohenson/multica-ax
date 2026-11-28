@@ -6,16 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
-	"io/fs"
 	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -47,6 +40,7 @@ type fixture struct {
 
 	createBody map[string]any
 	promptBody map[string]any
+	modelBody  map[string]any
 
 	attachStatus int
 	attachID     string
@@ -137,6 +131,18 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 		f.promptBody = body
 		f.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"id": fixturePromptID}})
+
+	case r.Method == http.MethodPost && r.URL.Path == "/api/session/"+fixtureSessionID+"/model":
+		body, err := decodeJSON(r.Body)
+		if err != nil {
+			f.recordError(fmt.Errorf("decode model body: %w", err))
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		f.modelBody = body
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
 
 	case r.Method == http.MethodGet && r.URL.Path == "/api/event":
 		if r.URL.RawQuery != "" {
@@ -278,7 +284,6 @@ func eventSeqs(events []agentapi.Event) []int64 {
 	return seqs
 }
 
-// nextEvent waits for one event.
 func nextEvent(t *testing.T, ch <-chan agentapi.Event) agentapi.Event {
 	t.Helper()
 	select {
@@ -290,7 +295,6 @@ func nextEvent(t *testing.T, ch <-chan agentapi.Event) agentapi.Event {
 	}
 }
 
-// requireClosed waits for ch to close.
 func requireClosed(t *testing.T, ch <-chan agentapi.Event) {
 	t.Helper()
 	select {
@@ -508,8 +512,8 @@ func TestEventsSumUsagePerModel(t *testing.T) {
 		sseEvent(10, eventStepEnded, fixtureSessionID, map[string]any{"assistantMessageID": "msg_5", "cost": "not a number"}),
 	}
 	want := []agentapi.Usage{
-		{Model: "anthropic/claude-sonnet-4-5", InputTokens: 1800, OutputTokens: 250, CacheReadTokens: 17200, CacheWriteTokens: 1200, CostUSDTicks: 134_000_000},
-		{Model: "anthropic/claude-haiku-4-5", InputTokens: 12000, OutputTokens: 400, CostUSDTicks: 20_000_000},
+		{Model: "anthropic/claude-sonnet-4-5", InputTokens: 1800, OutputTokens: 250, CacheReadTokens: 17200, CacheWriteTokens: 1200},
+		{Model: "anthropic/claude-haiku-4-5", InputTokens: 12000, OutputTokens: 400},
 	}
 	tests := []struct {
 		name     string
@@ -533,16 +537,15 @@ func TestEventsSumUsagePerModel(t *testing.T) {
 	}
 }
 
+// Usage counted after a terminal event does not change the usage it carried.
 func TestEventsTerminalUsageIsACopy(t *testing.T) {
-	out := make(chan agentapi.Event, 1)
-	r := &eventReader{sessionID: fixtureSessionID, out: out}
-	step := sseEvent(1, eventStepEnded, fixtureSessionID, map[string]any{
+	step := "data: " + sseEvent(1, eventStepEnded, fixtureSessionID, map[string]any{
 		"assistantMessageID": "msg_1", "model": map[string]any{"providerID": "p", "id": "m"}, "tokens": map[string]any{"input": 10},
-	})
-	require.True(t, r.dispatch(t.Context(), step))
-	require.True(t, r.dispatch(t.Context(), sseEvent(2, eventExecutionSucceeded, fixtureSessionID, nil)))
-	require.True(t, r.dispatch(t.Context(), step))
-	require.Equal(t, []agentapi.Usage{{Model: "p/m", InputTokens: 10}}, (<-out).Usage)
+	}) + "\n\n"
+	end := "data: " + sseEvent(2, eventExecutionSucceeded, fixtureSessionID, nil) + "\n\n"
+	events := readFrames(t, strings.NewReader(step+end+step))
+	require.Len(t, events, 1)
+	require.Equal(t, []agentapi.Usage{{Model: "p/m", InputTokens: 10}}, events[0].Usage)
 }
 
 func TestEventsHTTPError(t *testing.T) {
@@ -814,114 +817,4 @@ func TestModelRefParsing(t *testing.T) {
 		require.NoError(t, err, "input %q", test.input)
 		require.Equal(t, test.want, got, "input %q", test.input)
 	}
-}
-
-// TestEventNamesAreConstants pins the V2 event strings and checks no other Go
-// file under internal/ spells them as literals. The expected strings live in
-// testdata so this file does not contain them itself.
-func TestEventNamesAreConstants(t *testing.T) {
-	want := loadEventNames(t)
-	require.NotEmpty(t, want)
-
-	assertEventConstants(t, want)
-	assertNoEventNameLiterals(t, want)
-}
-
-func loadEventNames(t *testing.T) map[string]string {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "event_names.json"))
-	require.NoError(t, err)
-	var want map[string]string
-	require.NoError(t, json.Unmarshal(raw, &want))
-	return want
-}
-
-func assertEventConstants(t *testing.T, want map[string]string) {
-	t.Helper()
-	file, err := parseGoFile("events.go")
-	require.NoError(t, err)
-
-	got := map[string]string{}
-	for _, decl := range file.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.CONST {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			valueSpec, ok := spec.(*ast.ValueSpec)
-			if !ok {
-				continue
-			}
-			for i, name := range valueSpec.Names {
-				if i >= len(valueSpec.Values) {
-					continue
-				}
-				literal, ok := valueSpec.Values[i].(*ast.BasicLit)
-				if !ok || literal.Kind != token.STRING {
-					continue
-				}
-				value, err := strconv.Unquote(literal.Value)
-				require.NoError(t, err)
-				got[name.Name] = value
-			}
-		}
-	}
-	require.Equal(t, want, got)
-}
-
-func assertNoEventNameLiterals(t *testing.T, want map[string]string) {
-	t.Helper()
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	require.NoError(t, err)
-	eventsPath, err := filepath.Abs("events.go")
-	require.NoError(t, err)
-
-	known := make(map[string]struct{}, len(want))
-	for _, name := range want {
-		known[name] = struct{}{}
-	}
-
-	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return err
-		}
-		if absolute == eventsPath {
-			return nil
-		}
-		file, err := parseGoFile(path)
-		if err != nil {
-			return err
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			literal, ok := node.(*ast.BasicLit)
-			if !ok || literal.Kind != token.STRING {
-				return true
-			}
-			value, err := strconv.Unquote(literal.Value)
-			if err != nil {
-				return true
-			}
-			if _, ok := known[value]; ok {
-				t.Errorf("%s: event name literal %q must live as a constant in events.go", path, value)
-			}
-			return true
-		})
-		return nil
-	})
-	require.NoError(t, err)
-}
-
-func parseGoFile(path string) (*ast.File, error) {
-	source, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return parser.ParseFile(token.NewFileSet(), path, source, 0)
 }

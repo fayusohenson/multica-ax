@@ -53,7 +53,7 @@ func TestRunStartFailure(t *testing.T) {
 // turn past the grace period nor survive it.
 func TestRunDoesNotWaitForGrandchildrenHoldingStdout(t *testing.T) {
 	waitDelay = 200 * time.Millisecond
-	t.Cleanup(func() { waitDelay = AbortGrace })
+	t.Cleanup(func() { waitDelay = abortGrace })
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	bin := script(t, "sleep 30 &\necho $! > "+pidFile+"\necho done\n")
 
@@ -112,12 +112,6 @@ func TestLinkSkills(t *testing.T) {
 	target, err := os.Readlink(filepath.Join(dst, "review"))
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(perRun, "review"), target, "the first directory wins")
-}
-
-func TestCompactJSON(t *testing.T) {
-	require.Equal(t, `{"a":1}`, CompactJSON([]byte(" {\"a\": 1}\n")))
-	require.Equal(t, "not json", CompactJSON([]byte(" not json ")))
-	require.Equal(t, "", CompactJSON(nil))
 }
 
 // Only a session the CLI no longer has starts over; any other pre-output

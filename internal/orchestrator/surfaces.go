@@ -10,57 +10,38 @@ import (
 
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-)
-
-// Squad-leader evaluation outcomes.
-const (
-	outcomeAction   = "action"
-	outcomeNoAction = "no_action"
-	outcomeFailed   = "failed"
-)
-
-const (
-	issueStatusTodo     = "todo"
-	issueStatusBacklog  = "backlog"
-	issueStatusProgress = "in_progress"
-	issueStatusReview   = "in_review"
+	"github.com/fayusohenson/multica-ax/internal/prompt"
 )
 
 // onStart applies the run's surface semantics before the turn: a todo or
-// backlog issue moves to in_progress. Chat and squad runs touch nothing.
+// backlog issue moves to in_progress.
 func (o *Orchestrator) onStart(ctx context.Context, r *journal.Run, task multicaclient.Task) error {
-	if r.Kind != journal.RunKindIssue {
+	if !kindOf(r.Kind).ownsIssue {
 		return nil
 	}
-	if task.IssueStatus != issueStatusTodo && task.IssueStatus != issueStatusBacklog {
+	if task.IssueStatus != multicaclient.IssueTodo && task.IssueStatus != multicaclient.IssueBacklog {
 		return nil
 	}
-	if err := o.multica.SetIssueStatus(ctx, task, issueStatusProgress, r.IssueRevision); err != nil {
+	if err := o.multica.SetIssueStatus(ctx, task, multicaclient.IssueInProgress, r.IssueRevision); err != nil {
 		// A revision conflict means someone else moved the issue first.
-		if isRevisionConflict(err) {
+		if multicaclient.IsConflict(err) {
 			return nil
 		}
-		return fmt.Errorf("orchestrator: move issue to %s for run %q: %w", issueStatusProgress, r.ID, err)
+		return fmt.Errorf("orchestrator: move issue to %s for run %q: %w", multicaclient.IssueInProgress, r.ID, err)
 	}
 	// The write bumped the revision; refresh it so the finalize transition
 	// passes the optimistic guard. On failure finalize sends the stale marker
 	// and its 409 is treated as success.
-	if hydrated, err := o.multica.HydrateIssue(ctx, task); err == nil {
-		r.IssueRevision = hydrated.IssueRevision
-	} else {
-		o.logger.Warn("re-hydrate issue after status transition failed; finalize may be rejected",
-			"run", r.ID, "error", err)
+	hydrated, err := o.multica.HydrateIssue(ctx, task)
+	if err == nil {
+		err = o.update(ctx, r, func(rr *journal.Run) error {
+			rr.IssueRevision = hydrated.IssueRevision
+			return nil
+		})
 	}
-	return nil
-}
-
-// onFinalize applies the run's surface semantics after a successful turn.
-func (o *Orchestrator) onFinalize(ctx context.Context, r *journal.Run, task multicaclient.Task, finalText string) error {
-	switch r.Kind {
-	case journal.RunKindIssue:
-		return o.finalizeIssue(ctx, r, task)
-	case journal.RunKindSquad:
-		return o.finalizeSquad(ctx, r, task, finalText)
+	if err != nil {
+		o.logger.Warn("refresh issue revision after status transition failed; finalize may be rejected",
+			"run", r.ID, "error", err)
 	}
 	return nil
 }
@@ -72,8 +53,8 @@ func (o *Orchestrator) finalizeIssue(ctx context.Context, r *journal.Run, task m
 	if r.IssueRevision == "" {
 		return nil
 	}
-	if err := o.multica.SetIssueStatus(ctx, task, issueStatusReview, r.IssueRevision); err != nil && !isRevisionConflict(err) {
-		return fmt.Errorf("orchestrator: move issue to %s for run %q: %w", issueStatusReview, r.ID, err)
+	if err := o.multica.SetIssueStatus(ctx, task, multicaclient.IssueInReview, r.IssueRevision); err != nil && !multicaclient.IsConflict(err) {
+		return fmt.Errorf("orchestrator: move issue to %s for run %q: %w", multicaclient.IssueInReview, r.ID, err)
 	}
 	return nil
 }
@@ -85,7 +66,7 @@ func (o *Orchestrator) finalizeSquad(ctx context.Context, r *journal.Run, task m
 	if task.IssueID == "" {
 		return fmt.Errorf("orchestrator: squad run %q has no issue id to deliver to", r.ID)
 	}
-	eval, delegation, err := parseLeaderTurn(finalText)
+	eval, delegation, err := prompt.ParseLeaderTurn(finalText)
 	if err != nil {
 		return err
 	}
@@ -94,7 +75,7 @@ func (o *Orchestrator) finalizeSquad(ctx context.Context, r *journal.Run, task m
 	}
 
 	switch eval.Outcome {
-	case outcomeAction:
+	case multicaclient.OutcomeAction:
 		triggered, err := o.multica.PostComment(ctx, task, delegation)
 		if err != nil {
 			return fmt.Errorf("orchestrator: post squad delegation for run %q: %w", r.ID, err)
@@ -103,14 +84,10 @@ func (o *Orchestrator) finalizeSquad(ctx context.Context, r *journal.Run, task m
 			reason := delegationBlockedReason(blocked)
 			return o.failSquadDelivery(ctx, r, task, reason, errors.New(reason))
 		}
-	case outcomeFailed:
+	case multicaclient.OutcomeFailed:
 		return o.failSquadDelivery(ctx, r, task, eval.Reason,
 			fmt.Errorf("orchestrator: squad leader reported failure for run %q: %s", r.ID, eval.Reason))
 	}
-	return o.recordEvaluation(ctx, r, task, eval)
-}
-
-func (o *Orchestrator) recordEvaluation(ctx context.Context, r *journal.Run, task multicaclient.Task, eval multicaclient.Evaluation) error {
 	if err := o.multica.RecordSquadEvaluation(ctx, task, eval); err != nil {
 		return fmt.Errorf("orchestrator: record squad evaluation for run %q: %w", r.ID, err)
 	}
@@ -120,17 +97,11 @@ func (o *Orchestrator) recordEvaluation(ctx context.Context, r *journal.Run, tas
 // failSquadDelivery records a failed evaluation and returns failure, joined
 // with the record error if that failed too.
 func (o *Orchestrator) failSquadDelivery(ctx context.Context, r *journal.Run, task multicaclient.Task, reason string, failure error) error {
-	eval := multicaclient.Evaluation{Outcome: outcomeFailed, Reason: reason}
-	if err := o.recordEvaluation(ctx, r, task, eval); err != nil {
-		return errors.Join(failure, err)
+	eval := multicaclient.Evaluation{Outcome: multicaclient.OutcomeFailed, Reason: reason}
+	if err := o.multica.RecordSquadEvaluation(ctx, task, eval); err != nil {
+		return errors.Join(failure, fmt.Errorf("orchestrator: record squad evaluation for run %q: %w", r.ID, err))
 	}
 	return failure
-}
-
-// isRevisionConflict reports whether err is the server's 409 revision guard.
-func isRevisionConflict(err error) bool {
-	apiErr, ok := errors.AsType[*multicaclient.APIError](err)
-	return ok && apiErr.Status == http.StatusConflict
 }
 
 // definitivelyRefused reports whether err is a 4xx rejection that a retry
@@ -142,55 +113,14 @@ func definitivelyRefused(err error) bool {
 		apiErr.Status != http.StatusTooManyRequests
 }
 
-// Squad leader turn grammar, matching the upstream parser: case-insensitive,
-// leading whitespace allowed, Markdown emphasis tolerated.
-var (
-	leaderOutcomeLine = regexp.MustCompile(`(?im)^\s*\**OUTCOME\**\s*:\s*\**\s*(action|no_action|failed)\b.*$`)
-	leaderReasonLine  = regexp.MustCompile(`(?im)^\s*\**REASON\**\s*:\s*\**\s*(.*)$`)
-	mentionLinkLine   = regexp.MustCompile(`\[([^\]]*)\]\(mention://([^/)]+)/([^)]+)\)`)
-)
-
-var errDelegationCommentMissing = errors.New("the squad leader reported action without a delegation comment")
-
-// parseLeaderTurn parses a squad leader's final message into the evaluation
-// and the delegation comment. Without an OUTCOME line the whole text is an
-// action delegation, as upstream does. A REASON line counts only when nothing
-// but whitespace separates it from the OUTCOME line. no_action never carries a
-// comment, and an action without one is an error.
-func parseLeaderTurn(finalText string) (multicaclient.Evaluation, string, error) {
-	m := leaderOutcomeLine.FindStringSubmatchIndex(finalText)
-	if m == nil {
-		delegation := strings.TrimSpace(finalText)
-		if delegation == "" {
-			return multicaclient.Evaluation{Outcome: outcomeAction}, "", errDelegationCommentMissing
-		}
-		return multicaclient.Evaluation{Outcome: outcomeAction}, delegation, nil
-	}
-
-	eval := multicaclient.Evaluation{Outcome: strings.ToLower(finalText[m[2]:m[3]])}
-	rest := finalText[m[1]:]
-	afterOutcome := strings.TrimLeft(rest, " \t\r\n")
-	if rm := leaderReasonLine.FindStringSubmatchIndex(afterOutcome); rm != nil && rm[0] == 0 {
-		eval.Reason = strings.TrimSpace(strings.Trim(strings.TrimSpace(afterOutcome[rm[2]:rm[3]]), "*"))
-		rest = afterOutcome[rm[1]:]
-	}
-
-	delegation := strings.TrimSpace(rest)
-	if eval.Outcome == outcomeNoAction {
-		delegation = ""
-	}
-	if eval.Outcome == outcomeAction && delegation == "" {
-		return eval, "", errDelegationCommentMissing
-	}
-	return eval, delegation, nil
-}
+var mentionLinkLine = regexp.MustCompile(`\[([^\]]*)\]\(mention://([^/)]+)/([^)]+)\)`)
 
 // blockedDelegations renders the blocked trigger outcomes of a comment as
 // "<label> (<reason_code>)".
 func blockedDelegations(delegation string, outcomes []multicaclient.TriggerOutcome) []string {
 	var blocked []string
 	for _, to := range outcomes {
-		if to.Status == "blocked" {
+		if to.Status == multicaclient.TriggerBlocked {
 			blocked = append(blocked, triggerLabel(delegation, to)+" ("+to.ReasonCode+")")
 		}
 	}

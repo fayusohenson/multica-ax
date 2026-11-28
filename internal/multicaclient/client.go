@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -15,13 +16,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/gorilla/websocket"
 
-	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/identity"
+	"github.com/fayusohenson/multica-ax/internal/loopback"
 	"github.com/fayusohenson/multica-ax/internal/version"
 )
 
@@ -37,20 +40,26 @@ const (
 // server's stale threshold.
 var heartbeatTimeout = 10 * time.Second
 
+// maxConcurrentHeartbeats bounds the heartbeats in flight per tick.
+const maxConcurrentHeartbeats = 8
+
 // clientCapabilities are sent as X-Client-Capabilities on every request: the
 // claim shapes (coalesced comments, skill refs, quick-create source context,
 // doc discussions, joined wakeups) the bridge understands.
 const clientCapabilities = "coalesced-comments-v1,skill-bundles-v1,source_context_quick_create_v1,doc-comment-v1,joined-wakeups-v1"
 
-type client struct {
+type api struct {
 	base     string
 	token    string
 	wsID     string
-	name     string
 	hc       *http.Client
 	wsDialer *websocket.Dialer
+}
 
-	// runtimes are the registered runtimes, sorted by profile.
+type client struct {
+	*api
+
+	// runtimes is sorted by profile then harness and never empty.
 	runtimes []RegisteredRuntime
 
 	// wake carries task_available hints to ClaimLoop; wakeUp reports
@@ -79,26 +88,32 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("multica: too many redirects")
 	}
-	if req.URL.Scheme != "https" && (req.URL.Scheme != "http" || !config.LoopbackHost(req.URL.Hostname())) {
+	if !loopback.AllowedURL(req.URL) {
 		return errors.New("multica: insecure redirect")
 	}
 	return nil
 }
 
-// New returns a client for cfg.Multica; a nil hc selects a client with
-// transport timeouts and the redirect guard.
-func New(cfg config.Config, hc *http.Client) Client {
+// Settings are the Multica server, the bridge's MULTICA_TOKEN and its
+// workspace.
+type Settings struct {
+	ServerURL   string
+	Token       string
+	WorkspaceID string
+}
+
+// New returns the API for s; a nil hc selects a client with transport
+// timeouts and the redirect guard.
+func New(s Settings, hc *http.Client) API {
 	if hc == nil {
 		hc = newHTTPClient()
 	}
-	return &client{
-		base:     strings.TrimRight(cfg.Multica.ServerURL, "/"),
-		token:    cfg.Multica.Token,
-		wsID:     cfg.Multica.WorkspaceID,
-		name:     cfg.Multica.BridgeName,
+	return &api{
+		base:     strings.TrimRight(s.ServerURL, "/"),
+		token:    s.Token,
+		wsID:     s.WorkspaceID,
 		hc:       hc,
 		wsDialer: newWakeDialer(),
-		wake:     make(chan struct{}, 1),
 	}
 }
 
@@ -141,22 +156,25 @@ func IsAccessLost(err error) bool {
 	return false
 }
 
+// setAuth sets the bearer token and workspace headers every authenticated
+// call carries.
+func (c *api) setAuth(h http.Header, token string) {
+	h.Set("Authorization", "Bearer "+token)
+	if c.wsID != "" {
+		h.Set("X-Workspace-ID", c.wsID)
+	}
+}
+
 // newRequest builds an API request authenticated with token, or with the
 // bridge's MULTICA_TOKEN when token is empty.
-func (c *client) newRequest(ctx context.Context, method, path, token string, body io.Reader) (*http.Request, error) {
+func (c *api) newRequest(ctx context.Context, method, path, token string, body io.Reader) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
 		return nil, errors.New("multica: build request failed")
 	}
-	if token == "" {
-		token = c.token
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	c.setAuth(req.Header, cmp.Or(token, c.token))
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Client-Capabilities", clientCapabilities)
-	if c.wsID != "" {
-		req.Header.Set("X-Workspace-ID", c.wsID)
-	}
 	return req, nil
 }
 
@@ -164,7 +182,7 @@ func (c *client) newRequest(ctx context.Context, method, path, token string, bod
 // ctx.Err(), or transportErr wrapping the cause for transport failures,
 // *APIError (reporting path) for non-2xx. The caller must drainClose the body
 // on success.
-func (c *client) send(req *http.Request, path, transportErr string) (*http.Response, error) {
+func (c *api) send(req *http.Request, path, transportErr string) (*http.Response, error) {
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if ctxErr := req.Context().Err(); ctxErr != nil {
@@ -190,7 +208,7 @@ func drainClose(body io.ReadCloser) {
 }
 
 // do sends a JSON request and decodes the response into out when non-nil.
-func (c *client) do(ctx context.Context, method, path, token string, body, out any) error {
+func (c *api) do(ctx context.Context, method, path, token string, body, out any) error {
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -235,36 +253,46 @@ func issuePath(task Task) string {
 	return "/api/issues/" + url.PathEscape(task.IssueID)
 }
 
-// RegisterNative registers each runtime under its own daemon ID, since
-// Multica keys runtime rows on (workspace, daemon, provider).
-func (c *client) RegisterNative(ctx context.Context, req RegisterRequest, runtimes []NativeRuntime) ([]RegisteredRuntime, error) {
-	out := make([]RegisteredRuntime, 0, len(runtimes))
-	for _, n := range runtimes {
-		id, err := c.register(ctx, req, NativeDaemonID(req.WorkspaceID, c.name, n.Profile), n.Name, n.Provider)
-		if err != nil {
-			return nil, fmt.Errorf("multica: register runtime of profile %q: %w", n.Profile, err)
-		}
-		out = append(out, RegisteredRuntime{ID: id, Profile: n.Profile, Provider: n.Provider})
+// Register registers each profile as one Multica host. Multica keys runtime
+// rows on (workspace, daemon, provider), so responses match by provider.
+func (c *api) Register(ctx context.Context, hosts []identity.Host) (Client, error) {
+	if len(hosts) == 0 {
+		return nil, errors.New("multica: no hosts to register")
 	}
-	c.runtimes = out
-	return out, nil
+	var out []RegisteredRuntime
+	for _, p := range hosts {
+		ids, err := c.register(ctx, p)
+		if err != nil {
+			return nil, fmt.Errorf("multica: register runtimes of profile %q: %w", p.Profile, err)
+		}
+		for _, rt := range p.Runtimes {
+			out = append(out, RegisteredRuntime{ID: ids[rt.Provider], Profile: p.Profile, Harness: rt.Harness, Provider: rt.Provider})
+		}
+	}
+	return &client{api: c, runtimes: out, wake: make(chan struct{}, 1)}, nil
 }
 
-// register registers one cloud runtime and returns its ID.
-func (c *client) register(ctx context.Context, req RegisterRequest, daemonID, name, provider string) (string, error) {
+func (c *api) register(ctx context.Context, p identity.Host) (map[string]string, error) {
+	if len(p.Runtimes) == 0 {
+		return nil, errors.New("no runtimes to register")
+	}
+	runtimes := make([]map[string]string, 0, len(p.Runtimes))
+	for _, rt := range p.Runtimes {
+		runtimes = append(runtimes, map[string]string{
+			"name":         rt.Name,
+			"type":         rt.Provider,
+			"status":       "online",
+			"runtime_mode": "cloud",
+		})
+	}
 	body := map[string]any{
-		"workspace_id": req.WorkspaceID,
-		"daemon_id":    daemonID,
-		"device_name":  req.DeviceName,
+		"workspace_id": c.wsID,
+		"daemon_id":    p.DaemonID,
+		"device_name":  p.DeviceName,
 		// The actors' bundled CLI runs the agent's multica commands, so it is
 		// the cli_version Multica's feature gates must see.
 		"cli_version": version.MulticaCLI,
-		"runtimes": []map[string]string{{
-			"name":         name,
-			"type":         provider,
-			"status":       "online",
-			"runtime_mode": "cloud",
-		}},
+		"runtimes":    runtimes,
 	}
 	var out struct {
 		Runtimes []struct {
@@ -273,12 +301,18 @@ func (c *client) register(ctx context.Context, req RegisterRequest, daemonID, na
 		} `json:"runtimes"`
 	}
 	if err := c.do(ctx, http.MethodPost, "/api/daemon/register", "", body, &out); err != nil {
-		return "", err
+		return nil, err
 	}
-	if len(out.Runtimes) != 1 || out.Runtimes[0].ID == "" || out.Runtimes[0].Provider != provider {
-		return "", errors.New("multica: invalid runtime registration response")
+	ids := make(map[string]string, len(out.Runtimes))
+	for _, rt := range out.Runtimes {
+		ids[rt.Provider] = rt.ID
 	}
-	return out.Runtimes[0].ID, nil
+	for _, rt := range p.Runtimes {
+		if ids[rt.Provider] == "" {
+			return nil, fmt.Errorf("invalid runtime registration response: no %s runtime", rt.Provider)
+		}
+	}
+	return ids, nil
 }
 
 // claim performs one claim poll for runtimeID. It returns (nil, nil) for an
@@ -307,7 +341,7 @@ func (c *client) claim(ctx context.Context, runtimeID string) (*Task, error) {
 
 // validateClaimIdentity rejects a task routed to another runtime or workspace.
 func (c *client) validateClaimIdentity(t Task) error {
-	if t.RuntimeID != "" && len(c.runtimes) > 0 && !slices.ContainsFunc(c.runtimes, func(r RegisteredRuntime) bool { return r.ID == t.RuntimeID }) {
+	if t.RuntimeID != "" && !slices.ContainsFunc(c.runtimes, func(r RegisteredRuntime) bool { return r.ID == t.RuntimeID }) {
 		return fmt.Errorf("%w: runtime mismatch", errClaimRejected)
 	}
 	if t.WorkspaceID != "" && c.wsID != "" && t.WorkspaceID != c.wsID {
@@ -319,10 +353,7 @@ func (c *client) validateClaimIdentity(t Task) error {
 // ClaimLoop polls each registered runtime once per round. It backs off
 // exponentially only on rounds whose claims all failed or came back empty;
 // a round with a claimed task polls again at once.
-func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context, task Task) error) error {
-	if len(c.runtimes) == 0 {
-		return errors.New("multica: not registered")
-	}
+func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context, task Task)) error {
 	errBackoff := claimBackoff
 	for {
 		var claimed, rejected, failed bool
@@ -335,7 +366,7 @@ func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context,
 			case errors.Is(err, errClaimRejected):
 				// Fail it so it is not stranded in dispatched.
 				if task.TaskID != "" {
-					_ = c.FailTask(ctx, *task, err.Error())
+					c.failTask(ctx, *task, err.Error())
 				}
 				rejected = true
 			case err != nil:
@@ -375,7 +406,7 @@ func (c *client) ClaimLoop(ctx context.Context, handle func(ctx context.Context,
 
 // runTask acknowledges a claimed task and runs handle. It returns an error
 // only when runtime access is lost.
-func (c *client) runTask(ctx context.Context, task Task, handle func(ctx context.Context, task Task) error) error {
+func (c *client) runTask(ctx context.Context, task Task, handle func(ctx context.Context, task Task)) error {
 	if err := c.StartTask(ctx, &task); err != nil {
 		switch {
 		case IsNotFound(err), IsConflict(err):
@@ -383,14 +414,18 @@ func (c *client) runTask(ctx context.Context, task Task, handle func(ctx context
 		case IsAccessLost(err):
 			return err
 		default:
-			_ = c.FailTask(ctx, task, "start task: "+err.Error())
+			c.failTask(ctx, task, "start task: "+err.Error())
 		}
 		return nil
 	}
-	if err := handle(ctx, task); err != nil {
-		_ = c.FailTask(ctx, task, err.Error())
-	}
+	handle(ctx, task)
 	return nil
+}
+
+func (c *client) failTask(ctx context.Context, task Task, errMsg string) {
+	if err := c.FailTask(ctx, task, errMsg); err != nil {
+		slog.Warn("multica fail task report failed", "task", task.TaskID, "error", err)
+	}
 }
 
 // sleepCtx waits for d and reports false if ctx ended first.
@@ -411,7 +446,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 func (c *client) StartTask(ctx context.Context, task *Task) error {
 	body := map[string]any{}
 	if task.DispatchedAt != "" {
-		body["runtime_id"] = cmp.Or(task.RuntimeID, c.RuntimeID())
+		body["runtime_id"] = task.RuntimeID
 		body["dispatched_at"] = task.DispatchedAt
 	}
 	if task.Kind == KindIssue || task.Kind == KindChat {
@@ -467,7 +502,9 @@ func (c *client) CompleteTask(ctx context.Context, task Task, output string) err
 }
 
 func (c *client) FailTask(ctx context.Context, task Task, errMsg string) error {
-	body := map[string]any{"error": errMsg, "failure_reason": errMsg}
+	// No failure_reason: upstream classifies the error text only when the
+	// reason is empty, and that reason drives its auto-retry.
+	body := map[string]any{"error": errMsg}
 	if task.SessionID != "" {
 		body["session_id"] = task.SessionID
 	}
@@ -575,21 +612,13 @@ func (c *client) GetAttachment(ctx context.Context, task Task, id string) (Attac
 }
 
 // FetchAttachment rejects a declared size above the cap before downloading;
-// an unknown size is resolved first and the body is capped regardless.
+// the body is capped regardless.
 func (c *client) FetchAttachment(ctx context.Context, task Task, ref AttachmentRef) ([]byte, error) {
 	if task.AuthToken == "" {
 		return nil, ErrTaskCredentialRequired
 	}
-	if ref.DownloadURL == "" || ref.SizeBytes <= 0 {
-		resolved, err := c.GetAttachment(ctx, task, ref.ID)
-		if err != nil {
-			return nil, err
-		}
-		if ref.DownloadURL == "" {
-			ref = resolved
-		} else {
-			ref.SizeBytes = resolved.SizeBytes
-		}
+	if ref.DownloadURL == "" {
+		return nil, errors.New("multica: attachment has no download URL")
 	}
 	if ref.SizeBytes > maxAttachmentBytes {
 		return nil, ErrAttachmentOversize
@@ -598,8 +627,8 @@ func (c *client) FetchAttachment(ctx context.Context, task Task, ref AttachmentR
 }
 
 // download fetches attachment bytes. A site-relative URL is served by this API
-// and carries the credential; an absolute URL is presigned and must not be
-// plain http, except to loopback.
+// and carries the credential; an absolute URL is presigned and must be https,
+// or http to loopback.
 func (c *client) download(ctx context.Context, token string, ref AttachmentRef) ([]byte, error) {
 	target := ref.DownloadURL
 	relative := strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//")
@@ -610,7 +639,7 @@ func (c *client) download(ctx context.Context, token string, ref AttachmentRef) 
 		if err != nil {
 			return nil, errors.New("multica: invalid download URL")
 		}
-		if u.Scheme == "http" && !config.LoopbackHost(u.Hostname()) {
+		if !loopback.AllowedURL(u) {
 			return nil, errors.New("multica: insecure download URL")
 		}
 	}
@@ -622,10 +651,7 @@ func (c *client) download(ctx context.Context, token string, ref AttachmentRef) 
 		return nil, errors.New("multica: invalid download URL")
 	}
 	if relative {
-		req.Header.Set("Authorization", "Bearer "+token)
-		if c.wsID != "" {
-			req.Header.Set("X-Workspace-ID", c.wsID)
-		}
+		c.setAuth(req.Header, token)
 	}
 	// The error reports the attachment path, never the (presigned) URL.
 	resp, err := c.send(req, "/api/attachments/"+ref.ID, "multica: download transport failed")
@@ -661,35 +687,29 @@ type RuntimeHeartbeat struct {
 	Err       error
 }
 
-func (c *client) Heartbeat(ctx context.Context) ([]RuntimeHeartbeat, error) {
-	if len(c.runtimes) == 0 {
-		return nil, errors.New("multica: not registered")
+func (c *client) Heartbeat(ctx context.Context) []RuntimeHeartbeat {
+	beats := make([]RuntimeHeartbeat, len(c.runtimes))
+	sem := make(chan struct{}, maxConcurrentHeartbeats)
+	var wg sync.WaitGroup
+	for i, rt := range c.runtimes {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			hctx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
+			defer cancel()
+			b := &beats[i]
+			b.RuntimeID = rt.ID
+			b.Err = c.do(hctx, http.MethodPost, "/api/daemon/heartbeat", "", map[string]any{"runtime_id": rt.ID}, &b.Ack)
+		})
 	}
-	beats := make([]RuntimeHeartbeat, 0, len(c.runtimes))
-	for _, rt := range c.runtimes {
-		b := RuntimeHeartbeat{RuntimeID: rt.ID}
-		hctx, cancel := context.WithTimeout(ctx, heartbeatTimeout)
-		b.Err = c.do(hctx, http.MethodPost, "/api/daemon/heartbeat", "", map[string]any{"runtime_id": rt.ID}, &b.Ack)
-		cancel()
-		beats = append(beats, b)
-	}
-	return beats, nil
+	wg.Wait()
+	return beats
 }
 
 // Deregister marks the runtimes offline right away instead of after the
 // server's heartbeat timeout.
 func (c *client) Deregister(ctx context.Context) error {
-	if len(c.runtimes) == 0 {
-		return errors.New("multica: not registered")
-	}
 	return c.do(ctx, http.MethodPost, "/api/daemon/deregister", "", map[string]any{"runtime_ids": c.runtimeIDs()}, nil)
-}
-
-func (c *client) RuntimeID() string {
-	if len(c.runtimes) == 0 {
-		return ""
-	}
-	return c.runtimes[0].ID
 }
 
 func (c *client) Runtimes() []RegisteredRuntime { return slices.Clone(c.runtimes) }
@@ -702,7 +722,7 @@ func (c *client) runtimeIDs() []string {
 	return ids
 }
 
-func (c *client) WorkspaceReadable(ctx context.Context) error {
+func (c *api) WorkspaceReadable(ctx context.Context) error {
 	return c.do(ctx, http.MethodGet, "/api/working-agents", "", nil, nil)
 }
 

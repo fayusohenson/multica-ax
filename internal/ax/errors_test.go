@@ -17,16 +17,12 @@ func TestClassify(t *testing.T) {
 		require.ErrorContains(t, err, `gateway "g" not found in atespace "ns"`)
 	})
 
-	t.Run("already exists wraps sentinel", func(t *testing.T) {
-		err := classify(status.Errorf(codes.AlreadyExists, `gateway "g" already exists`))
-		require.ErrorIs(t, err, ErrAlreadyExists)
-		require.ErrorContains(t, err, `gateway "g" already exists`)
-	})
-
 	t.Run("other gRPC codes pass through unchanged", func(t *testing.T) {
 		in := status.Error(codes.ResourceExhausted, "pool full")
 		require.Equal(t, in, classify(in))
 		in = status.Error(codes.Unavailable, "down")
+		require.Equal(t, in, classify(in))
+		in = status.Error(codes.AlreadyExists, "gateway exists")
 		require.Equal(t, in, classify(in))
 		in = status.Error(codes.FailedPrecondition, "already exists and is immutable")
 		require.Equal(t, in, classify(in))

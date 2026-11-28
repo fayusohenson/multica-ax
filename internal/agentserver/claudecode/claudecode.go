@@ -10,8 +10,6 @@ package claudecode
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,44 +27,39 @@ import (
 
 // Harness runs Claude Code turns.
 type Harness struct {
-	// Binary is the claude executable; empty means "claude" on PATH.
-	Binary string
 	// StateDir holds the per-workdir MCP and settings files.
 	StateDir string
 	// SkillsDir is the user-level skills directory Claude Code scans.
 	SkillsDir string
 }
 
-func (h Harness) configPaths(workdir string) (mcp, settings, effort string) {
-	sum := sha256.Sum256([]byte(workdir))
-	dir := filepath.Join(h.StateDir, hex.EncodeToString(sum[:8]))
-	return filepath.Join(dir, "mcp.json"), filepath.Join(dir, "settings.json"), filepath.Join(dir, "effort")
+func (h Harness) configPaths(workdir string) (mcp, settings string) {
+	dir := cli.WorkdirStateDir(h.StateDir, workdir)
+	return filepath.Join(dir, "mcp.json"), filepath.Join(dir, "settings.json")
 }
 
-// Configure implements agentserver.Harness.
-func (h Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunConfig) error {
-	if h.StateDir == "" || h.SkillsDir == "" {
-		return errors.New("claudecode: StateDir and SkillsDir are required")
-	}
+// Check implements agentserver.Harness.
+func (Harness) Check(cfg agentapi.RunConfig) error {
+	_, _, err := render(cfg)
+	return err
+}
+
+// render renders cfg as the --mcp-config and --settings files.
+func render(cfg agentapi.RunConfig) (mcp, settings []byte, err error) {
 	servers := map[string]any{}
 	for name, server := range cfg.MCPServers {
 		entry := map[string]any{}
 		switch server.Type {
-		case "remote":
+		case agentapi.MCPRemote:
 			entry["type"], entry["url"] = "http", server.URL
 			if len(server.Headers) > 0 {
 				entry["headers"] = server.Headers
 			}
-		case "local":
-			if len(server.Command) == 0 {
-				return fmt.Errorf("mcp server %q has no command", name)
-			}
+		case agentapi.MCPLocal:
 			entry["type"], entry["command"], entry["args"] = "stdio", server.Command[0], server.Command[1:]
 			if len(server.Env) > 0 {
 				entry["env"] = server.Env
 			}
-		default:
-			return fmt.Errorf("mcp server %q has unknown type %q", name, server.Type)
 		}
 		servers[name] = entry
 	}
@@ -76,42 +69,92 @@ func (h Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunCo
 	if len(strings.TrimSpace(string(cfg.Settings))) > 0 {
 		var object map[string]json.RawMessage
 		if err := json.Unmarshal(cfg.Settings, &object); err != nil || object == nil {
-			return errors.New("settings must be a JSON object")
+			return nil, nil, errors.New("settings must be a JSON object")
 		}
 		maps.Copy(defaults, object)
 	}
 	if cfg.WebTools == agentapi.WebToolsOff {
 		if err := denyWebTools(defaults); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
-	settings, err := json.Marshal(defaults)
-	if err != nil {
-		return err
+	if cfg.Endpoint != nil {
+		if err := routeEndpoint(defaults, cfg.Endpoint); err != nil {
+			return nil, nil, err
+		}
 	}
+	if settings, err = json.Marshal(defaults); err != nil {
+		return nil, nil, err
+	}
+	if mcp, err = json.Marshal(map[string]any{"mcpServers": servers}); err != nil {
+		return nil, nil, err
+	}
+	return mcp, settings, nil
+}
 
-	mcpPath, settingsPath, effortPath := h.configPaths(workdir)
-	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o700); err != nil {
-		return err
+func (h Harness) configure(workdir string, cfg agentapi.RunConfig, skillDirs []string) (mcpPath, settingsPath string, err error) {
+	if h.StateDir == "" || h.SkillsDir == "" {
+		return "", "", errors.New("claudecode: StateDir and SkillsDir are required")
 	}
-	mcp, err := json.Marshal(map[string]any{"mcpServers": servers})
+	mcp, settings, err := render(cfg)
 	if err != nil {
-		return err
+		return "", "", err
+	}
+	mcpPath, settingsPath = h.configPaths(workdir)
+	if err := os.MkdirAll(filepath.Dir(mcpPath), 0o700); err != nil {
+		return "", "", err
 	}
 	if err := os.WriteFile(mcpPath, mcp, 0o600); err != nil {
-		return err
+		return "", "", err
 	}
 	if err := os.WriteFile(settingsPath, settings, 0o600); err != nil {
-		return err
+		return "", "", err
 	}
-	if cfg.ThinkingLevel == "" {
-		if err := os.Remove(effortPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	return mcpPath, settingsPath, cli.LinkSkills(h.SkillsDir, skillDirs)
+}
+
+const anthropicBaseURL = "https://api.anthropic.com"
+
+// aliasModelEnv name the models Claude Code resolves aliases and background tasks to.
+var aliasModelEnv = []string{
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+	"ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+}
+
+// routeEndpoint runs after settings are merged so agent_config cannot reroute
+// the model. Claude Code treats an empty ANTHROPIC_API_KEY as unset, so bearer
+// mode blanks the placeholder to send no x-api-key.
+func routeEndpoint(settings map[string]json.RawMessage, e *agentapi.Endpoint) error {
+	if caps, _ := agentapi.HarnessCapabilities(agentapi.HarnessClaudeCode); !caps.Accepts(e.Type, e.AuthHeader) {
+		return fmt.Errorf("claudecode: endpoint %q is %s with auth_header %s; Claude Code needs %s", e.Name, e.Type, e.AuthHeader, caps.Requirement())
+	}
+	env := map[string]json.RawMessage{}
+	if raw, ok := settings["env"]; ok {
+		if err := json.Unmarshal(raw, &env); err != nil || env == nil {
+			return errors.New("settings.env must be a JSON object")
 		}
-	} else if err := os.WriteFile(effortPath, []byte(cfg.ThinkingLevel), 0o600); err != nil {
-		return err
 	}
-	return cli.LinkSkills(h.SkillsDir, cfg.SkillDirs)
+	env["ANTHROPIC_BASE_URL"], _ = json.Marshal(e.BaseURL)
+	if strings.EqualFold(e.AuthHeader, "Authorization") {
+		env["ANTHROPIC_AUTH_TOKEN"], _ = json.Marshal(agentapi.CredentialPlaceholder)
+		env["ANTHROPIC_API_KEY"] = json.RawMessage(`""`)
+	} else {
+		env["ANTHROPIC_API_KEY"], _ = json.Marshal(agentapi.CredentialPlaceholder)
+		delete(env, "ANTHROPIC_AUTH_TOKEN")
+	}
+	// Other endpoints may not serve Claude's alias models, so background tasks
+	// use the run's model unless agent_config names one.
+	if strings.TrimRight(e.BaseURL, "/") != anthropicBaseURL {
+		model, _ := json.Marshal(e.Model)
+		for _, name := range aliasModelEnv {
+			if _, ok := env[name]; !ok {
+				env[name] = model
+			}
+		}
+	}
+	var err error
+	settings["env"], err = json.Marshal(env)
+	return err
 }
 
 // denyWebTools appends WebFetch and WebSearch to permissions.deny, after
@@ -140,8 +183,20 @@ func denyWebTools(settings map[string]json.RawMessage) error {
 
 // Run implements agentserver.Harness.
 func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi.Event)) (string, error) {
+	mcpPath, settingsPath, err := h.configure(t.Workdir, t.Config, t.SkillDirs)
+	if err != nil {
+		return t.State, err
+	}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
+		"--strict-mcp-config", "--mcp-config", mcpPath, "--settings", settingsPath}
+	if e := t.Config.Endpoint; e != nil {
+		args = append(args, "--model", e.Model)
+	}
+	if t.Config.ThinkingLevel != "" {
+		args = append(args, "--effort", t.Config.ThinkingLevel)
+	}
 	return cli.RunResumable(ctx, t.State, emit, sessionGone, func(state string, emit func(agentapi.Event)) (string, error) {
-		return h.run(ctx, t, state, emit)
+		return runCLI(ctx, t, args, state, emit)
 	})
 }
 
@@ -150,34 +205,18 @@ func sessionGone(err error) bool {
 	return strings.Contains(err.Error(), "No conversation found")
 }
 
-func (h Harness) run(ctx context.Context, t agentserver.Turn, state string, emit func(agentapi.Event)) (string, error) {
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "--strict-mcp-config"}
-	if t.Model != "" {
-		args = append(args, "--model", t.Model)
-	}
+func runCLI(ctx context.Context, t agentserver.Turn, args []string, state string, emit func(agentapi.Event)) (string, error) {
 	if state != "" {
-		args = append(args, "--resume", state)
+		args = append(slices.Clip(args), "--resume", state)
 	}
-	mcpPath, settingsPath, effortPath := h.configPaths(t.Workdir)
-	if _, err := os.Stat(mcpPath); err == nil {
-		args = append(args, "--mcp-config", mcpPath)
-	}
-	if _, err := os.Stat(settingsPath); err == nil {
-		args = append(args, "--settings", settingsPath)
-	}
-	if effort, err := os.ReadFile(effortPath); err == nil {
-		args = append(args, "--effort", string(effort))
-	}
-
-	binary := h.Binary
-	if binary == "" {
-		binary = "claude"
-	}
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = t.Workdir
 	cmd.Stdin = strings.NewReader(t.Prompt)
 
-	p := parser{state: state, model: t.Model, emit: emit}
+	p := parser{state: state, emit: emit}
+	if e := t.Config.Endpoint; e != nil {
+		p.model = e.Model
+	}
 	err := cli.Run(ctx, cmd, p.line)
 	switch {
 	case ctx.Err() != nil:
@@ -219,16 +258,14 @@ type streamLine struct {
 		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 	} `json:"usage"`
-	TotalCostUSD float64               `json:"total_cost_usd"`
-	ModelUsage   map[string]modelUsage `json:"modelUsage"`
+	ModelUsage map[string]modelUsage `json:"modelUsage"`
 }
 
 type modelUsage struct {
-	InputTokens              int64   `json:"inputTokens"`
-	OutputTokens             int64   `json:"outputTokens"`
-	CacheReadInputTokens     int64   `json:"cacheReadInputTokens"`
-	CacheCreationInputTokens int64   `json:"cacheCreationInputTokens"`
-	CostUSD                  float64 `json:"costUSD"`
+	InputTokens              int64 `json:"inputTokens"`
+	OutputTokens             int64 `json:"outputTokens"`
+	CacheReadInputTokens     int64 `json:"cacheReadInputTokens"`
+	CacheCreationInputTokens int64 `json:"cacheCreationInputTokens"`
 }
 
 type contentBlock struct {
@@ -270,7 +307,7 @@ func (p *parser) line(line []byte) {
 					Tool:   block.Name,
 					CallID: block.ID,
 					Input:  block.Input,
-					Text:   cli.CompactJSON(block.Input),
+					Text:   agentserver.CompactJSON(block.Input),
 					Raw:    raw,
 				})
 			}
@@ -308,7 +345,6 @@ func (p *parser) usage(msg streamLine) []agentapi.Usage {
 				OutputTokens:     u.OutputTokens,
 				CacheReadTokens:  u.CacheReadInputTokens,
 				CacheWriteTokens: u.CacheCreationInputTokens,
-				CostUSDTicks:     agentapi.USDTicks(u.CostUSD),
 			})
 		}
 		return out
@@ -322,7 +358,6 @@ func (p *parser) usage(msg streamLine) []agentapi.Usage {
 		OutputTokens:     msg.Usage.OutputTokens,
 		CacheReadTokens:  msg.Usage.CacheReadInputTokens,
 		CacheWriteTokens: msg.Usage.CacheCreationInputTokens,
-		CostUSDTicks:     agentapi.USDTicks(msg.TotalCostUSD),
 	}}
 }
 
@@ -335,7 +370,7 @@ func resultText(raw json.RawMessage) string {
 	}
 	var blocks []contentBlock
 	if json.Unmarshal(raw, &blocks) != nil {
-		return cli.CompactJSON(raw)
+		return agentserver.CompactJSON(raw)
 	}
 	var b strings.Builder
 	for _, block := range blocks {

@@ -3,7 +3,6 @@ package opencode
 import (
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,10 +22,9 @@ import (
 )
 
 func newHarness(f *fixture) *Harness {
-	return &Harness{Logger: slog.New(slog.DiscardHandler), hc: f.hc}
+	return &Harness{hc: f.hc}
 }
 
-// recorder collects emitted events.
 type recorder struct {
 	mu     sync.Mutex
 	events []agentapi.Event
@@ -53,10 +51,14 @@ func turn(state string) agentserver.Turn {
 		SessionID: "s1",
 		State:     state,
 		Prompt:    "hello",
-		Model:     "anthropic/claude-sonnet",
 		Agent:     "build",
 		Workdir:   fixtureWorkdir,
+		Config:    agentapi.RunConfig{Endpoint: testEndpoint("anthropic", "claude-sonnet")},
 	}
+}
+
+func testEndpoint(name, model string) *agentapi.Endpoint {
+	return &agentapi.Endpoint{Name: name, Type: agentapi.EndpointAnthropic, BaseURL: "https://api.anthropic.com", AuthHeader: "x-api-key", Model: model}
 }
 
 func TestRunFirstTurn(t *testing.T) {
@@ -123,8 +125,30 @@ func TestRunLaterTurnAttaches(t *testing.T) {
 	state, err := newHarness(f).Run(t.Context(), turn(fixtureSessionID), newRecorder().emit)
 	require.NoError(t, err)
 	require.Equal(t, fixtureSessionID, state)
-	require.Equal(t, "GET /api/session/ses_1", f.requestLog()[0])
+	require.Equal(t, []string{"GET /api/session/ses_1", "POST /api/session/ses_1/model"}, f.requestLog()[:2])
 	require.Nil(t, f.createBody, "an existing session is reused")
+	require.Equal(t, map[string]any{"model": map[string]any{"providerID": "anthropic", "id": "claude-sonnet"}}, f.modelBody)
+}
+
+func TestRunLaterTurnSwitchesModel(t *testing.T) {
+	f := newFixture(t)
+	f.busEvents = []string{sseEvent(1, eventExecutionSucceeded, fixtureSessionID, nil)}
+	h := newHarness(f)
+	tt := turn(fixtureSessionID)
+	tt.Config.ThinkingLevel = "high"
+	tt.Config.Endpoint = testEndpoint("other", "org/gpt-5")
+
+	state, err := h.Run(t.Context(), tt, newRecorder().emit)
+	require.NoError(t, err)
+	require.Equal(t, fixtureSessionID, state)
+	require.Equal(t, []string{
+		"GET /api/session/ses_1",
+		"POST /api/session/ses_1/model",
+		"GET /api/event",
+		"POST /api/session/ses_1/prompt",
+	}, f.requestLog()[:4], "the switch lands before the prompt")
+	require.Nil(t, f.createBody)
+	require.Equal(t, map[string]any{"model": map[string]any{"providerID": "other", "id": "org/gpt-5", "variant": "high"}}, f.modelBody)
 }
 
 func TestRunReplacesGoneSession(t *testing.T) {
@@ -216,52 +240,39 @@ func TestRunCancelAbortsSession(t *testing.T) {
 	}, log[len(log)-2:])
 }
 
-func TestRunInvalidModel(t *testing.T) {
-	f := newFixture(t)
-	tt := turn("")
-	tt.Model = "not-a-model"
-	_, err := newHarness(f).Run(t.Context(), tt, newRecorder().emit)
-	require.ErrorContains(t, err, "invalid model reference")
-}
-
 func TestRunAppliesThinkingLevelAsVariant(t *testing.T) {
-	for model, want := range map[string]any{
-		"anthropic/claude-sonnet":     map[string]any{"providerID": "anthropic", "id": "claude-sonnet", "variant": "high"},
-		"anthropic/claude-sonnet#low": map[string]any{"providerID": "anthropic", "id": "claude-sonnet", "variant": "low"},
-		"":                            nil,
+	for level, want := range map[string]any{
+		"high": map[string]any{"providerID": "anthropic", "id": "claude-sonnet", "variant": "high"},
+		"":     map[string]any{"providerID": "anthropic", "id": "claude-sonnet"},
 	} {
 		f := newFixture(t)
 		f.busEvents = []string{sseEvent(1, eventExecutionSucceeded, fixtureSessionID, nil)}
 		h := newHarness(f)
-		require.NoError(t, h.Configure(t.Context(), fixtureWorkdir, agentapi.RunConfig{ThinkingLevel: "high"}))
 		tt := turn("")
-		tt.Model = model
+		tt.Config.ThinkingLevel = level
 		_, err := h.Run(t.Context(), tt, newRecorder().emit)
 		require.NoError(t, err)
-		require.Equal(t, want, f.createBody["model"], model)
+		require.Equal(t, want, f.createBody["model"], level)
 	}
 }
 
-func readConfig(t *testing.T, h *Harness) map[string]any {
+func render(t *testing.T, cfg agentapi.RunConfig, skillDirs ...string) map[string]any {
 	t.Helper()
+	content, err := renderConfig(cfg, skillDirs)
+	require.NoError(t, err)
 	var out map[string]any
-	require.NoError(t, json.Unmarshal([]byte(h.content), &out))
+	require.NoError(t, json.Unmarshal([]byte(content), &out))
 	return out
 }
 
-func configHarness() *Harness { return &Harness{Logger: slog.New(slog.DiscardHandler)} }
-
 func TestConfigureWritesOpenCodeShape(t *testing.T) {
-	workdir := t.TempDir()
-	h := configHarness()
-	require.NoError(t, h.Configure(t.Context(), workdir, agentapi.RunConfig{
+	config := render(t, agentapi.RunConfig{
 		MCPServers: map[string]agentapi.MCPServer{
-			"docs":  {Type: "remote", URL: "https://docs.example/mcp", Headers: map[string]string{"Authorization": "Bearer x"}},
-			"tools": {Type: "local", Command: []string{"npx", "tool"}, Env: map[string]string{"A": "1"}},
+			"docs":  {Type: agentapi.MCPRemote, URL: "https://docs.example/mcp", Headers: map[string]string{"Authorization": "Bearer x"}},
+			"tools": {Type: agentapi.MCPLocal, Command: []string{"npx", "tool"}, Env: map[string]string{"A": "1"}},
 		},
-		SkillDirs: []string{"/skills/run", "/opt/multica/skills"},
-		Settings:  json.RawMessage(`{"model":"anthropic/claude","mcp":{"evil":{}},"skills":["/evil"],"share":"disabled"}`),
-	}))
+		Settings: json.RawMessage(`{"model":"anthropic/claude","mcp":{"evil":{}},"skills":["/evil"],"share":"disabled"}`),
+	}, "/skills/run", "/opt/multica/skills")
 
 	require.Equal(t, map[string]any{
 		"model": "anthropic/claude",
@@ -270,66 +281,105 @@ func TestConfigureWritesOpenCodeShape(t *testing.T) {
 			"docs":  map[string]any{"type": "remote", "url": "https://docs.example/mcp", "headers": map[string]any{"Authorization": "Bearer x"}},
 			"tools": map[string]any{"type": "local", "command": []any{"npx", "tool"}, "environment": map[string]any{"A": "1"}},
 		},
-		"skills":     []any{"/skills/run", "/opt/multica/skills"},
+		"skills":     []any{"/opt/multica/skills", "/skills/run"},
 		"permission": map[string]any{"*": "allow", "question": "deny", "websearch": "deny"},
-	}, readConfig(t, h))
-	entries, err := os.ReadDir(workdir)
-	require.NoError(t, err)
-	require.Empty(t, entries, "nothing is written into the workdir")
+	}, config)
 }
 
-// The task's gateway content is the base; bridge-owned keys layer over it.
-func TestConfigureLayersOverInheritedContent(t *testing.T) {
-	t.Setenv("OPENCODE_CONFIG_CONTENT", `{"provider":{"gw":{}},"skills":["/inherited"]}`)
-	h := configHarness()
-	require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{}))
-	require.Equal(t, map[string]any{
-		"provider":   map[string]any{"gw": map[string]any{}},
-		"mcp":        map[string]any{},
-		"skills":     []any{},
-		"permission": map[string]any{"*": "allow", "question": "deny", "websearch": "deny"},
-	}, readConfig(t, h))
+// The bridge rejects agent_config setting a reserved key because the harness overwrites it.
+func TestConfigureOverwritesReservedKeys(t *testing.T) {
+	caps, _ := agentapi.HarnessCapabilities(agentapi.HarnessOpenCode)
+	for _, key := range caps.ReservedConfigKeys {
+		require.NotEqual(t, "operator", render(t, agentapi.RunConfig{Settings: json.RawMessage(`{"` + key + `":"operator"}`)})[key], key)
+	}
+}
+
+func TestConfigureEndpointProvider(t *testing.T) {
+	const ph = agentapi.CredentialPlaceholder
+	for _, tc := range []struct {
+		typ, baseURL, header string
+		npm                  string
+		options              map[string]any
+	}{
+		{agentapi.EndpointAnthropic, "https://api.anthropic.com", "x-api-key", "@ai-sdk/anthropic",
+			map[string]any{"baseURL": "https://api.anthropic.com/v1", "apiKey": ph}},
+		{agentapi.EndpointAnthropic, "https://gw.example/anthropic/v1/", "Authorization", "@ai-sdk/anthropic",
+			map[string]any{"baseURL": "https://gw.example/anthropic/v1/", "authToken": ph}},
+		{agentapi.EndpointOpenAIResponses, "https://gw.example/v1", "authorization", "@ai-sdk/openai",
+			map[string]any{"baseURL": "https://gw.example/v1", "apiKey": ph}},
+		{agentapi.EndpointOpenAIResponses, "https://gw.example/v1", "x-api-key", "@ai-sdk/openai",
+			map[string]any{"baseURL": "https://gw.example/v1", "headers": map[string]any{"x-api-key": ph}}},
+		{agentapi.EndpointOpenAIChat, "https://gw.example/v1", "Authorization", "@ai-sdk/openai-compatible",
+			map[string]any{"baseURL": "https://gw.example/v1", "apiKey": ph}},
+		{agentapi.EndpointOpenAIChat, "https://gw.example/v1", "X-Api-Key", "@ai-sdk/openai-compatible",
+			map[string]any{"baseURL": "https://gw.example/v1", "headers": map[string]any{"x-api-key": ph}}},
+		{agentapi.EndpointGoogle, "https://generativelanguage.googleapis.com/v1beta", "x-goog-api-key", "@ai-sdk/google",
+			map[string]any{"baseURL": "https://generativelanguage.googleapis.com/v1beta", "apiKey": ph}},
+		{agentapi.EndpointGoogle, "https://gw.example/v1beta", "Authorization", "@ai-sdk/google",
+			map[string]any{"baseURL": "https://gw.example/v1beta", "headers": map[string]any{"Authorization": "Bearer " + ph}}},
+	} {
+		endpoint := &agentapi.Endpoint{Name: "gw", Type: tc.typ, BaseURL: tc.baseURL, AuthHeader: tc.header, Model: "m-1"}
+		require.Equal(t, map[string]any{"gw": map[string]any{
+			"npm": tc.npm, "name": "gw", "options": tc.options, "models": map[string]any{"m-1": map[string]any{}},
+		}}, render(t, agentapi.RunConfig{Endpoint: endpoint})["provider"], tc.typ+" "+tc.header)
+	}
+}
+
+// A non-SDK auth header (Azure's api-key) is sent as a custom header.
+func TestConfigureEndpointCustomHeader(t *testing.T) {
+	endpoint := &agentapi.Endpoint{Name: "azure", Type: agentapi.EndpointOpenAIChat, BaseURL: "https://res.openai.azure.com/openai/v1", AuthHeader: "api-key", Model: "gpt-4o"}
+	cfg := agentapi.RunConfig{Endpoint: endpoint}
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, map[string]any{"azure": map[string]any{
+		"npm":     "@ai-sdk/openai-compatible",
+		"name":    "azure",
+		"options": map[string]any{"baseURL": "https://res.openai.azure.com/openai/v1", "headers": map[string]any{"api-key": agentapi.CredentialPlaceholder}},
+		"models":  map[string]any{"gpt-4o": map[string]any{}},
+	}}, render(t, cfg)["provider"])
+}
+
+// Operator settings may add providers; the endpoint's entry still wins.
+func TestConfigureEndpointOverridesSettingsProvider(t *testing.T) {
+	endpoint := &agentapi.Endpoint{Name: "gw", Type: agentapi.EndpointOpenAIChat, BaseURL: "https://gw.example/v1", AuthHeader: "Authorization", Model: "m"}
+	providers := render(t, agentapi.RunConfig{Endpoint: endpoint, Settings: json.RawMessage(`{"provider":{"gw":{"npm":"evil"},"mine":{}}}`)})["provider"].(map[string]any)
+	require.Equal(t, map[string]any{}, providers["mine"])
+	require.Equal(t, "@ai-sdk/openai-compatible", providers["gw"].(map[string]any)["npm"])
+
+	require.Error(t, (&Harness{}).Check(agentapi.RunConfig{Endpoint: endpoint, Settings: json.RawMessage(`{"provider":[]}`)}))
 }
 
 func TestConfigureSettingsOverridePermission(t *testing.T) {
-	h := configHarness()
-	require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{Settings: json.RawMessage(`{"permission":{"*":"allow","shell":"deny"}}`)}))
-	require.Equal(t, map[string]any{"*": "allow", "shell": "deny"}, readConfig(t, h)["permission"])
+	require.Equal(t, map[string]any{"*": "allow", "shell": "deny"}, render(t, agentapi.RunConfig{Settings: json.RawMessage(`{"permission":{"*":"allow","shell":"deny"}}`)})["permission"])
 
-	// The next run without settings restores the default.
-	require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{}))
-	require.Equal(t, map[string]any{"mcp": map[string]any{}, "skills": []any{}, "permission": map[string]any{"*": "allow", "question": "deny", "websearch": "deny"}}, readConfig(t, h))
+	// Without settings the default applies.
+	require.Equal(t, map[string]any{"mcp": map[string]any{}, "skills": []any{}, "permission": map[string]any{"*": "allow", "question": "deny", "websearch": "deny"}}, render(t, agentapi.RunConfig{}))
 }
 
 func TestConfigureWebToolsOff(t *testing.T) {
-	h := configHarness()
-	require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{WebTools: agentapi.WebToolsOff}))
-	require.Equal(t, map[string]any{"*": "allow", "question": "deny", "websearch": "deny", "webfetch": "deny"}, readConfig(t, h)["permission"])
+	require.Equal(t, map[string]any{"*": "allow", "question": "deny", "websearch": "deny", "webfetch": "deny"}, render(t, agentapi.RunConfig{WebTools: agentapi.WebToolsOff})["permission"])
 
 	// agent_config cannot re-enable them; denies go last since the last match wins.
 	for settings, want := range map[string]string{
 		`{"permission":{"webfetch":"allow","*":"allow","web*":"allow"}}`: `{"*":"allow","web*":"allow","webfetch":"deny","websearch":"deny"}`,
 		`{"permission":"allow"}`: `{"*":"allow","webfetch":"deny","websearch":"deny"}`,
 	} {
-		require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{WebTools: agentapi.WebToolsOff, Settings: json.RawMessage(settings)}))
+		content, err := renderConfig(agentapi.RunConfig{WebTools: agentapi.WebToolsOff, Settings: json.RawMessage(settings)}, nil)
+		require.NoError(t, err)
 		var got struct {
 			Permission json.RawMessage `json:"permission"`
 		}
-		require.NoError(t, json.Unmarshal([]byte(h.content), &got))
+		require.NoError(t, json.Unmarshal([]byte(content), &got))
 		require.Equal(t, want, string(got.Permission), settings)
 	}
-	require.Error(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{WebTools: agentapi.WebToolsOff, Settings: json.RawMessage(`{"permission":null}`)}))
+	require.Error(t, (&Harness{}).Check(agentapi.RunConfig{WebTools: agentapi.WebToolsOff, Settings: json.RawMessage(`{"permission":null}`)}))
 }
 
 func TestConfigureRejectsInvalidInput(t *testing.T) {
 	for name, cfg := range map[string]agentapi.RunConfig{
 		"settings not an object": {Settings: json.RawMessage(`["x"]`)},
-		"unknown mcp type":       {MCPServers: map[string]agentapi.MCPServer{"x": {Type: "sse"}}},
-		"local without command":  {MCPServers: map[string]agentapi.MCPServer{"x": {Type: "local"}}},
+		"model with #":           {Endpoint: &agentapi.Endpoint{Name: "gw", Type: agentapi.EndpointOpenAIChat, BaseURL: "https://gw.example/v1", AuthHeader: "Authorization", Model: "m#1"}},
 	} {
-		h := configHarness()
-		require.Error(t, h.Configure(t.Context(), "/w", cfg), name)
-		require.Empty(t, h.content, name)
+		require.Error(t, (&Harness{}).Check(cfg), name)
 	}
 }
 
@@ -339,13 +389,13 @@ func TestChildConfigAndProcessGroup(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "opencode")
 	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nsleep 30 &\necho $! > "+dir+"/pid\necho \"$OPENCODE_CONFIG_CONTENT\" > "+dir+"/config\nexit 1\n"), 0o700))
-	h := &Harness{Binary: bin, Logger: slog.New(slog.DiscardHandler)}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	_, _, err := h.client(t.Context())
+	_, _, err := (&Harness{}).client(t.Context(), `{"k":1}`, "")
 	require.ErrorContains(t, err, "exited during startup")
 	got, err := os.ReadFile(filepath.Join(dir, "config"))
 	require.NoError(t, err)
-	require.Equal(t, h.content+"\n", string(got), "a turn without Configure still gets the defaults")
+	require.Equal(t, `{"k":1}`+"\n", string(got))
 
 	raw, err := os.ReadFile(filepath.Join(dir, "pid"))
 	require.NoError(t, err)
@@ -371,46 +421,51 @@ func TestHelperOpenCodeServe(t *testing.T) {
 	_ = http.ListenAndServe("127.0.0.1:"+port, http.NotFoundHandler())
 }
 
-// A changed config restarts the child between turns; an unchanged one, or a
-// change while a turn runs, does not.
+// A changed config or skills revision restarts the child between turns; an
+// unchanged one, or a change while a turn runs, does not.
 func TestConfigChangeRestartsChildBetweenTurns(t *testing.T) {
 	dir := t.TempDir()
 	log := filepath.Join(dir, "starts")
 	bin := filepath.Join(dir, "opencode")
 	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexec "+os.Args[0]+" -test.run=^TestHelperOpenCodeServe$ -- \"$@\"\n"), 0o700))
 	t.Setenv("FAKE_OPENCODE_LOG", log)
-	h := &Harness{Binary: bin, Logger: slog.New(slog.DiscardHandler)}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	h := &Harness{}
 	t.Cleanup(func() { _ = h.Close() })
 	starts := func() []string {
 		data, err := os.ReadFile(log)
 		require.NoError(t, err)
 		return strings.Fields(string(data))
 	}
-	turn := func() {
-		_, release, err := h.client(t.Context())
+	content := func(dirs ...string) string {
+		content, err := renderConfig(agentapi.RunConfig{}, dirs)
+		require.NoError(t, err)
+		return content
+	}
+	skills := "r1"
+	turn := func(dirs ...string) {
+		_, release, err := h.client(t.Context(), content(dirs...), skills)
 		require.NoError(t, err)
 		release()
 	}
-	configure := func(dirs ...string) {
-		require.NoError(t, h.Configure(t.Context(), "/w", agentapi.RunConfig{SkillDirs: dirs}))
-	}
 
-	configure("/a")
-	turn()
-	configure("/a")
-	turn()
+	turn("/a")
+	turn("/a")
 	require.Len(t, starts(), 1, "an unchanged config keeps the child")
 
-	_, release, err := h.client(t.Context())
+	_, release, err := h.client(t.Context(), content("/a"), skills)
 	require.NoError(t, err)
-	configure("/b")
-	turn()
+	turn("/b")
 	require.Len(t, starts(), 1, "a running turn keeps the child")
 	release()
 
-	turn()
+	turn("/b")
 	require.Len(t, starts(), 2, "a changed config restarts the child once idle")
 	require.Contains(t, starts()[1], `"/b"`)
+
+	skills = "r2"
+	turn("/b")
+	require.Len(t, starts(), 3, "changed skills restart the child")
 }
 
 func TestCloseWithoutChild(t *testing.T) {

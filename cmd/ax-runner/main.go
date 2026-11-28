@@ -5,8 +5,7 @@
 //
 // It waits for ax-server to push the Task and Workspace, or reads them from
 // AX_TASK_YAML and AX_WORKSPACE_YAML, or --task-file and --workspace-file for
-// local runs. A Task with neither commands nor a goal runs
-// /usr/local/bin/multica-agent-server.
+// local runs.
 package main
 
 import (
@@ -20,8 +19,6 @@ import (
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/ax/runner"
 )
-
-const defaultAgentServer = "/usr/local/bin/multica-agent-server"
 
 func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
@@ -75,7 +72,6 @@ func buildConfig(f flags) (runner.Config, error) {
 		Port:          f.port,
 		MetadataPort:  f.metadataPort,
 		OnCommandExit: onCommandExit,
-		PrepareTask:   prepareTask,
 	}
 	// As upstream: without a Task the runner waits for ax-server's push.
 	if task.GetMetadata() == nil && f.taskFile == "" && os.Getenv("AX_TASK_YAML") == "" {
@@ -90,19 +86,6 @@ func buildConfig(f flags) (runner.Config, error) {
 	// YAML carries spec.env (the agent server password).
 	_ = os.Unsetenv("AX_TASK_YAML")
 	return cfg, nil
-}
-
-// prepareTask points a Task with neither commands nor a goal at the agent
-// server. A goal without commands keeps upstream's launcher lookup.
-func prepareTask(task *v1alpha1.Task, _ *v1alpha1.Workspace) (*v1alpha1.Task, error) {
-	if len(task.GetSpec().GetCommands()) > 0 || task.GetSpec().GetGoal().GetText() != "" {
-		return task, nil
-	}
-	if task.Spec == nil {
-		task.Spec = &v1alpha1.TaskSpec{}
-	}
-	task.Spec.Commands = []string{defaultAgentServer}
-	return task, nil
 }
 
 // onCommandExit only logs. Exiting would not help: Substrate reports a crash

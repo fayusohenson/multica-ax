@@ -11,19 +11,20 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
 func deliveryRun() *journal.Run {
-	return &journal.Run{ID: "run-chat", TaskID: "task-chat", Kind: "chat"}
+	return &journal.Run{ID: "run-chat", Kind: multicaclient.KindChat}
 }
 
-func deliveredFiles(names ...string) []provider.FileRef {
-	files := make([]provider.FileRef, 0, len(names))
+func deliveredFiles(names ...string) []agentapi.File {
+	files := make([]agentapi.File, 0, len(names))
 	for _, name := range names {
-		files = append(files, provider.FileRef{URI: name, MIME: "text/plain", Name: name})
+		files = append(files, agentapi.File{URI: name, MIME: "text/plain", Name: name})
 	}
 	return files
 }
@@ -39,7 +40,7 @@ func TestDeliverArtifacts_Notices(t *testing.T) {
 
 	cases := []struct {
 		name        string
-		file        provider.FileRef
+		file        agentapi.File
 		content     map[string][]byte
 		fileErrs    map[string][]error
 		uploadErr   error
@@ -58,7 +59,7 @@ func TestDeliverArtifacts_Notices(t *testing.T) {
 		{
 			name:      "a refused read is not retried",
 			file:      deliveredFiles("private.txt")[0],
-			fileErrs:  map[string][]error{"private.txt": {provider.ErrFileUnavailable}},
+			fileErrs:  map[string][]error{"private.txt": {agentclient.ErrFileUnavailable}},
 			wantReads: 1,
 			want:      artifactReasonNotOffered,
 		},
@@ -99,15 +100,6 @@ func TestDeliverArtifacts_Notices(t *testing.T) {
 			want:        artifactReasonRefused,
 		},
 		{
-			name:        "an empty attachment id is not saved",
-			file:        deliveredFiles("report.csv")[0],
-			content:     csv,
-			setup:       func(h *harness, _ *multicaclient.Task) { h.mc.uploadID = "" },
-			wantReads:   1,
-			wantUploads: 1,
-			want:        artifactReasonNotSaved,
-		},
-		{
 			name:      "an oversized file is not uploaded",
 			file:      deliveredFiles("huge.bin")[0],
 			content:   map[string][]byte{"huge.bin": make([]byte, maxArtifactBytes+1)},
@@ -116,12 +108,12 @@ func TestDeliverArtifacts_Notices(t *testing.T) {
 		},
 		{
 			name: "a path outside the workspace is not read",
-			file: provider.FileRef{URI: "file:///etc/passwd"},
+			file: agentapi.File{URI: "file:///etc/passwd"},
 			want: artifactReasonOutsideWorkspace,
 		},
 		{
 			name: "dot-dot cannot escape the workspace",
-			file: provider.FileRef{URI: "file:///workspace/../etc/passwd"},
+			file: agentapi.File{URI: "file:///workspace/../etc/passwd"},
 			want: artifactReasonOutsideWorkspace,
 		},
 	}
@@ -140,7 +132,7 @@ func TestDeliverArtifacts_Notices(t *testing.T) {
 				tc.setup(h, &task)
 			}
 
-			out, err := orch.deliverArtifacts(context.Background(), deliveryRun(), task, sess, "reply", []provider.FileRef{tc.file})
+			out, err := orch.deliverArtifacts(context.Background(), deliveryRun(), task, sess, "reply", []agentapi.File{tc.file})
 			require.NoError(t, err)
 			require.Contains(t, out, "Files not attached:")
 			require.Contains(t, out, tc.want)
@@ -177,7 +169,7 @@ func TestDeliverArtifacts_FileURIUnderWorkspace(t *testing.T) {
 	sess.fileContent = map[string][]byte{"out/a.txt": []byte("workspace body")}
 
 	out, err := orch.deliverArtifacts(context.Background(), deliveryRun(), chatTask(), sess, "reply",
-		[]provider.FileRef{{URI: "file:///workspace/out/a.txt"}})
+		[]agentapi.File{{URI: "file:///workspace/out/a.txt"}})
 	require.NoError(t, err)
 
 	require.Equal(t, 1, sess.fileCallsFor("out/a.txt"))
@@ -194,7 +186,7 @@ func TestDeliverArtifacts_DataURISkipsFileContent(t *testing.T) {
 
 	payload := base64.StdEncoding.EncodeToString([]byte("inline body"))
 	out, err := orch.deliverArtifacts(context.Background(), deliveryRun(), chatTask(), sess, "reply",
-		[]provider.FileRef{{URI: "data:text/plain;base64," + payload, Name: "inline.txt"}})
+		[]agentapi.File{{URI: "data:text/plain;base64," + payload, Name: "inline.txt"}})
 	require.NoError(t, err)
 
 	require.Zero(t, sess.totalFileCalls(), "a data: URI is decoded, not read")
@@ -236,7 +228,7 @@ func TestDeliverArtifacts_EscapesNoticeNames(t *testing.T) {
 	name := "evil`name\n[link](https://evil.example).txt"
 
 	out, err := orch.deliverArtifacts(context.Background(), deliveryRun(), chatTask(), sess, "reply",
-		[]provider.FileRef{{URI: "raw.txt", Name: name}})
+		[]agentapi.File{{URI: "raw.txt", Name: name}})
 	require.NoError(t, err)
 
 	require.Contains(t, out, "\"evil\\`name\\n\\[link\\](https://evil.example).txt\"")
@@ -276,21 +268,21 @@ func TestStreamLoop_CollectsArtifactFiles(t *testing.T) {
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		{
-			ID: "1", Kind: provider.EventToolResult, Text: "ok",
-			Files: []provider.FileRef{{URI: "a.txt"}, {URI: "b.txt"}},
+			ID: "1", Kind: agentapi.EventToolResult, Text: "ok",
+			Files: []agentapi.File{{URI: "a.txt"}, {URI: "b.txt"}},
 		},
 		{
-			ID: "2", Kind: provider.EventToolResult, Text: "ok",
-			Files: []provider.FileRef{{URI: "a.txt"}, {URI: "c.txt"}},
+			ID: "2", Kind: agentapi.EventToolResult, Text: "ok",
+			Files: []agentapi.File{{URI: "a.txt"}, {URI: "c.txt"}},
 		},
 		turnEnd("3"),
 	}
 	turn := &turnState{Cursor: r.EventCursor}
 
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, turn))
-	require.Equal(t, []provider.FileRef{{URI: "a.txt"}, {URI: "b.txt"}, {URI: "c.txt"}}, turn.Files)
+	require.Equal(t, []agentapi.File{{URI: "a.txt"}, {URI: "b.txt"}, {URI: "c.txt"}}, turn.Files)
 }
 
 func TestHandleTask_ChatDeliversArtifacts(t *testing.T) {
@@ -298,10 +290,10 @@ func TestHandleTask_ChatDeliversArtifacts(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := chatTask()
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "the report is ready"),
-		{ID: "2", Kind: provider.EventToolResult, Text: "ok",
-			Files: []provider.FileRef{{URI: "out.txt", MIME: "text/plain", Name: "out.txt"}}},
+		{ID: "2", Kind: agentapi.EventToolResult, Text: "ok",
+			Files: []agentapi.File{{URI: "out.txt", MIME: "text/plain", Name: "out.txt"}}},
 		turnEndText("3", "the report is ready"),
 	}
 	h.prov.sess.fileContent = map[string][]byte{"out.txt": []byte("artifact body")}
@@ -320,7 +312,7 @@ func TestHandleTask_ChatDeliversArtifacts(t *testing.T) {
 	require.Equal(t, task.AuthToken, uploads[0].task.AuthToken)
 	require.Equal(t, []byte("artifact body"), uploads[0].data)
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
 }
@@ -331,10 +323,10 @@ func TestHandleTask_IssueDoesNotDeliverArtifacts(t *testing.T) {
 	task := issueTask()
 	task.Repos = nil
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "issue done"),
-		{ID: "2", Kind: provider.EventToolResult, Text: "ok",
-			Files: []provider.FileRef{{URI: "out.txt", MIME: "text/plain", Name: "out.txt"}}},
+		{ID: "2", Kind: agentapi.EventToolResult, Text: "ok",
+			Files: []agentapi.File{{URI: "out.txt", MIME: "text/plain", Name: "out.txt"}}},
 		turnEndText("3", "issue done"),
 	}
 	h.prov.sess.fileContent = map[string][]byte{"out.txt": []byte("artifact body")}

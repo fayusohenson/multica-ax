@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -22,8 +21,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	multicavaxv1alpha1 "github.com/fayusohenson/multica-ax/api/v1alpha1"
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
-	"github.com/fayusohenson/multica-ax/internal/multicaclient"
+	"github.com/fayusohenson/multica-ax/internal/identity"
 )
 
 // managedBridge is testBridge connected through MulticaToken "bridge".
@@ -71,22 +71,32 @@ func setRuntimeStatus(t *testing.T, c client.Client, name, runtimeID, daemonID, 
 	require.NoError(t, c.Update(context.Background(), u))
 }
 
+// claudeProfile runs only Claude Code, on endpoint "anthropic".
 func claudeProfile(name string) *multicavaxv1alpha1.MulticaAXProfile {
 	return testProfileCR(name, func(p *multicavaxv1alpha1.MulticaAXProfile) {
-		p.Spec.Harness = multicavaxv1alpha1.HarnessClaudeCode
-		p.Spec.ModelProvider = "anthropic"
+		p.Spec.ModelEndpoints = []multicavaxv1alpha1.LocalObjectReference{{Name: "anthropic"}}
+		p.Spec.Harnesses = []multicavaxv1alpha1.Harness{multicavaxv1alpha1.HarnessClaudeCode}
+		p.Spec.DefaultModel = ""
+		p.Spec.AgentConfig = nil
 		p.Spec.MCPCredentials = nil
 		p.Spec.MCPServers = nil
 	})
 }
 
+var (
+	mainRuntime       = multicaRuntimeName("workspace-1", "main", agentapi.HarnessOpenCode)
+	mainClaudeRuntime = multicaRuntimeName("workspace-1", "main", agentapi.HarnessClaudeCode)
+	claudeRuntime     = multicaRuntimeName("workspace-1", "claude", agentapi.HarnessClaudeCode)
+)
+
 func TestManagedBridge(t *testing.T) {
 	ctx := context.Background()
-	br := managedBridge(withProfiles("main", "claude"), func(br *multicavaxv1alpha1.MulticaAXBridge) {
-		br.Spec.Managed.Visibility = multicavaxv1alpha1.RuntimeVisibilityPrivate
+	br := managedBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
+		br.Spec.Visibility = multicavaxv1alpha1.VisibilityPrivate
 		br.Spec.RuntimeIDsConfigMap = &multicavaxv1alpha1.RuntimeIDsConfigMap{Name: "runtime-ids"}
 	})
-	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"), claudeProfile("claude"))...)
+	claude := claudeProfile("claude")
+	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"), claude, anthropicEndpointCR("anthropic"))...)
 	r.NewRuntimeAPI = func(string, string) RuntimeAPI {
 		t.Fatal("a managed bridge must not call the Multica API")
 		return nil
@@ -99,62 +109,147 @@ func TestManagedBridge(t *testing.T) {
 	require.Equal(t, "ws-managed", env["MULTICA_WORKSPACE_ID"].Value)
 	require.Equal(t, "ws-managed", currentBridge(t, c, br).Status.WorkspaceID)
 
-	mainDaemon := multicaclient.NativeDaemonID("ws-managed", config.DefaultBridgeName, "main")
-	claudeDaemon := multicaclient.NativeDaemonID("ws-managed", config.DefaultBridgeName, "claude")
-	mrt := multicaRuntime(t, c, "workspace-1-main")
+	mainDaemon := identity.NativeDaemonID("ws-managed", config.DefaultBridgeName, "main")
+	claudeDaemon := identity.NativeDaemonID("ws-managed", config.DefaultBridgeName, "claude")
+	mrt := multicaRuntime(t, c, mainRuntime)
 	require.Equal(t, map[string]any{
 		"serverRef":      map[string]any{"name": "multica"},
 		"workspaceRef":   map[string]any{"name": "demo"},
 		"match":          map[string]any{"daemonID": mainDaemon, "provider": "opencode"},
-		"customName":     "OpenCode (AX, main)",
 		"visibility":     "Private",
-		"deletionPolicy": "Orphan",
-	}, mrt.Object["spec"])
+		"deletionPolicy": "Delete",
+	}, mrt.Object["spec"], "a new MulticaRuntime leaves the name to Multica")
 	requireOwner(t, br, mrt.GetOwnerReferences())
 	require.Equal(t, br.Name, mrt.GetLabels()[bridgeLabel])
-	require.Equal(t, "Claude Code (AX, claude)", multicaRuntime(t, c, "workspace-1-claude").Object["spec"].(map[string]any)["customName"])
+	require.Equal(t, map[string]string{profileAnnotation: "main", harnessAnnotation: "opencode"}, mrt.GetAnnotations())
+	require.Equal(t, map[string]any{"daemonID": claudeDaemon, "provider": "claude"}, multicaRuntime(t, c, claudeRuntime).Object["spec"].(map[string]any)["match"])
 
 	reconcileOK(t, r, br)
 	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message, "(0 of 2 known)")
 
-	setRuntimeStatus(t, c, "workspace-1-main", "rt-main", mainDaemon, "opencode")
-	setRuntimeStatus(t, c, "workspace-1-claude", "rt-stale", "another-daemon", "claude")
+	setRuntimeStatus(t, c, mainRuntime, "rt-main", mainDaemon, "opencode")
+	setRuntimeStatus(t, c, claudeRuntime, "rt-stale", "another-daemon", "claude")
 	reconcileOK(t, r, br)
-	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{{Profile: "main", RuntimeID: "rt-main", Provider: "opencode"}},
+	mainEntry := multicavaxv1alpha1.BridgeRuntime{Profile: "main", Harness: multicavaxv1alpha1.HarnessOpenCode, RuntimeID: "rt-main", Provider: "opencode"}
+	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{mainEntry},
 		currentBridge(t, c, br).Status.Runtimes, "a MulticaRuntime that found another runtime does not count")
 
-	setRuntimeStatus(t, c, "workspace-1-claude", "rt-claude", claudeDaemon, "claude")
-	u := multicaRuntime(t, c, "workspace-1-claude")
+	setRuntimeStatus(t, c, claudeRuntime, "rt-claude", claudeDaemon, "claude")
+	u := multicaRuntime(t, c, claudeRuntime)
 	u.Object["status"].(map[string]any)["conditions"] = []any{map[string]any{"type": "Ready", "status": "False", "reason": "RuntimeNotRegistered"}}
 	require.NoError(t, c.Update(ctx, u))
 	reconcileOK(t, r, br)
-	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{{Profile: "main", RuntimeID: "rt-main", Provider: "opencode"}},
+	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{mainEntry},
 		currentBridge(t, c, br).Status.Runtimes, "the stale ID of an unregistered runtime does not count")
 
-	setRuntimeStatus(t, c, "workspace-1-claude", "rt-claude", claudeDaemon, "claude")
+	setRuntimeStatus(t, c, claudeRuntime, "rt-claude", claudeDaemon, "claude")
 	reconcileOK(t, r, br)
 	requireReady(t, c, br, metav1.ConditionTrue, multicavaxv1alpha1.ReasonReady)
 	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{
-		{Profile: "claude", RuntimeID: "rt-claude", Provider: "claude"},
-		{Profile: "main", RuntimeID: "rt-main", Provider: "opencode"},
+		{Profile: "claude", Harness: multicavaxv1alpha1.HarnessClaudeCode, RuntimeID: "rt-claude", Provider: "claude"},
+		mainEntry,
 	}, currentBridge(t, c, br).Status.Runtimes)
 	var ids corev1.ConfigMap
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: "runtime-ids"}, &ids))
-	require.Equal(t, map[string]string{"claude": "rt-claude", "main": "rt-main"}, ids.Data)
+	require.Equal(t, map[string]string{"claude.claude-code": "rt-claude", "main.opencode": "rt-main"}, ids.Data)
 
-	updateObject(t, c, br, func() { withProfiles("main")(br) })
+	// A profile that is not Accepted keeps its MulticaRuntimes and runtime IDs.
+	updateObject(t, c, claude, func() { claude.Spec.TaskImage = "ghcr.io/x/actor:latest" })
 	reconcileOK(t, r, br)
-	err := c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: "workspace-1-claude"}, newUnstructured(multicaRuntimeGVK))
-	require.True(t, apierrors.IsNotFound(err), "the MulticaRuntime of a profile no longer listed is deleted")
-	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{{Profile: "main", RuntimeID: "rt-main", Provider: "opencode"}}, currentBridge(t, c, br).Status.Runtimes)
+	multicaRuntime(t, c, claudeRuntime)
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionTrue, multicavaxv1alpha1.ReasonReady).Message, "claude (InvalidSpec)")
+	require.Len(t, currentBridge(t, c, br).Status.Runtimes, 2)
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: "runtime-ids"}, &ids))
+	require.Contains(t, ids.Data, "claude.claude-code")
 
-	foreign := testMulticaObject(multicaRuntimeGVK, "workspace-1-claude", map[string]any{"runtimeID": "theirs"})
+	// So does one retargeted to a missing bridge (a typo).
+	updateObject(t, c, claude, func() { claude.Spec.TaskImage, claude.Spec.BridgeRef.Name = "", "elsewhere" })
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, claudeRuntime)
+	require.Len(t, currentBridge(t, c, br).Status.Runtimes, 2)
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: "runtime-ids"}, &ids))
+	require.Contains(t, ids.Data, "claude.claude-code")
+
+	// So does one retargeted to a bridge that cannot serve it yet.
+	elsewhere := testBridge(func(b *multicavaxv1alpha1.MulticaAXBridge) {
+		b.Name, b.UID, b.Spec.BridgeClassName = "elsewhere", "elsewhere-uid", "missing"
+	})
+	require.NoError(t, c.Create(ctx, elsewhere))
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, claudeRuntime)
+	updateObject(t, c, elsewhere, func() { elsewhere.Spec.BridgeClassName = testClassName })
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, claudeRuntime)
+
+	// It loses them once that bridge serves it.
+	elsewhere.Status.Runtimes = []multicavaxv1alpha1.BridgeRuntime{{Profile: "claude", Harness: multicavaxv1alpha1.HarnessClaudeCode, RuntimeID: "rt-new", Provider: "claude"}}
+	require.NoError(t, c.Status().Update(ctx, elsewhere))
+	reconcileOK(t, r, br)
+	err := c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: claudeRuntime}, newUnstructured(multicaRuntimeGVK))
+	require.True(t, apierrors.IsNotFound(err), "the MulticaRuntime of a profile another bridge serves is deleted")
+	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{mainEntry}, currentBridge(t, c, br).Status.Runtimes)
+
+	foreign := testMulticaObject(multicaRuntimeGVK, claudeRuntime, map[string]any{"runtimeID": "theirs"})
 	require.NoError(t, c.Create(ctx, foreign))
-	updateObject(t, c, br, func() { withProfiles("main", "claude")(br) })
+	updateObject(t, c, claude, func() { claude.Spec.BridgeRef.Name = br.Name })
 	reconcileOK(t, r, br)
 	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonWorkerConflict).Message,
-		"MulticaRuntime "+testNamespace+"/workspace-1-claude exists and is not managed by this MulticaAXBridge")
-	require.Equal(t, map[string]any{"runtimeID": "theirs"}, multicaRuntime(t, c, "workspace-1-claude").Object["spec"], "a MulticaRuntime the bridge does not own is left alone")
+		"MulticaRuntime "+testNamespace+"/"+claudeRuntime+" exists and is not managed by this MulticaAXBridge")
+	require.Equal(t, map[string]any{"runtimeID": "theirs"}, multicaRuntime(t, c, claudeRuntime).Object["spec"], "a MulticaRuntime the bridge does not own is left alone")
+}
+
+// Removing a harness from spec.harnesses deletes its MulticaRuntime and runtime.
+func TestManagedHarnessRemoved(t *testing.T) {
+	ctx := context.Background()
+	br := managedBridge()
+	both := testProfileCR("main", func(p *multicavaxv1alpha1.MulticaAXProfile) {
+		p.Spec.ModelEndpoints = []multicavaxv1alpha1.LocalObjectReference{{Name: "anthropic"}}
+		p.Spec.DefaultModel = ""
+		p.Spec.Harnesses = []multicavaxv1alpha1.Harness{multicavaxv1alpha1.HarnessOpenCode, multicavaxv1alpha1.HarnessClaudeCode}
+	})
+	r, c := newTestReconciler(t, append(managedObjects(), br, both, anthropicEndpointCR("anthropic"))...)
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, mainRuntime)
+	multicaRuntime(t, c, mainClaudeRuntime)
+
+	writes := map[string]int{}
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			writes["patch"]++
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	updateObject(t, c, both, func() { both.Spec.Harnesses = []multicavaxv1alpha1.Harness{multicavaxv1alpha1.HarnessOpenCode} })
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, mainRuntime)
+	err := c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: mainClaudeRuntime}, newUnstructured(multicaRuntimeGVK))
+	require.True(t, apierrors.IsNotFound(err))
+	require.Zero(t, writes["patch"], "an explicitly removed harness is deleted with its runtime")
+}
+
+// A harness dropped by an endpoint edit is orphaned, leaving its runtime offline.
+func TestManagedImplicitHarnessDropped(t *testing.T) {
+	ctx := context.Background()
+	br := managedBridge()
+	both := testProfileCR("main", func(p *multicavaxv1alpha1.MulticaAXProfile) {
+		p.Spec.ModelEndpoints = []multicavaxv1alpha1.LocalObjectReference{{Name: "anthropic"}}
+		p.Spec.DefaultModel = ""
+	})
+	endpoint := anthropicEndpointCR("anthropic")
+	r, c := newTestReconciler(t, append(managedObjects(), br, both, endpoint)...)
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, mainClaudeRuntime)
+
+	writes := map[string]int{}
+	r.Client = immutableRefs(t, c, writes)
+	updateObject(t, c, endpoint, func() {
+		endpoint.Spec.Type, endpoint.Spec.BaseURL = multicavaxv1alpha1.ModelEndpointOpenAIChat, "https://anthropic.example.com/v1"
+	})
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, mainRuntime)
+	err := c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: mainClaudeRuntime}, newUnstructured(multicaRuntimeGVK))
+	require.True(t, apierrors.IsNotFound(err))
+	require.Equal(t, map[string]int{"patch": 1, "delete": 1}, writes)
 }
 
 // A MulticaRuntime spec key the bridge does not own survives its reconcile,
@@ -163,7 +258,7 @@ func TestManagedRuntimeKeepsForeignSpecKeys(t *testing.T) {
 	br := managedBridge()
 	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"))...)
 	reconcileOK(t, r, br)
-	mrt := multicaRuntime(t, c, "workspace-1-main")
+	mrt := multicaRuntime(t, c, mainRuntime)
 	updateObject(t, c, mrt, func() { mrt.Object["spec"].(map[string]any)["description"] = "set by someone else" })
 
 	updates := 0
@@ -178,27 +273,26 @@ func TestManagedRuntimeKeepsForeignSpecKeys(t *testing.T) {
 	reconcileOK(t, r, br)
 
 	require.Zero(t, updates, "an unchanged MulticaRuntime is not updated")
-	spec := multicaRuntime(t, c, "workspace-1-main").Object["spec"].(map[string]any)
+	spec := multicaRuntime(t, c, mainRuntime).Object["spec"].(map[string]any)
 	require.Equal(t, "set by someone else", spec["description"])
-	require.Equal(t, "Orphan", spec["deletionPolicy"])
+	require.Equal(t, "Delete", spec["deletionPolicy"])
 }
 
-// Unsetting managed.visibility removes it from the MulticaRuntime, leaving it
-// to Multica again, and keeps foreign keys.
+// Unsetting visibility makes the MulticaRuntime Public and keeps foreign keys.
 func TestManagedVisibilityUnset(t *testing.T) {
 	br := managedBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
-		br.Spec.Managed.Visibility = multicavaxv1alpha1.RuntimeVisibilityPrivate
+		br.Spec.Visibility = multicavaxv1alpha1.VisibilityPrivate
 	})
 	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"))...)
 	reconcileOK(t, r, br)
-	mrt := multicaRuntime(t, c, "workspace-1-main")
+	mrt := multicaRuntime(t, c, mainRuntime)
 	require.Equal(t, "Private", mrt.Object["spec"].(map[string]any)["visibility"])
 	updateObject(t, c, mrt, func() { mrt.Object["spec"].(map[string]any)["description"] = "set by someone else" })
 
-	updateObject(t, c, br, func() { br.Spec.Managed.Visibility = "" })
+	updateObject(t, c, br, func() { br.Spec.Visibility = "" })
 	reconcileOK(t, r, br)
-	spec := multicaRuntime(t, c, "workspace-1-main").Object["spec"].(map[string]any)
-	require.NotContains(t, spec, "visibility")
+	spec := multicaRuntime(t, c, mainRuntime).Object["spec"].(map[string]any)
+	require.Equal(t, "Public", spec["visibility"])
 	require.Equal(t, "set by someone else", spec["description"])
 }
 
@@ -235,11 +329,11 @@ func TestManagedAccountToken(t *testing.T) {
 	reconcileOK(t, r, br)
 	requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending)
 	require.Equal(t, "https://multica.managed.example", workerEnv(t, c, br)["MULTICA_SERVER_URL"].Value)
-	spec := multicaRuntime(t, c, "workspace-1-main").Object["spec"].(map[string]any)
+	spec := multicaRuntime(t, c, mainRuntime).Object["spec"].(map[string]any)
 	require.Equal(t, map[string]any{"name": "runner"}, spec["accountRef"])
 	require.NotContains(t, spec, "serverRef")
 	require.NotContains(t, spec, "workspaceRef")
-	require.NotContains(t, spec, "visibility", "unset leaves the visibility to Multica")
+	require.Equal(t, "Public", spec["visibility"], "unset is Workspace")
 }
 
 // immutableRefs makes a MulticaRuntime update that changes serverRef,
@@ -272,9 +366,18 @@ func immutableRefs(t *testing.T, c client.Client, writes map[string]int) client.
 			}
 			return c.Update(ctx, obj, opts...)
 		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if isRuntime(obj) {
+				writes["patch"]++
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if isRuntime(obj) {
 				writes["delete"]++
+				cur := newUnstructured(multicaRuntimeGVK)
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), cur))
+				require.Equal(t, "Orphan", cur.Object["spec"].(map[string]any)["deletionPolicy"], "a replaced MulticaRuntime must keep its runtime")
 			}
 			return c.Delete(ctx, obj, opts...)
 		},
@@ -299,7 +402,7 @@ func accountToken(t *testing.T, c client.Client) {
 }
 
 // multica-operator rejects changes to a MulticaRuntime's refs, so a token
-// repointed from a server to an account recreates the MulticaRuntime.
+// repointed from a server to an account recreates the orphaned MulticaRuntime.
 func TestManagedRuntimeRefsChange(t *testing.T) {
 	br := managedBridge()
 	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"))...)
@@ -310,16 +413,16 @@ func TestManagedRuntimeRefsChange(t *testing.T) {
 	accountToken(t, c)
 	reconcileOK(t, r, br)
 
-	require.Equal(t, map[string]int{"delete": 1, "create": 1}, writes)
-	mrt := multicaRuntime(t, c, "workspace-1-main")
+	require.Equal(t, map[string]int{"patch": 1, "delete": 1, "create": 1}, writes)
+	mrt := multicaRuntime(t, c, mainRuntime)
 	spec := mrt.Object["spec"].(map[string]any)
 	require.Equal(t, map[string]any{"name": "runner"}, spec["accountRef"])
 	require.NotContains(t, spec, "serverRef")
-	require.Equal(t, "Orphan", spec["deletionPolicy"])
+	require.Equal(t, "Delete", spec["deletionPolicy"])
 	requireOwner(t, br, mrt.GetOwnerReferences())
 
 	clear(writes)
-	updateObject(t, c, br, func() { br.Spec.Managed.Visibility = multicavaxv1alpha1.RuntimeVisibilityPrivate })
+	updateObject(t, c, br, func() { br.Spec.Visibility = multicavaxv1alpha1.VisibilityPrivate })
 	reconcileOK(t, r, br)
 	require.Equal(t, map[string]int{"update": 1}, writes, "unchanged refs update in place")
 }
@@ -330,23 +433,26 @@ func TestManagedRuntimeRefsChangeWaitsForDeletion(t *testing.T) {
 	br := managedBridge()
 	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"))...)
 	reconcileOK(t, r, br)
-	mrt := multicaRuntime(t, c, "workspace-1-main")
+	mrt := multicaRuntime(t, c, mainRuntime)
 	updateObject(t, c, mrt, func() { mrt.SetFinalizers([]string{"multica-operator.dev/runtime"}) })
-	setRuntimeStatus(t, c, "workspace-1-main", "rt-main", multicaclient.NativeDaemonID("ws-managed", config.DefaultBridgeName, "main"), "opencode")
+	setRuntimeStatus(t, c, mainRuntime, "rt-main", identity.NativeDaemonID("ws-managed", config.DefaultBridgeName, "main"), "opencode")
 
 	writes := map[string]int{}
 	r.Client = immutableRefs(t, c, writes)
 	accountToken(t, c)
 	reconcileOK(t, r, br)
 	reconcileOK(t, r, br)
-	require.Equal(t, map[string]int{"delete": 1}, writes)
-	require.NotNil(t, multicaRuntime(t, c, "workspace-1-main").GetDeletionTimestamp())
+	require.Equal(t, map[string]int{"patch": 1, "delete": 1}, writes)
+	require.NotNil(t, multicaRuntime(t, c, mainRuntime).GetDeletionTimestamp())
 	require.Empty(t, currentBridge(t, c, br).Status.Runtimes, "a terminating MulticaRuntime does not count")
+	require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonPending).Message,
+		"waiting for MulticaRuntime "+mainRuntime+" to finish deleting; it stays InUse while agents are bound")
 
+	mrt = multicaRuntime(t, c, mainRuntime)
 	updateObject(t, c, mrt, func() { mrt.SetFinalizers(nil) })
 	reconcileOK(t, r, br)
-	require.Equal(t, map[string]int{"delete": 1, "create": 1}, writes)
-	spec := multicaRuntime(t, c, "workspace-1-main").Object["spec"].(map[string]any)
+	require.Equal(t, map[string]int{"patch": 1, "delete": 1, "create": 1}, writes)
+	spec := multicaRuntime(t, c, mainRuntime).Object["spec"].(map[string]any)
 	require.Equal(t, map[string]any{"name": "runner"}, spec["accountRef"])
 }
 
@@ -365,12 +471,12 @@ func TestManagedRuntimeInvalid(t *testing.T) {
 			return c.Update(ctx, obj, opts...)
 		},
 	})
-	updateObject(t, c, br, func() { br.Spec.Managed.Visibility = multicavaxv1alpha1.RuntimeVisibilityPrivate })
+	updateObject(t, c, br, func() { br.Spec.Visibility = multicavaxv1alpha1.VisibilityPrivate })
 	res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(br)})
 	require.NoError(t, err)
 	require.Equal(t, registrationPoll, res.RequeueAfter)
 	msg := requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonInvalidSpec).Message
-	require.Contains(t, msg, "MulticaRuntime "+testNamespace+"/workspace-1-main rejected the bridge's spec")
+	require.Contains(t, msg, "MulticaRuntime "+testNamespace+"/"+mainRuntime+" rejected the bridge's spec")
 	require.Contains(t, msg, "not allowed")
 }
 
@@ -383,8 +489,8 @@ func TestManagedWaiting(t *testing.T) {
 		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(br)})
 		require.NoError(t, err)
 		require.Contains(t, requireReady(t, c, br, metav1.ConditionFalse, reason).Message, msg)
-		if slices.Contains(waitingReasons, reason) {
-			require.Equal(t, registrationPoll, res.RequeueAfter)
+		if reason != multicavaxv1alpha1.ReasonPending {
+			require.Equal(t, requeueAfter(reason), res.RequeueAfter)
 		}
 	}
 
@@ -460,15 +566,91 @@ func TestMulticaOperatorMissing(t *testing.T) {
 	})
 }
 
-// A long profile name is cut from the default runtime name so the
-// MulticaRuntime's customName stays within the CRD's limit.
-func TestCustomName(t *testing.T) {
-	long := strings.Repeat("p", 120)
-	got := customName(nativeRuntime{NativeRuntime: multicaclient.NativeRuntime{Profile: long, Name: "Claude Code (AX, " + long + ")"}})
-	require.Equal(t, maxCustomNameRunes, utf8.RuneCountInString(got))
-	require.Equal(t, "Claude Code (AX, "+long[:82]+")", got)
+func TestMulticaRuntimeName(t *testing.T) {
+	require.Equal(t, "workspace-1-main-claude-code-eab45ea5", multicaRuntimeName("workspace-1", "main", "claude-code"))
+	require.Equal(t, "b-team-a-opencode-07b3637a", multicaRuntimeName("b", "team.a", "opencode"))
+	require.NotEqual(t, multicaRuntimeName("a", "b-c", "opencode"), multicaRuntimeName("a-b", "c", "opencode"))
+	long := multicaRuntimeName(strings.Repeat("b", 40), strings.Repeat("p", 40), "claude-code")
+	require.Len(t, long, 63)
+	require.NotEqual(t, long, multicaRuntimeName(strings.Repeat("b", 40), strings.Repeat("p", 41), "claude-code"))
+}
 
-	custom := strings.Repeat("ü", 150)
-	require.Equal(t, strings.Repeat("ü", maxCustomNameRunes), customName(nativeRuntime{NativeRuntime: multicaclient.NativeRuntime{Profile: "p", Name: custom}}))
-	require.Equal(t, "OpenCode (AX, main)", customName(nativeRuntime{NativeRuntime: multicaclient.NativeRuntime{Profile: "main", Name: "OpenCode (AX, main)"}}))
+// A MulticaRuntime error keeps the runtime IDs of runtimes it cut short.
+func TestManagedRuntimeErrorKeepsRuntimes(t *testing.T) {
+	ctx := context.Background()
+	br := managedBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
+		br.Spec.RuntimeIDsConfigMap = &multicavaxv1alpha1.RuntimeIDsConfigMap{Name: "runtime-ids"}
+	})
+	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"))...)
+	readyWorker(t, r, c, br)
+	setRuntimeStatus(t, c, mainRuntime, "rt-main", identity.NativeDaemonID("ws-managed", config.DefaultBridgeName, "main"), "opencode")
+	reconcileOK(t, r, br)
+	require.Len(t, currentBridge(t, c, br).Status.Runtimes, 1)
+
+	r.Client = withMissingKinds(t, c, "MulticaRuntime")
+	reconcileOK(t, r, br)
+	requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonMulticaOperatorMissing)
+	require.Equal(t, "rt-main", currentBridge(t, c, br).Status.Runtimes[0].RuntimeID)
+	var ids corev1.ConfigMap
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: "runtime-ids"}, &ids))
+	require.Equal(t, map[string]string{"main.opencode": "rt-main"}, ids.Data)
+}
+
+// status.runtimes entries without a harness are dropped.
+func TestRuntimesWithoutHarnessDropped(t *testing.T) {
+	br := managedBridge()
+	main := testProfileCR("main")
+	r, c := newTestReconciler(t, append(managedObjects(), br, main)...)
+	reconcileOK(t, r, br)
+	valid := multicavaxv1alpha1.BridgeRuntime{Profile: "main", Harness: multicavaxv1alpha1.HarnessOpenCode, RuntimeID: "rt-main", Provider: "opencode"}
+	cur := currentBridge(t, c, br)
+	cur.Status.Runtimes = []multicavaxv1alpha1.BridgeRuntime{{Profile: "main", RuntimeID: "rt-old", Provider: "opencode"}, valid}
+	require.NoError(t, c.Status().Update(context.Background(), cur))
+	// Not Accepted, so its entries are kept.
+	updateObject(t, c, main, func() { main.Spec.ModelEndpoints[0].Name = "typo" })
+	reconcileOK(t, r, br)
+	require.Equal(t, []multicavaxv1alpha1.BridgeRuntime{valid}, currentBridge(t, c, br).Status.Runtimes)
+}
+
+// A bridge without profiles keeps a mistargeted profile's MulticaRuntimes and
+// deletes a deleted one's.
+func TestManagedNoProfilesKeepsRetargeted(t *testing.T) {
+	ctx := context.Background()
+	br := managedBridge()
+	main := testProfileCR("main")
+	r, c := newTestReconciler(t, append(managedObjects(), br, main)...)
+	reconcileOK(t, r, br)
+	multicaRuntime(t, c, mainRuntime)
+
+	updateObject(t, c, main, func() { main.Spec.BridgeRef.Name = "typo" })
+	reconcileOK(t, r, br)
+	requireReady(t, c, br, metav1.ConditionFalse, multicavaxv1alpha1.ReasonNoProfiles)
+	multicaRuntime(t, c, mainRuntime)
+
+	require.NoError(t, c.Delete(ctx, main))
+	reconcileOK(t, r, br)
+	err := c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: mainRuntime}, newUnstructured(multicaRuntimeGVK))
+	require.True(t, apierrors.IsNotFound(err), "a deleted profile's MulticaRuntime is deleted")
+}
+
+// A MulticaRuntime changed since it was orphaned is not deleted.
+func TestDeletesOnlyOrphaned(t *testing.T) {
+	ctx := context.Background()
+	br := managedBridge()
+	r, c := newTestReconciler(t, append(managedObjects(), br, testProfileCR("main"))...)
+	reconcileOK(t, r, br)
+	accountToken(t, c)
+	r.Client = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := cl.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			cur := obj.DeepCopyObject().(*unstructured.Unstructured)
+			require.NoError(t, unstructured.SetNestedField(cur.Object, "Delete", "spec", "deletionPolicy"))
+			return cl.Update(ctx, cur)
+		},
+	})
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(br)})
+	require.True(t, apierrors.IsConflict(err), "%v", err)
+	require.Equal(t, "Delete", multicaRuntime(t, c, mainRuntime).Object["spec"].(map[string]any)["deletionPolicy"])
 }

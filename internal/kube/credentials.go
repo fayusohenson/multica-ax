@@ -1,3 +1,7 @@
+// Package kube holds the bridge's Kubernetes-side helpers: reading and writing
+// the Secrets that back egress credentials and their opt-in annotations, the
+// k8s.io credential provider's namespace policy, and the provider Deployment
+// restart. The Secrets' names and inventory live in config.
 package kube
 
 import (
@@ -12,29 +16,16 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
+// ErrNotFound is returned when a Secret or the namespace policy does not exist.
+var ErrNotFound = errors.New("kube: not found")
+
 // ErrSecretKeyMissing is returned when a Secret exists but lacks the
 // requested key.
 var ErrSecretKeyMissing = errors.New("kube: secret key missing")
 
-// CredentialRef points at one key in a Secret, as referenced by a credential
-// URI (ate-secret://k8s.io/default/<namespace>/<secret>/<key>).
-type CredentialRef struct {
-	Namespace string
-	Secret    string
-	Key       string
-}
-
-// Override replaces the Secret name and key with the non-empty overrides a
-// credential declares (secret_name, secret_key).
-func (r CredentialRef) Override(secret, key string) CredentialRef {
-	if secret != "" {
-		r.Secret = SanitizeSecretName(secret)
-	}
-	if key != "" {
-		r.Key = key
-	}
-	return r
-}
+// PlaceholderSecretValue is what setup writes into a credential Secret the
+// operator has not populated yet; `setup --check` warns when it finds it.
+const PlaceholderSecretValue = "PLACEHOLDER-ROTATE-ME"
 
 // Credentials manages the Secrets that egress credential URIs reference.
 type Credentials interface {
@@ -46,6 +37,8 @@ type Credentials interface {
 	EnsureSecretIfKeyAbsent(ctx context.Context, ns, name, key, value string) (existing string, present bool, err error)
 	// GetSecret returns the value of key in the Secret.
 	GetSecret(ctx context.Context, ns, name, key string) (string, error)
+	// GetSecretWithAnnotations also returns the Secret's annotations.
+	GetSecretWithAnnotations(ctx context.Context, ns, name, key string) (string, map[string]string, error)
 	// DeleteSecret deletes the Secret; a missing Secret is not an error.
 	DeleteSecret(ctx context.Context, ns, name string) error
 }
@@ -65,8 +58,6 @@ const (
 	conflictRetryDelay = 100 * time.Millisecond
 )
 
-// retryLostRace runs attempt until it reports done or fails, pausing between
-// rounds. what prefixes the errors the retry loop itself produces.
 func retryLostRace(ctx context.Context, what string, attempt func() (done bool, err error)) error {
 	for range ensureAttempts {
 		done, err := attempt()
@@ -82,9 +73,8 @@ func retryLostRace(ctx context.Context, what string, attempt func() (done bool, 
 	return fmt.Errorf("kube: %s: conflict persists after %d attempts", what, ensureAttempts)
 }
 
-// EnsureSecret implements Credentials. A lost race is retried against fresh
-// state: this path also blanks task tokens, so it must never silently leave
-// the previous value in place.
+// A lost race is retried against fresh state: this path also blanks task
+// tokens, so it must never silently leave the previous value in place.
 func (c *secretCredentials) EnsureSecret(ctx context.Context, ns, name, key, value string) error {
 	return retryLostRace(ctx, fmt.Sprintf("update secret %s/%s", ns, name), func() (bool, error) {
 		_, _, done, err := c.ensureSecretOnce(ctx, ns, name, key, value, false)
@@ -92,8 +82,8 @@ func (c *secretCredentials) EnsureSecret(ctx context.Context, ns, name, key, val
 	})
 }
 
-// EnsureSecretIfKeyAbsent implements Credentials. Setup's placeholder path
-// relies on it never clobbering a real credential written concurrently.
+// Setup's placeholder path relies on this never clobbering a real credential
+// written concurrently.
 func (c *secretCredentials) EnsureSecretIfKeyAbsent(ctx context.Context, ns, name, key, value string) (string, bool, error) {
 	var existing string
 	var present bool
@@ -109,10 +99,7 @@ func (c *secretCredentials) EnsureSecretIfKeyAbsent(ctx context.Context, ns, nam
 	return existing, present, nil
 }
 
-// ensureSecretOnce performs one get then create-or-update round. With
-// keepExisting, a key that already has a value is returned untouched. It
-// reports done=false when a concurrent writer won and the round must be
-// retried.
+// ensureSecretOnce reports done=false when a concurrent writer won the round.
 func (c *secretCredentials) ensureSecretOnce(ctx context.Context, ns, name, key, value string, keepExisting bool) (existing string, present, done bool, err error) {
 	secrets := c.clientset.CoreV1().Secrets(ns)
 	secret, err := secrets.Get(ctx, name, metav1.GetOptions{})
@@ -149,22 +136,25 @@ func (c *secretCredentials) ensureSecretOnce(ctx context.Context, ns, name, key,
 	return "", false, true, nil
 }
 
-// GetSecret implements Credentials.
 func (c *secretCredentials) GetSecret(ctx context.Context, ns, name, key string) (string, error) {
-	secret, err := c.clientset.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
-	if k8serrors.IsNotFound(err) {
-		return "", ErrNotFound
-	}
-	if err != nil {
-		return "", fmt.Errorf("kube: get secret %s/%s: %w", ns, name, err)
-	}
-	if b, ok := secret.Data[key]; ok {
-		return string(b), nil
-	}
-	return "", fmt.Errorf("kube: secret %s/%s missing key %q: %w", ns, name, key, ErrSecretKeyMissing)
+	value, _, err := c.GetSecretWithAnnotations(ctx, ns, name, key)
+	return value, err
 }
 
-// DeleteSecret implements Credentials.
+func (c *secretCredentials) GetSecretWithAnnotations(ctx context.Context, ns, name, key string) (string, map[string]string, error) {
+	secret, err := c.clientset.CoreV1().Secrets(ns).Get(ctx, name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return "", nil, ErrNotFound
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("kube: get secret %s/%s: %w", ns, name, err)
+	}
+	if b, ok := secret.Data[key]; ok {
+		return string(b), secret.Annotations, nil
+	}
+	return "", nil, fmt.Errorf("kube: secret %s/%s missing key %q: %w", ns, name, key, ErrSecretKeyMissing)
+}
+
 func (c *secretCredentials) DeleteSecret(ctx context.Context, ns, name string) error {
 	err := c.clientset.CoreV1().Secrets(ns).Delete(ctx, name, metav1.DeleteOptions{})
 	if err != nil && !k8serrors.IsNotFound(err) {

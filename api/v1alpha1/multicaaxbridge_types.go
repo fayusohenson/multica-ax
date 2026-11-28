@@ -1,7 +1,6 @@
 package v1alpha1
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -36,13 +35,6 @@ type MulticaAXBridgeSpec struct {
 	// +kubebuilder:validation:Required
 	AgentServerPasswordSecretRef SecretKeySelector `json:"agentServerPasswordSecretRef"`
 
-	// Profiles are the MulticaAXProfiles in this namespace the bridge
-	// serves, one Multica runtime each.
-	// +kubebuilder:validation:MinItems=1
-	// +listType=map
-	// +listMapKey=name
-	Profiles []LocalObjectReference `json:"profiles"`
-
 	// Atespace is the AX atespace for tasks and gateways (AX_ATESPACE).
 	// Unset: derived from the workspace ID.
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
@@ -62,6 +54,12 @@ type MulticaAXBridgeSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	MaxConcurrency int32 `json:"maxConcurrency,omitempty"`
+
+	// Visibility is who may bind agents to the runtimes: any workspace
+	// member (Workspace) or only the token's account (Private).
+	// +kubebuilder:default=Workspace
+	// +optional
+	Visibility Visibility `json:"visibility,omitempty"`
 
 	// RuntimeIDsConfigMap publishes status.runtimes in a ConfigMap, so other
 	// controllers can reference them.
@@ -93,12 +91,6 @@ type StandaloneConnection struct {
 	// the workspace ID under "workspaceID".
 	// +kubebuilder:validation:Required
 	TokenSecretRef SecretKeySelector `json:"tokenSecretRef"`
-
-	// Visibility is who may bind agents to the runtimes: any workspace
-	// member (Workspace) or only the token's account (Private).
-	// +kubebuilder:default=Workspace
-	// +optional
-	Visibility Visibility `json:"visibility,omitempty"`
 }
 
 // ManagedConnection connects a bridge with a multica-operator.dev
@@ -109,36 +101,22 @@ type ManagedConnection struct {
 	// server URL.
 	// +kubebuilder:validation:Required
 	TokenRef LocalObjectReference `json:"tokenRef"`
-
-	// Visibility is set on each MulticaRuntime the operator declares. Unset
-	// leaves it to Multica.
-	// +optional
-	Visibility RuntimeVisibility `json:"visibility,omitempty"`
 }
 
 // Visibility is who may bind agents to a runtime.
 // +kubebuilder:validation:Enum=Workspace;Private
 type Visibility string
 
-// Runtime visibilities. The Multica API calls Workspace "public".
+// Runtime visibilities. The Multica API and MulticaRuntimes call Workspace
+// "public".
 const (
 	VisibilityWorkspace Visibility = "Workspace"
 	VisibilityPrivate   Visibility = "Private"
 )
 
-// RuntimeVisibility is a multica-operator.dev MulticaRuntime visibility.
-// +kubebuilder:validation:Enum=Private;Public
-type RuntimeVisibility string
-
-// MulticaRuntime visibilities.
-const (
-	RuntimeVisibilityPrivate RuntimeVisibility = "Private"
-	RuntimeVisibilityPublic  RuntimeVisibility = "Public"
-)
-
 // RuntimeIDsConfigMap is an owned ConfigMap in the bridge's namespace holding
-// each status.runtimes entry's runtime ID under its profile name, for any
-// tool to read. A ConfigMap the bridge does not own is left alone and
+// each status.runtimes entry's runtime ID under "<profile>.<harness>", for
+// any tool to read. A ConfigMap the bridge does not own is left alone and
 // reported as ConfigMapConflict. Clearing or renaming it leaves the previous
 // one until the bridge is deleted.
 type RuntimeIDsConfigMap struct {
@@ -173,6 +151,9 @@ type BridgeRuntime struct {
 	// Profile is the MulticaAXProfile the runtime serves.
 	Profile string `json:"profile"`
 
+	// Harness is the runtime's harness.
+	Harness Harness `json:"harness"`
+
 	// RuntimeID is the Multica runtime ID.
 	RuntimeID string `json:"runtimeID"`
 
@@ -187,16 +168,34 @@ type MulticaAXBridgeStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// Conditions holds the Ready condition. Ready is True once the worker
-	// Deployment is available and every profile's runtime is registered
-	// (standalone: with the declared visibility).
+	// Deployment is available and every Accepted profile's runtimes are
+	// registered (standalone: with the declared visibility).
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// WorkerDeployment points at the worker Deployment this controller owns.
+	// WorkerDeployment points at the worker Deployment, in the class's
+	// workerNamespace or the bridge's.
 	// +optional
-	WorkerDeployment *corev1.LocalObjectReference `json:"workerDeployment,omitempty"`
+	WorkerDeployment *NamespacedObjectReference `json:"workerDeployment,omitempty"`
+
+	// CredentialNamespace is where the worker's credential Role and
+	// RoleBinding were last created, so they are deleted from there when the
+	// bridge is deleted or the class's credentialNamespace changes.
+	// +optional
+	CredentialNamespace string `json:"credentialNamespace,omitempty"`
+
+	// JournalClaim is the SQLite journal's PersistentVolumeClaim. It survives
+	// revocation and is deleted with the bridge, when the worker moves or
+	// when the class switches to Postgres.
+	// +optional
+	JournalClaim *NamespacedObjectReference `json:"journalClaim,omitempty"`
+
+	// WorkerSPIFFEID is the worker ServiceAccount's SPIFFE ID, for the
+	// router's --ingress-allowed-spiffe-ids.
+	// +optional
+	WorkerSPIFFEID string `json:"workerSPIFFEID,omitempty"`
 
 	// WorkspaceID is the workspace the bridge serves, from
 	// standalone.workspaceID or the token Secret. Once recorded, a different
@@ -204,7 +203,7 @@ type MulticaAXBridgeStatus struct {
 	// +optional
 	WorkspaceID string `json:"workspaceID,omitempty"`
 
-	// Runtimes are the registered runtimes, one per profile once known.
+	// Runtimes are the registered runtimes, one per profile and harness.
 	// +optional
 	// +listType=map
 	// +listMapKey=runtimeID
@@ -219,11 +218,12 @@ type MulticaAXBridgeStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:printcolumn:name="SPIFFE ID",type="string",JSONPath=".status.workerSPIFFEID",priority=1
 
 // MulticaAXBridge connects one Multica workspace to AX: the operator renders
 // a single worker Deployment for it from its MulticaAXBridgeClass, the
-// MulticaAXProfiles it lists and the MulticaAXAgentCredentials in its
-// namespace.
+// MulticaAXProfiles whose spec.bridgeRef names it, their
+// MulticaAXModelEndpoints and the MulticaAXAgentCredentials in its namespace.
 type MulticaAXBridge struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

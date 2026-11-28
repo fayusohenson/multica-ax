@@ -48,7 +48,7 @@ func runSetup(ctx context.Context, cfg config.Config, dryRun bool) int {
 		return 1
 	}
 
-	axClient, closeAX, err := ax.NewClient(cfg.AX.ServerEndpoint)
+	axClient, closeAX, err := ax.NewClient(axServer(cfg))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "setup: connect ax server:", err)
 		return 1
@@ -60,10 +60,10 @@ func runSetup(ctx context.Context, cfg config.Config, dryRun bool) int {
 		Credentials: kube.NewK8sCredentials(clientset),
 		Policy:      kube.NewK8sNamespacePolicy(clientset, cfg.Credentials.ProviderNamespace),
 		Deployments: kube.NewK8sDeploymentRestarter(clientset),
-		Multica:     multicaclient.New(cfg, nil),
+		Multica:     multicaclient.New(multicaSettings(cfg), nil),
 		Logger:      slog.Default(),
 	}, cfg, dryRun)
-	formatReport(os.Stdout, report)
+	formatReport(os.Stdout, report, err != nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "setup failed:", err)
 		return 1
@@ -71,8 +71,9 @@ func runSetup(ctx context.Context, cfg config.Config, dryRun bool) int {
 	return 0
 }
 
-// formatReport writes the setup report. It never prints secret values.
-func formatReport(w io.Writer, report setup.Report) {
+// formatReport writes the setup report, with the partial-writes note when the
+// run failed. It never prints secret values.
+func formatReport(w io.Writer, report setup.Report, failed bool) {
 	printf := func(format string, args ...any) {
 		_, _ = fmt.Fprintf(w, format, args...)
 	}
@@ -87,11 +88,11 @@ func formatReport(w io.Writer, report setup.Report) {
 		}
 		printf("  secret %s/%s/%s: %s%s\n", s.Namespace, s.Name, s.Key, s.Action, suffix)
 	}
-	printf("  namespace policy: %s\n", report.NamespacePolicy.Action)
+	printf("  namespace policy: %s\n", report.NamespacePolicy)
 	printf("  ax: %s\n", okStatus(report.AXOK))
 	printf("  workspace: %s\n", okStatus(report.WorkspaceOK))
 	for _, rt := range report.Runtimes {
-		printf("  runtime_id: %s (profile %s, %s)\n", rt.ID, rt.Profile, rt.Provider)
+		printf("  runtime_id: %s (profile %s, %s, %s)\n", rt.ID, rt.Profile, rt.Harness, rt.Provider)
 	}
 	for _, line := range report.AgentUpdateLines {
 		printf("  %s\n", line)
@@ -100,15 +101,15 @@ func formatReport(w io.Writer, report setup.Report) {
 		printf("  warning: %s\n", warning)
 	}
 	// Provision writes incrementally and does not roll back on failure.
-	if reportHasWrites(report) {
-		printf("  note: if this setup run failed, the placeholder secrets it created are left in place; rotate or remove them before retrying\n")
+	if failed && reportHasWrites(report) {
+		printf("  note: the placeholder secrets this failed run created are left in place; rotate or remove them before retrying\n")
 	}
 }
 
 // reportHasWrites reports whether the run created placeholder secrets.
 func reportHasWrites(report setup.Report) bool {
 	for _, s := range report.Secrets {
-		if s.Action == "created" || s.Action == "placeholder" {
+		if s.Action == setup.SecretCreated {
 			return true
 		}
 	}

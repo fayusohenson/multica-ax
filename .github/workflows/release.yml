@@ -136,73 +136,29 @@ jobs:
           provenance: false
           tags: ${{ steps.base-meta.outputs.tags }}
           labels: ${{ steps.base-meta.outputs.labels }}
-      - name: opencode actor metadata
-        id: actor-meta
+      - name: task image metadata
+        id: task-meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/fayusohenson/multica-ax-actor-opencode
+          images: ghcr.io/fayusohenson/multica-ax-actor-task
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      - name: build and push the opencode actor
+      - name: build and push the task image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: images/opencode/Dockerfile
+          file: images/task/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
-          # Every harness image builds FROM the exact base pushed above.
+          # Builds FROM the exact base pushed above.
           build-args: |
             ACTOR_BASE_IMAGE=ghcr.io/fayusohenson/multica-ax-actor-base@${{ steps.base.outputs.digest }}
-          tags: ${{ steps.actor-meta.outputs.tags }}
-          labels: ${{ steps.actor-meta.outputs.labels }}
-      - name: claude-code actor metadata
-        id: claude-code-meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ghcr.io/fayusohenson/multica-ax-actor-claude-code
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      - name: build and push the claude-code actor
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: images/claude-code/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          build-args: |
-            ACTOR_BASE_IMAGE=ghcr.io/fayusohenson/multica-ax-actor-base@${{ steps.base.outputs.digest }}
-          tags: ${{ steps.claude-code-meta.outputs.tags }}
-          labels: ${{ steps.claude-code-meta.outputs.labels }}
-      - name: codex actor metadata
-        id: codex-meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ghcr.io/fayusohenson/multica-ax-actor-codex
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
-      - name: build and push the codex actor
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: images/codex/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          build-args: |
-            ACTOR_BASE_IMAGE=ghcr.io/fayusohenson/multica-ax-actor-base@${{ steps.base.outputs.digest }}
-          tags: ${{ steps.codex-meta.outputs.tags }}
-          labels: ${{ steps.codex-meta.outputs.labels }}
+          tags: ${{ steps.task-meta.outputs.tags }}
+          labels: ${{ steps.task-meta.outputs.labels }}
 
   charts:
     name: charts (OCI)

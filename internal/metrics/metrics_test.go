@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-// scrape renders the private registry through Handler, exactly as the HTTP
-// endpoint does.
 func scrape(t *testing.T, m *Metrics) string {
 	t.Helper()
 	rec := httptest.NewRecorder()

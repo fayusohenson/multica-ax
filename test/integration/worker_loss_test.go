@@ -13,20 +13,21 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/agentserver/fixture"
 	"github.com/fayusohenson/multica-ax/internal/ax"
+	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/egress"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/fayusohenson/multica-ax/internal/orchestrator"
-	"github.com/fayusohenson/multica-ax/internal/provider"
-	"github.com/fayusohenson/multica-ax/internal/provider/agentclient"
 )
 
 // tokenAtEnd records the task token Secret when the run completes.
 type tokenAtEnd struct {
 	multicaclient.Client
 	creds kube.Credentials
-	ref   kube.CredentialRef
+	ref   egress.SecretRef
 
 	mu    sync.Mutex
 	token string
@@ -137,31 +138,26 @@ func TestRouterPartitionMidRunCompletes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
 
-	endpoint, err := connectEndpoint(rf.cluster.routerEndpoint)
+	endpoint, err := config.RouterConnectAddress(rf.cluster.routerEndpoint)
 	if err != nil {
 		t.Fatalf("router CONNECT endpoint: %v", err)
 	}
 	p := newPartition(t, endpoint)
-	providerFor := func(profile, taskName string) (provider.Provider, error) {
-		hc, err := ax.NewActorHTTPClient(ax.RouterConfig{
-			ConnectEndpoint: p.ln.Addr().String(),
-			Atespace:        rf.cluster.atespace,
-			Actor:           taskName,
-			Password:        fixturePassword,
-		})
+	agentFor := func(taskName string) (orchestrator.Agent, error) {
+		hc, err := ax.NewActorHTTPClient(rf.cluster.routerConfig(t, p.ln.Addr().String(), taskName, fixturePassword))
 		if err != nil {
 			return nil, err
 		}
-		return agentclient.New(profile, hc), nil
+		return orchestrator.AgentClient(agentclient.New(hc)), nil
 	}
 	creds := kube.NewK8sCredentials(rf.cluster.client)
-	mc := &tokenAtEnd{Client: rf.multica, creds: creds, ref: kube.TaskTokenCredentialRef(rf.cfg.Credentials.Namespace, rf.taskName)}
+	mc := &tokenAtEnd{Client: rf.multica, creds: creds, ref: config.TaskTokenCredentialRef(rf.cfg.Credentials.Namespace, rf.taskName)}
 	orch := orchestrator.New(orchestrator.Deps{
 		Store:       rf.store,
 		Multica:     mc,
 		AX:          rf.ax,
 		Credentials: creds,
-		ProviderFor: providerFor,
+		AgentFor:    agentFor,
 		Cfg:         rf.cfg,
 	})
 	task := rf.task

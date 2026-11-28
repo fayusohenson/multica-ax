@@ -1,6 +1,5 @@
 // Package agentserver implements the agentapi protocol on top of a Harness,
-// the part that knows how to run one turn of a specific agent CLI. It owns
-// session persistence, event IDs, turn lifecycle and file access, so a
+// owning session persistence, event IDs, turn lifecycle and file access so a
 // harness stays small.
 package agentserver
 
@@ -16,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,42 +24,29 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
 )
 
-// Turn is one prompt to run.
-type Turn struct {
-	SessionID string
-	// State is what the harness returned for the previous turn; empty on the
-	// first turn of a session.
-	State   string
-	Prompt  string
-	Model   string
-	Agent   string
-	Workdir string
-}
-
-// Harness runs turns of one agent CLI.
-type Harness interface {
-	// Configure writes cfg into the harness's native configuration for
-	// sessions in workdir. It is called between turns.
-	Configure(ctx context.Context, workdir string, cfg agentapi.RunConfig) error
-	// Run executes t, emitting events as they happen, and returns the state
-	// to pass to the next turn. It must return promptly once ctx is
-	// cancelled. The server adds the terminal event when Run emits none.
-	Run(ctx context.Context, t Turn, emit func(agentapi.Event)) (state string, err error)
-}
-
 const (
-	maxPromptBytes = 4 << 20
-	maxFileBytes   = 32 << 20
-	heartbeat      = 15 * time.Second
-	waitTimeout    = 25 * time.Second
+	maxJSONBodyBytes = 4 << 20
+	maxFileBytes     = 32 << 20
+	waitTimeout      = 25 * time.Second
 )
+
+// Config locates a server's state and the task image layout.
+type Config struct {
+	// Root holds one directory per session.
+	Root string
+	// Workdir is every session's working directory.
+	Workdir string
+	// ImageSkills is the image's skill directory, listed after a session's
+	// own skills so those win a name collision.
+	ImageSkills string
+	Password    string
+}
 
 // Server serves the agentapi protocol.
 type Server struct {
-	harness  Harness
-	root     string
-	password string
-	logger   *slog.Logger
+	harness Harness
+	cfg     Config
+	logger  *slog.Logger
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -67,16 +54,20 @@ type Server struct {
 	turns    sync.WaitGroup
 }
 
-// New loads the sessions persisted under root and returns a server for them.
-func New(harness Harness, root, password string, logger *slog.Logger) (*Server, error) {
-	if password == "" {
+// New loads the sessions persisted under cfg.Root.
+func New(harness Harness, cfg Config, logger *slog.Logger) (*Server, error) {
+	if cfg.Password == "" {
 		return nil, errors.New("agentserver: a password is required")
 	}
-	sessions, err := loadSessions(root, logger)
+	if !filepath.IsAbs(cfg.Workdir) {
+		return nil, errors.New("agentserver: the workdir must be an absolute path")
+	}
+	cfg.Workdir = filepath.Clean(cfg.Workdir)
+	sessions, err := loadSessions(cfg.Root, logger)
 	if err != nil {
 		return nil, fmt.Errorf("agentserver: %w", err)
 	}
-	return &Server{harness: harness, root: root, password: password, logger: logger, sessions: sessions}, nil
+	return &Server{harness: harness, cfg: cfg, logger: logger, sessions: sessions}, nil
 }
 
 // Handler returns the HTTP handler.
@@ -88,17 +79,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/sessions/{id}/prompt", s.auth(s.withSession(s.prompt)))
 	mux.HandleFunc("POST /v1/sessions/{id}/abort", s.auth(s.withSession(s.abort)))
 	mux.HandleFunc("POST /v1/sessions/{id}/wait", s.auth(s.withSession(s.wait)))
-	mux.HandleFunc("GET /v1/sessions/{id}/messages", s.auth(s.withSession(s.messages)))
 	mux.HandleFunc("GET /v1/sessions/{id}/events", s.auth(s.withSession(s.events)))
 	mux.HandleFunc("GET /v1/sessions/{id}/events/latest", s.auth(s.withSession(s.latestEvent)))
 	mux.HandleFunc("PUT /v1/sessions/{id}/config", s.auth(s.withSession(s.configure)))
+	mux.HandleFunc("PUT /v1/sessions/{id}/workspace", s.auth(s.withSession(s.workspace)))
+	mux.HandleFunc("DELETE /v1/sessions/{id}/skills", s.auth(s.withSession(s.deleteSkills)))
+	mux.HandleFunc("PUT /v1/sessions/{id}/skills/{name}/{path...}", s.auth(s.withSession(s.writeSkillFile)))
 	mux.HandleFunc("GET /v1/sessions/{id}/files/{path...}", s.auth(s.withSession(s.readFile)))
 	mux.HandleFunc("PUT /v1/sessions/{id}/files/{path...}", s.auth(s.withSession(s.writeFile)))
 	return mux
 }
 
-// Shutdown refuses new turns, cancels running ones, waits for them to record
-// their terminal events, and then closes the harness if it is an io.Closer.
+// Shutdown cancels running turns, waits for their terminal events, then closes
+// the harness if it is an io.Closer.
 func (s *Server) Shutdown() {
 	s.mu.Lock()
 	s.closing = true
@@ -121,7 +114,7 @@ func (s *Server) Shutdown() {
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		_, password, ok := r.BasicAuth()
-		if !ok || subtle.ConstantTimeCompare([]byte(password), []byte(s.password)) != 1 {
+		if !ok || subtle.ConstantTimeCompare([]byte(password), []byte(s.cfg.Password)) != 1 {
 			w.Header().Set("WWW-Authenticate", `Basic realm="agent-server"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -145,25 +138,31 @@ func (s *Server) withSession(next func(http.ResponseWriter, *http.Request, *sess
 
 func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	var req agentapi.CreateSessionRequest
-	if !decode(w, r.Body, &req) {
-		return
-	}
-	if !filepath.IsAbs(req.Workdir) {
-		http.Error(w, "workdir must be an absolute path", http.StatusBadRequest)
+	if !decode(w, http.MaxBytesReader(w, r.Body, maxJSONBodyBytes), &req) {
 		return
 	}
 	meta := sessionMeta{Session: agentapi.Session{
 		ID:      newSessionID(),
-		Workdir: filepath.Clean(req.Workdir),
-		Model:   req.Model,
+		Workdir: s.cfg.Workdir,
 		Agent:   req.Agent,
 	}}
-	sess, err := createSession(s.root, meta)
+	sess, err := createSession(s.cfg.Root, meta)
 	if err != nil {
 		s.fail(w, "create session", err)
 		return
 	}
 	s.mu.Lock()
+	// A new session supersedes the others; a resumed one gets its skills
+	// written again before its next turn.
+	for _, other := range s.sessions {
+		other.mu.Lock()
+		if !other.meta.Busy {
+			if err := os.RemoveAll(other.skillsDir()); err != nil {
+				s.logger.Warn("remove superseded session skills", "session", other.meta.ID, "error", err)
+			}
+		}
+		other.mu.Unlock()
+	}
 	s.sessions[meta.ID] = sess
 	s.mu.Unlock()
 	writeJSON(w, http.StatusCreated, meta.Session)
@@ -175,9 +174,16 @@ func (s *Server) getSession(w http.ResponseWriter, _ *http.Request, sess *sessio
 	writeJSON(w, http.StatusOK, sess.meta.Session)
 }
 
+// promptID bounds the client-chosen prompt ID, which session.json stores.
+var promptID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
 func (s *Server) prompt(w http.ResponseWriter, r *http.Request, sess *session) {
 	var req agentapi.PromptRequest
-	if !decode(w, http.MaxBytesReader(w, r.Body, maxPromptBytes), &req) {
+	if !decode(w, http.MaxBytesReader(w, r.Body, maxJSONBodyBytes), &req) {
+		return
+	}
+	if !promptID.MatchString(req.ID) {
+		http.Error(w, "prompt id must match "+promptID.String(), http.StatusBadRequest)
 		return
 	}
 	if strings.TrimSpace(req.Text) == "" {
@@ -189,25 +195,29 @@ func (s *Server) prompt(w http.ResponseWriter, r *http.Request, sess *session) {
 	// start a turn once Shutdown has begun waiting for them.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing {
-		http.Error(w, "the agent server is shutting down", http.StatusServiceUnavailable)
-		return
-	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	if sess.meta.Busy {
+	if sess.meta.Turn != nil && sess.meta.Turn.PromptID == req.ID {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	switch {
+	case s.closing:
+		http.Error(w, "the agent server is shutting down", http.StatusServiceUnavailable)
+		return
+	case sess.meta.Busy:
 		http.Error(w, "a turn is already running", http.StatusConflict)
 		return
-	}
-	msg, err := sess.appendMessage("user", req.Text)
-	if err != nil {
-		s.fail(w, "record prompt", err)
+	case sess.meta.Config.Endpoint == nil:
+		http.Error(w, "the session has no run config yet", http.StatusConflict)
 		return
 	}
+	previous := sess.meta
 	sess.meta.Busy = true
 	sess.meta.TurnStart = len(sess.events)
+	sess.meta.Turn = &agentapi.Turn{PromptID: req.ID, Running: true}
 	if err := sess.saveMeta(); err != nil {
-		sess.meta.Busy = false
+		sess.meta = previous
 		s.fail(w, "record prompt", err)
 		return
 	}
@@ -219,27 +229,29 @@ func (s *Server) prompt(w http.ResponseWriter, r *http.Request, sess *session) {
 		SessionID: sess.meta.ID,
 		State:     sess.meta.State,
 		Prompt:    req.Text,
-		Model:     sess.meta.Model,
 		Agent:     sess.meta.Agent,
 		Workdir:   sess.meta.Workdir,
+		Config:    sess.meta.Config,
+		SkillDirs: s.skillDirs(sess),
 	}
 	s.turns.Go(func() { s.runTurn(ctx, cancel, sess, turn) })
-	writeJSON(w, http.StatusAccepted, agentapi.PromptResponse{MessageID: msg.ID})
+	w.WriteHeader(http.StatusAccepted)
 }
 
-// runTurn drives one harness turn and guarantees exactly one terminal event.
+// runTurn guarantees exactly one terminal event, which becomes the turn's End.
 func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Turn) {
 	defer cancel()
+	t.SkillsRevision = sess.skillsRevision()
 	// The answer is the last text segment: a tool call ends a segment, and a
 	// harness turn_end text replaces it. An empty turn_end carries it.
 	var answer string
 	newSegment := false
-	terminated := false
+	var end *agentapi.Event
 	var persistErr error
 	emit := func(e agentapi.Event) {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
-		if terminated || persistErr != nil && !e.Terminal() {
+		if end != nil || persistErr != nil && !e.Terminal() {
 			return
 		}
 		if e.Kind == agentapi.EventTurnEnd {
@@ -248,7 +260,8 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 			}
 			e.Text = answer
 		}
-		if err := sess.appendEvent(e); err != nil {
+		published, err := sess.appendEvent(e)
+		if err != nil {
 			// An unpublished event leaves a gap in the turn, so it fails it.
 			s.logger.Error("persist event", "session", t.SessionID, "error", err)
 			if persistErr == nil {
@@ -257,8 +270,9 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 			}
 			return
 		}
-		terminated = e.Terminal()
 		switch {
+		case e.Terminal():
+			end = &published
 		case e.Kind == agentapi.EventToolCall:
 			newSegment = true
 		case e.Kind == agentapi.EventMessagePart && e.Text != "":
@@ -295,15 +309,14 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	if end == nil {
+		// Even the terminal event could not be logged; session.json may still hold the outcome.
+		end = &agentapi.Event{Kind: agentapi.EventError, Time: time.Now().UTC(), Text: "the agent server could not persist the turn's terminal event"}
+	}
 	if state != "" {
 		sess.meta.State = state
 	}
-	if answer != "" {
-		if _, err := sess.appendMessage("assistant", answer); err != nil {
-			s.logger.Error("persist answer", "session", t.SessionID, "error", err)
-		}
-	}
-	sess.meta.Busy = false
+	sess.endTurn(end)
 	sess.cancel = nil
 	if err := sess.saveMeta(); err != nil {
 		s.logger.Error("persist session", "session", t.SessionID, "error", err)
@@ -313,7 +326,7 @@ func (s *Server) runTurn(ctx context.Context, cancel func(), sess *session, t Tu
 
 func (s *Server) configure(w http.ResponseWriter, r *http.Request, sess *session) {
 	var cfg agentapi.RunConfig
-	if !decode(w, http.MaxBytesReader(w, r.Body, maxPromptBytes), &cfg) {
+	if !decode(w, http.MaxBytesReader(w, r.Body, maxJSONBodyBytes), &cfg) {
 		return
 	}
 	if err := cfg.Validate(); err != nil {
@@ -321,15 +334,21 @@ func (s *Server) configure(w http.ResponseWriter, r *http.Request, sess *session
 		return
 	}
 	sess.mu.Lock()
-	id, busy, workdir := sess.meta.ID, sess.meta.Busy, sess.meta.Workdir
-	sess.mu.Unlock()
-	if busy {
+	defer sess.mu.Unlock()
+	if sess.meta.Busy {
 		http.Error(w, "a turn is running", http.StatusConflict)
 		return
 	}
-	if err := s.harness.Configure(r.Context(), workdir, cfg); err != nil {
-		s.logger.Error("configure", "session", id, "error", err)
+	if err := s.harness.Check(cfg); err != nil {
+		s.logger.Error("configure", "session", sess.meta.ID, "error", err)
 		http.Error(w, "configure: "+err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	previous := sess.meta.Config
+	sess.meta.Config = cfg
+	if err := sess.saveMeta(); err != nil {
+		sess.meta.Config = previous
+		s.fail(w, "configure", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -367,12 +386,6 @@ func (s *Server) wait(w http.ResponseWriter, r *http.Request, sess *session) {
 	}
 }
 
-func (s *Server) messages(w http.ResponseWriter, _ *http.Request, sess *session) {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	writeJSON(w, http.StatusOK, append([]agentapi.Message{}, sess.messages...))
-}
-
 func (s *Server) latestEvent(w http.ResponseWriter, _ *http.Request, sess *session) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -383,7 +396,6 @@ func (s *Server) latestEvent(w http.ResponseWriter, _ *http.Request, sess *sessi
 	writeJSON(w, http.StatusOK, latest)
 }
 
-// events streams events after the `after` cursor, then live ones, as SSE.
 func (s *Server) events(w http.ResponseWriter, r *http.Request, sess *session) {
 	after := 0
 	if raw := r.URL.Query().Get("after"); raw != "" {
@@ -412,7 +424,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, sess *session) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	ticker := time.NewTicker(heartbeat)
+	ticker := time.NewTicker(agentapi.StreamKeepalive)
 	defer ticker.Stop()
 	for {
 		sess.mu.Lock()
@@ -467,6 +479,11 @@ func (s *Server) writeFile(w http.ResponseWriter, r *http.Request, sess *session
 	if !ok {
 		return
 	}
+	s.storeFile(w, r, path)
+}
+
+// storeFile writes the request body to path.
+func (s *Server) storeFile(w http.ResponseWriter, r *http.Request, path string) {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxFileBytes))
 	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
 		http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
@@ -476,14 +493,13 @@ func (s *Server) writeFile(w http.ResponseWriter, r *http.Request, sess *session
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := WriteFileAtomic(path, data); err != nil {
+	if err := writeFileAtomic(path, data); err != nil {
 		s.fail(w, "write file", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// resolve maps the request path onto the session workdir, refusing escapes.
 func (s *Server) resolve(w http.ResponseWriter, r *http.Request, sess *session) (string, bool) {
 	sess.mu.Lock()
 	workdir := sess.meta.Workdir
@@ -496,9 +512,7 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, sess *session) 
 	return filepath.Join(workdir, rel), true
 }
 
-// WriteFileAtomic replaces path in one rename, so readers never see a torn
-// file.
-func WriteFileAtomic(path string, data []byte) error {
+func writeFileAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

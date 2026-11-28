@@ -20,10 +20,8 @@ mise run test-postgres  # Postgres journal tests against a throwaway container
 mise run lint
 mise run tls-guard
 mise run actionlint
-mise run image-opencode # actor base and opencode images
-mise run image-claude-code
-mise run image-codex
-mise run image-opencode-mock-model # opencode with a mock model, for the kind suite
+mise run image-task     # actor base and task images
+mise run image-opencode-mock-model # task image with a mock model, for the kind suite
 mise run image-fixture  # fixture-harness test image
 mise run image-bridge
 mise run image-operator
@@ -45,8 +43,8 @@ KUBECONFIG="$PWD/.state/.kubeconfig" mise run integration
 mise run kind-down
 ```
 
-`kind-up` clones Substrate and `google/ax` at their pinned commits
-(`SUBSTRATE_REF`, `AX_REF`) into `.state/src/`; set `SUBSTRATE_SRC` or `AX_SRC` to
+`kind-up` clones Substrate and `google/ax` at their go.mod versions
+(override with `SUBSTRATE_REF`, `AX_REF`) into `.state/src/`; set `SUBSTRATE_SRC` or `AX_SRC` to
 use your own checkouts. It creates a kind cluster (`KIND_NODE_IMAGE`, default
 `kindest/node:v1.37.0`) with a local registry, installs Substrate
 (`INTEGRATION_SUBSTRATE_IMAGE_TAG` uses published images), a gVisor WorkerPool and
@@ -72,7 +70,7 @@ Useful settings: `KIND_CLUSTER_NAME`, `INTEGRATION_KUBE_CONTEXT`,
 (default 1), `INTEGRATION_WORKER_MEMORY` (default `2Gi`) and
 `INTEGRATION_EGRESS_URL` (default `https://httpbin.org/anything`).
 
-The `TestRealModel*` tests run the claude-code and codex images against a
+The `TestRealModel*` tests run the task image with claude-code and codex against a
 real model. They are opt-in: set `INTEGRATION_REAL_MODELS=1` and the model key
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`); `INTEGRATION_CLAUDE_CODE_MODEL` and
 `INTEGRATION_CODEX_MODEL` override the models. To use one gateway such as a

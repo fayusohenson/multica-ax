@@ -3,10 +3,10 @@
 # makes every turn fail with an opaque error.
 set -eu
 
-/mock-model -addr 127.0.0.1:8080 &
+/mock-model -addr 127.0.0.1:8443 &
 
 tries=0
-until curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; do
+until curl -fsSk https://127.0.0.1:8443/healthz >/dev/null 2>&1; do
   tries=$((tries + 1))
   if [ "$tries" -ge 15 ]; then
     echo "mock-model failed to start" >&2
@@ -15,4 +15,6 @@ until curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1; do
   sleep 1
 done
 
+# The mock's certificate is self-signed; OpenCode (Bun) skips verification.
+export NODE_TLS_REJECT_UNAUTHORIZED=0
 exec /entrypoint.sh /usr/local/bin/multica-agent-server-bin --harness opencode

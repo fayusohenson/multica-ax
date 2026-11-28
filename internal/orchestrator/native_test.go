@@ -7,23 +7,28 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 )
 
-// nativeConfig adds Codex and Claude Code profiles to testConfig.
 func nativeConfig() config.Config {
 	cfg := testConfig()
-	cfg.Profiles["codex"] = config.Profile{Harness: config.HarnessCodex, Model: "openai/gpt-5", ModelProvider: "openai", NetworkProfile: config.NetworkProfileLocked}
-	cfg.Profiles["codex-mini"] = config.Profile{Harness: config.HarnessCodex, Model: "openai/gpt-5-mini", ModelProvider: "openai", NetworkProfile: config.NetworkProfileLocked}
-	cfg.Profiles["claude"] = config.Profile{Harness: config.HarnessClaudeCode, Model: "anthropic/claude-x", ModelProvider: "anthropic", NetworkProfile: config.NetworkProfileLocked}
+	cfg.Endpoints["openai"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIResponses, Models: []config.EndpointModel{{ID: "gpt-5", Label: "GPT-5"}, {ID: "gpt-5-mini"}}}
+	cfg.Endpoints["anthropic"] = config.ModelEndpoint{Type: agentapi.EndpointAnthropic, Models: []config.EndpointModel{{ID: "claude-x"}}}
+	cfg.Profiles["native"] = config.Profile{
+		ModelEndpoints: []string{"anthropic", "openai"},
+		Harnesses:      []string{agentapi.HarnessCodex, agentapi.HarnessClaudeCode},
+		DefaultModels:  map[string]string{agentapi.HarnessCodex: "openai/gpt-5-mini"},
+		NetworkProfile: config.NetworkProfileLocked,
+	}
 	return cfg
 }
 
 var nativeRuntimes = []multicaclient.RegisteredRuntime{
-	{ID: "rt-test", Profile: "default", Provider: "opencode"},
-	{ID: "rt-codex", Profile: "codex", Provider: "codex"},
-	{ID: "rt-claude", Profile: "claude", Provider: "claude"},
+	{ID: "rt-test", Profile: "default", Harness: agentapi.HarnessOpenCode, Provider: "opencode"},
+	{ID: "rt-codex", Profile: "native", Harness: agentapi.HarnessCodex, Provider: "codex"},
+	{ID: "rt-claude", Profile: "native", Harness: agentapi.HarnessClaudeCode, Provider: "claude"},
 }
 
 // A claim runs with its runtime's profile; the binding supplies only the
@@ -36,24 +41,31 @@ func TestResolveProfile_RuntimeProfile(t *testing.T) {
 	h.mc.runtimes = nativeRuntimes
 	orch := h.orchestrator(newRecAX())
 
-	name, p, binding, _, err := orch.resolveProfile("agent-1", "rt-codex")
+	name, harness, _, live, err := orch.resolveProfile("rt-codex")
 	require.NoError(t, err)
-	require.Equal(t, "codex", name)
-	require.Equal(t, config.HarnessCodex, p.Harness)
-	require.Equal(t, creds, binding.Credentials)
+	require.Equal(t, "native", name)
+	require.Equal(t, agentapi.HarnessCodex, harness)
+	require.Equal(t, creds, live.Bindings["agent-1"].Credentials)
 
-	name, _, _, _, err = orch.resolveProfile("agent-1", "rt-test")
+	name, harness, _, _, err = orch.resolveProfile("rt-test")
 	require.NoError(t, err)
 	require.Equal(t, "default", name)
+	require.Equal(t, agentapi.HarnessOpenCode, harness)
 
-	_, _, _, _, err = orch.resolveProfile("agent-1", "rt-unknown")
+	_, _, _, _, err = orch.resolveProfile("rt-unknown")
 	require.ErrorContains(t, err, `runtime "rt-unknown" is not registered by this bridge`)
 
+	// Runtimes are registered at startup, so a reload may not change them.
 	cfg = nativeConfig()
-	delete(cfg.Profiles, "claude")
-	orch.ReloadConfig(cfg)
-	_, _, _, _, err = orch.resolveProfile("agent-2", "rt-claude")
-	require.ErrorContains(t, err, `serves profile "claude", which is not configured`)
+	p := cfg.Profiles["native"]
+	p.Harnesses = []string{agentapi.HarnessCodex}
+	cfg.Profiles["native"] = p
+	require.ErrorContains(t, orch.ReloadConfig(cfg), "profile native harnesses")
+	delete(cfg.Profiles, "native")
+	require.ErrorContains(t, orch.ReloadConfig(cfg), "profile native removed")
+	_, harness, _, _, err = orch.resolveProfile("rt-claude")
+	require.NoError(t, err)
+	require.Equal(t, agentapi.HarnessClaudeCode, harness)
 }
 
 // A run applies the claim's thinking level when its harness accepts it and,
@@ -66,11 +78,11 @@ func TestHandleTask_NativeRuntimeAppliesReasoning(t *testing.T) {
 		notices, absent                                      []string
 	}{
 		{
-			name: "codex", runtimeID: "rt-codex", wantProfile: "codex", wantThinking: "high", wantTier: "priority",
+			name: "codex", runtimeID: "rt-codex", wantProfile: "native", wantThinking: "high", wantTier: "priority",
 			absent: []string{"service tier"},
 		},
 		{
-			name: "claude drops the tier", runtimeID: "rt-claude", wantProfile: "claude", wantThinking: "high",
+			name: "claude drops the tier", runtimeID: "rt-claude", wantProfile: "native", wantThinking: "high",
 			notices: []string{`service tier "priority" is not supported on this runtime`},
 		},
 		{
@@ -78,7 +90,7 @@ func TestHandleTask_NativeRuntimeAppliesReasoning(t *testing.T) {
 			notices: []string{`service tier "priority" is not supported on this runtime`},
 		},
 		{
-			name: "codex drops an unknown level and a malformed tier", runtimeID: "rt-codex", wantProfile: "codex",
+			name: "codex drops an unknown level and a malformed tier", runtimeID: "rt-codex", wantProfile: "native",
 			thinking: "max", tier: "fast lane",
 			notices: []string{
 				`thinking level "max" is not supported by this runtime's harness; the default is used`,
@@ -86,7 +98,7 @@ func TestHandleTask_NativeRuntimeAppliesReasoning(t *testing.T) {
 			},
 		},
 		{
-			name: "claude drops an unknown level", runtimeID: "rt-claude", wantProfile: "claude", thinking: "minimal",
+			name: "claude drops an unknown level", runtimeID: "rt-claude", wantProfile: "native", thinking: "minimal",
 			notices: []string{`thinking level "minimal" is not supported by this runtime's harness; the default is used`},
 		},
 		{
@@ -110,10 +122,10 @@ func TestHandleTask_NativeRuntimeAppliesReasoning(t *testing.T) {
 
 			require.NoError(t, orch.HandleTask(context.Background(), task))
 
-			r, err := h.store.Run(context.Background(), task.RunID)
+			r, err := h.store.Run(context.Background(), task.TaskID)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantProfile, r.Profile)
-			require.Equal(t, taskName(task), r.ActorName, "the task name does not depend on the claim's runtime")
+			require.Equal(t, taskNameOn(task, nativeRuntimeHarness(tc.runtimeID)), r.ActorName, "the task name depends on the harness only, not the runtime")
 			cfg := h.prov.sess.lastConfig(t)
 			require.Equal(t, tc.wantThinking, cfg.ThinkingLevel)
 			require.Equal(t, tc.wantTier, cfg.ServiceTier)
@@ -143,16 +155,17 @@ func TestSendHeartbeat_ReportsPerRuntimeCatalogs(t *testing.T) {
 	catalogs := map[string][]multicaclient.ModelEntry{}
 	for _, report := range h.mc.modelReports {
 		require.Equal(t, "req-1", report.requestID)
-		require.True(t, report.supported)
+		require.Empty(t, report.errMsg)
 		catalogs[report.runtimeID] = report.models
 	}
 
-	require.Equal(t, []multicaclient.ModelEntry{{
-		ID: "model-a", Label: "model-a", Default: true,
-		Thinking: &multicaclient.ThinkingCatalog{SupportedLevels: []multicaclient.ThinkingLevel{
-			{Value: "low", Label: "Low"}, {Value: "medium", Label: "Medium"}, {Value: "high", Label: "High"},
-		}},
-	}}, catalogs["rt-test"])
+	openCodeThinking := &multicaclient.ThinkingCatalog{SupportedLevels: []multicaclient.ThinkingLevel{
+		{Value: "low", Label: "Low"}, {Value: "medium", Label: "Medium"}, {Value: "high", Label: "High"},
+	}}
+	require.Equal(t, []multicaclient.ModelEntry{
+		{ID: "ep-a/model-a", Label: "model-a", Provider: "ep-a", Default: true, Thinking: openCodeThinking},
+		{ID: "ep-a/model-b", Label: "model-b", Provider: "ep-a", Thinking: openCodeThinking},
+	}, catalogs["rt-test"])
 
 	tiers := []multicaclient.ServiceTier{{ID: "priority", Name: "Fast"}, {ID: "default", Name: "Standard"}}
 	codexThinking := &multicaclient.ThinkingCatalog{SupportedLevels: []multicaclient.ThinkingLevel{
@@ -160,12 +173,12 @@ func TestSendHeartbeat_ReportsPerRuntimeCatalogs(t *testing.T) {
 		{Value: "high", Label: "High"}, {Value: "xhigh", Label: "Extra high"},
 	}}
 	require.Equal(t, []multicaclient.ModelEntry{
-		{ID: "openai/gpt-5", Label: "openai/gpt-5", Default: true, Thinking: codexThinking, ServiceTiers: tiers},
-		{ID: "openai/gpt-5-mini", Label: "openai/gpt-5-mini", Thinking: codexThinking, ServiceTiers: tiers},
-	}, catalogs["rt-codex"])
+		{ID: "openai/gpt-5", Label: "GPT-5", Provider: "openai", Thinking: codexThinking, ServiceTiers: tiers},
+		{ID: "openai/gpt-5-mini", Label: "gpt-5-mini", Provider: "openai", Default: true, Thinking: codexThinking, ServiceTiers: tiers},
+	}, catalogs["rt-codex"], "Codex sees only its compatible endpoint, with its default model")
 
 	require.Equal(t, []multicaclient.ModelEntry{{
-		ID: "anthropic/claude-x", Label: "anthropic/claude-x", Default: true,
+		ID: "anthropic/claude-x", Label: "claude-x", Provider: "anthropic", Default: true,
 		Thinking: &multicaclient.ThinkingCatalog{SupportedLevels: []multicaclient.ThinkingLevel{
 			{Value: "low", Label: "Low"}, {Value: "medium", Label: "Medium"}, {Value: "high", Label: "High"},
 			{Value: "xhigh", Label: "Extra high"}, {Value: "max", Label: "Max"},
@@ -189,13 +202,127 @@ func TestSendHeartbeat_OneRuntimeGone(t *testing.T) {
 	require.Len(t, h.mc.modelReports, 2)
 }
 
-func TestModelCatalog_ProfileGone(t *testing.T) {
+func nativeRuntimeHarness(id string) string {
+	for _, rt := range nativeRuntimes {
+		if rt.ID == id {
+			return rt.Harness
+		}
+	}
+	return ""
+}
+
+// The catalog skips cold endpoints, always lists the default, and with no
+// model names the discovery failure.
+func TestModelCatalog_Discovery(t *testing.T) {
 	h := newHarness(t, nativeConfig())
 	h.mc.runtimes = nativeRuntimes
 	orch := h.orchestrator(newRecAX())
-	cfg := nativeConfig()
-	delete(cfg.Profiles, "codex")
-	orch.ReloadConfig(cfg)
+	orch.models = fakeCatalog{}
 
-	require.Nil(t, orch.modelCatalog("rt-codex"))
+	models, errMsg := orch.modelCatalog("rt-codex")
+	require.Empty(t, errMsg)
+	require.Equal(t, []string{"openai/gpt-5-mini"}, entryIDs(models), "the default is listed while discovery is cold")
+	require.True(t, models[0].Default)
+
+	orch.models = fakeCatalog{"openai": {{ID: "gpt-6"}}}
+	models, errMsg = orch.modelCatalog("rt-codex")
+	require.Empty(t, errMsg)
+	require.Equal(t, []string{"openai/gpt-5-mini", "openai/gpt-6"}, entryIDs(models))
+	require.True(t, models[0].Default, "the configured default, which runs use, even when discovery does not list it")
+	require.False(t, models[1].Default)
+
+	// A config without a default (validation rejects it) shows the discovery state.
+	cfg := nativeConfig()
+	cfg.Endpoints["openai"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIResponses}
+	p := cfg.Profiles["native"]
+	p.DefaultModels = nil
+	cfg.Profiles["native"] = p
+	require.NoError(t, orch.ReloadConfig(cfg))
+	orch.models = fakeCatalog{}
+	_, errMsg = orch.modelCatalog("rt-codex")
+	require.Contains(t, errMsg, "still being discovered")
+	orch.models = errCatalog{errs: map[string]string{"openai": "status 401"}}
+	_, errMsg = orch.modelCatalog("rt-codex")
+	require.Equal(t, "model discovery failed: status 401; set models or default_model", errMsg)
+}
+
+func entryIDs(models []multicaclient.ModelEntry) []string {
+	var out []string
+	for _, m := range models {
+		out = append(out, m.ID)
+	}
+	return out
+}
+
+// slowCatalog turns warm after its first Wait.
+type slowCatalog struct {
+	fakeCatalog
+	warm   fakeCatalog
+	waited *bool
+	err    string
+}
+
+func (c slowCatalog) Models(endpoint string) ([]config.EndpointModel, bool) {
+	if *c.waited {
+		return c.warm.Models(endpoint)
+	}
+	return c.fakeCatalog.Models(endpoint)
+}
+
+func (c slowCatalog) Wait(_ context.Context, endpoint string) ([]config.EndpointModel, bool) {
+	*c.waited = true
+	return c.Models(endpoint)
+}
+
+func (c slowCatalog) Err(string) string { return c.err }
+
+// The configured default is offered even when discovery does not list it.
+func TestResolveRunModel_PinnedDefault(t *testing.T) {
+	cfg := testConfig()
+	cfg.Endpoints["ep-a"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat, BaseURL: "https://models.example.com/v1"}
+	p := cfg.Profiles["default"]
+	p.DefaultModel = "ep-a/pinned"
+	cfg.Profiles["default"] = p
+	orch := newHarness(t, cfg).orchestrator(newRecAX())
+	orch.models = fakeCatalog{"ep-a": {{ID: "m1"}}}
+	m, notice, err := orch.resolveRunModel(context.Background(), cfg, "default", agentapi.HarnessOpenCode, "ep-a/pinned")
+	require.NoError(t, err)
+	require.Empty(t, notice)
+	require.Equal(t, "ep-a/pinned", m.String())
+}
+
+// A pre-endpoint bare model id maps to the first compatible endpoint listing it.
+func TestResolveRunModel_BareID(t *testing.T) {
+	cfg := testConfig()
+	cfg.Endpoints["ep-b"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat, BaseURL: "https://other.example.com/v1"}
+	cfg.Endpoints["claude"] = config.ModelEndpoint{Type: agentapi.EndpointAnthropic, Models: []config.EndpointModel{{ID: "shared"}}}
+	p := cfg.Profiles["default"]
+	p.ModelEndpoints = []string{"ep-a", "claude", "ep-b"}
+	cfg.Profiles["default"] = p
+	orch := newHarness(t, cfg).orchestrator(newRecAX())
+
+	waited := false
+	orch.models = slowCatalog{
+		fakeCatalog: fakeCatalog{"claude": {{ID: "shared"}}, "ep-a": {{ID: "model-a"}, {ID: "shared"}}},
+		warm:        fakeCatalog{"claude": {{ID: "shared"}}, "ep-a": {{ID: "model-a"}, {ID: "shared"}}, "ep-b": {{ID: "vendor/model-z"}}},
+		waited:      &waited,
+	}
+	for ref, want := range map[string]string{
+		"model-a":        "ep-a/model-a",
+		"shared":         "ep-a/shared",
+		"vendor/model-z": "ep-b/vendor/model-z",
+	} {
+		m, notice, err := orch.resolveRunModel(context.Background(), cfg, "default", agentapi.HarnessOpenCode, ref)
+		require.NoError(t, err)
+		require.Empty(t, notice, ref)
+		require.Equal(t, want, m.String(), ref)
+	}
+	m, _, err := orch.resolveRunModel(context.Background(), cfg, "default", agentapi.HarnessClaudeCode, "shared")
+	require.NoError(t, err)
+	require.Equal(t, "claude/shared", m.String(), "only endpoints the harness may use")
+
+	m, notice, err := orch.resolveRunModel(context.Background(), cfg, "default", agentapi.HarnessOpenCode, "gone")
+	require.NoError(t, err)
+	require.Equal(t, "ep-a/model-a", m.String())
+	require.Contains(t, notice, `model "gone" is not offered by this runtime`)
 }

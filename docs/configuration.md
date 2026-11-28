@@ -1,16 +1,18 @@
 # Configuration
 
-How the bridge reads its settings, profiles and agent credentials, and the rules
-config load enforces.
+How the bridge reads its settings, model endpoints, profiles and agent
+credentials, and the rules config load enforces.
 
 ## Environment and config file
 
 The bridge reads env vars, then an optional JSON file (`--config`) that
 overrides them. Unknown keys are rejected. `MULTICA_TOKEN`,
 `MULTICA_AGENT_SERVER_PASSWORD` and `JOURNAL_POSTGRES_URL` are env-only. SIGHUP
-reloads profiles and bindings; other changes need a restart, and a reload that
-adds or removes a profile or changes its `harness` or `runtime_name` is refused
-as a whole, since runtimes are registered at startup.
+reloads model endpoints, profiles and bindings; other changes need a restart. A
+reload that adds or removes a profile or changes its harnesses or
+`display_name` is refused as a whole. Reloaded changes apply from the next run;
+changing a profile's credential rules (an endpoint's host or auth, or its
+endpoint list) recreates its tasks.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -30,26 +32,31 @@ as a whole, since runtimes are registered at startup.
 | `CREDENTIAL_NAMESPACE` | | Namespace of the credential Secrets |
 | `CREDENTIAL_PROVIDER_NAMESPACE` | `ate-system` | Substrate credential provider namespace |
 | `CREDENTIAL_PROVIDER_DEPLOYMENT` | `k8s-credential-provider` | Credential provider Deployment that `setup` restarts after a namespace policy change |
-| `JOURNAL_BACKEND` / `JOURNAL_PATH` / `JOURNAL_POSTGRES_URL` | `sqlite` / `/var/lib/multica-ax/journal.db` / | Journal |
+| `JOURNAL_BACKEND` / `JOURNAL_PATH` / `JOURNAL_POSTGRES_URL` | `sqlite` / `/var/lib/multica-ax/journal/journal.db` / | Journal |
 
 `MULTICA_AGENT_SERVER_PASSWORD` is in each task's `spec.env`, which `ax get
-task` shows in plain text, so scope it to one deployment and rotate it
+task` shows in plain text: scope it to one deployment and rotate it
 deliberately.
 
-`ATENET_ROUTER_ENDPOINT` is the router's CONNECT-TLS listener (default port
-8444), by its short service name (`https://atenet-router.ate-system.svc:8444`):
-the router's certificate does not cover the `cluster.local` FQDN. The tunnel
-is always TLS. Optional overrides:
-`ATENET_ROUTER_CLIENT_KEY_FILE` (separate key file) and
-`ATENET_ROUTER_SERVER_NAME` (for example `atenet-router.ate-system.svc` when
-port-forwarding).
+Address the router by its short service name
+(`https://atenet-router.ate-system.svc:8444`); its certificate does not cover
+the `cluster.local` FQDN. Set `ATENET_ROUTER_SERVER_NAME` to that name when
+port-forwarding.
 
-Profiles and bindings live in the config file:
+Model endpoints, profiles and bindings live in the config file:
 
 ```json
 {
+  "model_endpoints": {
+    "anthropic": { "type": "anthropic" },
+    "openai": { "type": "openai-responses", "include": ["gpt-5*"] }
+  },
   "provider_profiles": {
-    "default": { "harness": "opencode", "model": "anthropic/claude-sonnet-4", "model_provider": "anthropic" }
+    "default": {
+      "model_endpoints": ["anthropic", "openai"],
+      "default_model": "anthropic/claude-sonnet-4-5",
+      "default_models": { "codex": "openai/gpt-5" }
+    }
   },
   "agent_bindings": {
     "<agent-id>": { "credentials": [{ "host": "api.example.com" }] }
@@ -57,109 +64,124 @@ Profiles and bindings live in the config file:
 }
 ```
 
-With the chart, profiles live under `config.provider_profiles`; chart values and
+With the chart they live under `config.model_endpoints`,
+`config.provider_profiles` and `config.agent_bindings`; chart values and
 rollouts: [`deploy/README.md`](../deploy/README.md).
+
+## Model endpoints
+
+A model endpoint is one model API. Its name (a DNS label) prefixes model
+references: an agent's model in Multica is `<endpoint>/<model id>` (the id may
+contain further slashes).
+
+| `type` | Default `base_url` | Default auth header |
+|---|---|---|
+| `anthropic` | `https://api.anthropic.com` (no `/v1`) | `x-api-key` |
+| `openai-responses` | `https://api.openai.com/v1` | `Authorization: Bearer` |
+| `openai-chat` | `https://api.openai.com/v1` | `Authorization: Bearer` |
+| `google` | `https://generativelanguage.googleapis.com/v1beta` | `x-goog-api-key` |
+
+- `base_url` must be `https` on the default port, without userinfo, query or
+  fragment, on a public host: no IP, and an ICANN TLD with at least one label
+  beyond its public suffix (no single-label, `.svc`, `.cluster.local`,
+  `.internal` or `.local` name).
+- Endpoints of one profile may share a host only with the same effective auth
+  header, prefix and Secret. For a multi-API gateway (LiteLLM, OpenRouter,
+  Azure AI Foundry, Cloudflare AI Gateway), give each endpoint the same `auth`,
+  e.g. `{"header": "Authorization", "secret_name": "litellm"}`.
+- `auth.header` / `auth.prefix` override the header and prefix. An unset
+  prefix is `Bearer ` on `Authorization` and none on other headers; `""` sends
+  the raw key. The header must be an RFC 9110 token and
+  not `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Cookie`,
+  `Proxy-Authorization`, `TE`, `Upgrade`, `Keep-Alive` or `Trailer`; the prefix
+  is printable ASCII.
+- The raw key is in Secret `multica-endpoint-<name>`, key `api-key`
+  (`auth.secret_name`, `auth.secret_key` override). `setup` creates a
+  placeholder.
+- `models` is a static catalog (`[{ "id": "...", "label": "..." }]`); ids must
+  not contain `#` (OpenCode's variant separator) nor start with `-`.
+- Without `models`, the bridge pod discovers models from the endpoint's list
+  API (provider order), filtered by `include` globs (`path.Match`: `*` does
+  not match `/`), and caches them for 10 minutes. The pod needs egress to the
+  endpoint; it dials only public addresses and follows no redirects. A claim
+  waits up to 4s for a running discovery, then accepts any model id of the
+  endpoint; the picker and run failures name the last discovery error.
 
 ## Profiles
 
-A profile selects the harness and its `task_image`, the model and provider, git
-and MCP hosts and their credentials, the egress preset (`developer` or `locked`)
-and harness-native `agent_config`.
+A profile is one Multica host, titled `display_name` (default the profile
+name), with one runtime per harness. An agent runs with the profile and
+harness of the runtime it is bound to in Multica.
 
-Each profile gets its own Multica runtime of type `opencode`, `claude` or
-`codex`, named by `runtime_name` (default `<Harness> (AX, <profile>)`). An agent
-runs with the profile of the runtime it is bound to; bind it in Multica.
+| Field | Meaning |
+|---|---|
+| `model_endpoints` | Endpoints the profile's runs may use, in picker order; required |
+| `harnesses` | Harnesses to register; default every harness with a compatible endpoint |
+| `default_model` | `endpoint/model` default of each harness that can use its endpoint |
+| `default_models` | Per-harness default, keyed by harness |
+| `task_image` | Overrides `ax.task_image`; must carry the profile's harnesses |
+| `agent_config` | Harness-native config fragment, keyed by harness |
+| `agents` | OpenCode agents; each session starts with the first |
 
-### Harness (`harness`, `task_image`)
+Each harness's default is `default_models[harness]`, else `default_model` if
+the harness can use its endpoint, else the first static model of its first
+compatible endpoint. If that endpoint uses discovery, one of the first two is
+required.
 
-`harness` selects the agent CLI (`opencode` default, `claude-code`, `codex`);
-`task_image` pins its actor image (`multica-ax-actor-<harness>`) and overrides
-`ax.task_image`. Set it on every profile whose harness differs from the
-default image.
+### Harnesses and models
 
-```yaml
-provider_profiles:
-  claude:
-    harness: claude-code
-    task_image: ghcr.io/fayusohenson/multica-ax-actor-claude-code@sha256:<64-hex>
-    model: anthropic/claude-sonnet-4-5
-    model_provider: anthropic
-```
+The task image (`multica-ax-actor-task`) carries all three harnesses. A
+harness uses an endpoint only when it speaks its API and sends the header the
+gateway replaces:
 
-Config load enforces each harness's constraints:
+| Harness | Endpoints | `agent_config` |
+|---|---|---|
+| `opencode` | every type | OpenCode config |
+| `claude-code` | `anthropic` with `x-api-key` or `Authorization: Bearer` | Claude Code settings |
+| `codex` | `openai-responses` with `Authorization: Bearer` only | not supported |
 
-| Harness | `model_provider` | Model auth | `agent_config` | `agents` |
-|---|---|---|---|---|
-| `opencode` | any | any | OpenCode config | yes |
-| `claude-code` | `anthropic` or an Anthropic-compatible gateway | `x-api-key`, or a bearer token through `ANTHROPIC_BASE_URL` for a gateway | Claude Code settings | no |
-| `codex` | `openai` or an OpenAI-compatible gateway | `Authorization: Bearer` only (no `model_auth_header`) | not supported | no |
+- The model picker lists each compatible endpoint's `endpoint/model` entries
+  in profile order, with thinking levels (Codex: service tiers); the default
+  is always listed.
+- A run uses the agent's model if the runtime offers it, else the default with
+  a notice. A bare id without `endpoint/` runs on the first compatible endpoint
+  listing it.
+- Switching model keeps the task; within one endpoint it also keeps the
+  conversation, across endpoints it starts a new one (with a notice).
+- On an `anthropic` endpoint other than `https://api.anthropic.com`, Claude
+  Code's `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS,FABLE}_MODEL` and
+  `ANTHROPIC_SMALL_FAST_MODEL` are set to the run's model unless
+  `agent_config` sets them in `env`.
+- Usage reports carry token counts only; Multica prices them.
+- Harnesses send only placeholder keys; repository config (e.g.
+  `opencode.json`) can add MCP servers and skills but not override the
+  bridge's.
 
-`agents` (OpenCode only) names OpenCode agents; each session starts with the
-first one.
-
-`model` keeps the `provider/id` form; harnesses other than OpenCode use the
-id. For a gateway, the task env carries `ANTHROPIC_BASE_URL=https://<host>`
-(Claude Code) or `OPENAI_BASE_URL=https://<host>/v1` (Codex), and the gateway
-injects the real credential. OpenCode sends its family's default header
-(see [Model provider auth headers](#model-provider-auth-headers)) and gets a
-gateway as `https://<host>/v1` through `OPENCODE_CONFIG_CONTENT`. Claude Code
-sends `x-api-key` to Anthropic and, for a gateway, a bearer token from the
-placeholder `ANTHROPIC_AUTH_TOKEN`. Codex always sends `Authorization:
-Bearer` with the placeholder `CODEX_API_KEY`.
-
-The OpenCode harness supervises one loopback `opencode serve` child and
-passes its config in `OPENCODE_CONFIG_CONTENT`, which ranks above a
-repository's `opencode.json`, restarting the child between turns when the
-config changes. A repository can add MCP servers and skills but not override
-the bridge's. The Codex harness gives each workdir its own `CODEX_HOME`
-under the agent server's state directory, with a harness-owned provider in
-`config.toml` (`supports_websockets = false`, bounded retries) whose
-`base_url` is `OPENAI_BASE_URL` and whose key is `CODEX_API_KEY`, so no user
-config leaks in.
-
-A harness contacts only its model host, so no harness needs the `developer`
-preset:
+A harness contacts only its model hosts, so none needs the `developer` preset:
 
 - `opencode`: the image turns off the models.dev fetch and auto-update;
   `websearch` (a third-party search API) and `question` are denied.
 - `claude-code`: the image turns off update checks, telemetry and marketplace
   auto-install; `skipWebFetchPreflight: true` skips WebFetch's
-  `api.anthropic.com` domain check. WebSearch runs through the model API.
-- `codex`: `config.toml` turns off analytics, plugin marketplace sync and
-  `request_user_input`. `web_search` runs through the model API.
+  `api.anthropic.com` check. WebSearch runs through the model API.
+- `codex`: analytics, plugin marketplace sync and `request_user_input` are off.
+  `web_search` runs through the model API.
 
-URL fetch tools reach only the hosts egress allows. `web_tools: off`
+URL fetch tools reach only hosts egress allows. `web_tools: off`
 (`spec.webTools: Off`) turns off each harness's own fetch and search tools,
-for example when MCP servers provide them; `agent_config` cannot re-enable
-them. It applies from the next run.
-
-### Model provider auth headers
-
-`model_provider` selects both the model egress host and the header the
-gateway injects:
-
-| `model_provider` | Host | Header | Prefix |
-|---|---|---|---|
-| `anthropic`, `anthropic-*` | `api.anthropic.com` | `x-api-key` | none |
-| `google`, `gemini`, `google-*` | `generativelanguage.googleapis.com` | `x-goog-api-key` | none |
-| `openai`, `openrouter`, `mistral`, `<family>-*` | provider API host | `Authorization` | `Bearer ` |
-| a bare hostname | that host | `Authorization` | `Bearer ` |
-
-The model Secret (`multica-<profile>-model`, key `api-key`) holds the raw key.
-`model_auth_header` and `model_auth_prefix` override the defaults. An empty
-value falls back to the default, so `model_auth_prefix` cannot remove a
-`Bearer ` default. A hostname must be bare (no scheme, port or path). Config
-load rejects anything else.
+from the next run; `agent_config` cannot re-enable them.
 
 ### Git credentials (`git_hosts`, `git_auth`)
 
 Each `git_hosts` entry gets a credential rule when its Secret
 (`multica-<profile>-git-<host>`, key `token`, holding `base64("<user>:<pat>")`)
-exists and is not the setup placeholder, and a pass-through rule otherwise, so
-public clones keep working. Only credentialed hosts get a placeholder header in
-the task's git config (the gateway replaces it), so changing a git Secret's
-presence recreates the profile's tasks. `git_auth` overrides a git host's
-header and prefix (default `Authorization: Basic `) and its Secret:
+exists, is not the setup placeholder and, in a shared credential namespace,
+opts in ([below](#network-preset-network_profile)); otherwise it gets a
+pass-through rule, so public clones work. Adding or removing a git Secret
+recreates the profile's tasks. `git_auth` overrides a host's header, prefix
+(default `Authorization: Basic `) and Secret. On every credential an unset
+`prefix` is `Bearer ` (git `Basic `) on `Authorization`, none on other headers;
+`""` sends the raw value:
 
 ```json
 "git_hosts": ["github.com", "git.internal.example"],
@@ -174,43 +196,56 @@ Agent-binding `credentials` accept the same `secret_name` and `secret_key`.
 
 `developer` (default) adds pass-through rules for package registries (npm,
 yarn, PyPI, Go, crates.io, RubyGems), Debian, GitHub content hosts, mise and
-Sigstore (`developerPresetHosts` in `internal/ax/derive.go`). `allowed_hosts`
+Sigstore (`developerPresetHosts` in `internal/gateway/gateway.go`). `allowed_hosts`
 adds, `blocked_hosts` removes; credentialed rules are never affected. `locked`
 keeps only credentialed rules.
 
 The preset is not a secrecy boundary: a task can write to any reachable
 registry. See [SECURITY.md](../SECURITY.md).
 
-`extra_gateway_rules` takes raw `ateapi.v1.EgressRule` JSON objects that are
-appended to the derived rules. Config load validates each one and rejects a
-rule that selects a host with a credentialed rule.
+`extra_gateway_rules` appends raw `ateapi.v1.EgressRule` JSON objects to the
+derived rules. Config load rejects a rule selecting a credentialed host, two
+extra rules naming one host, and a `credentialUri` other than
+`ate-secret://k8s.io/default/<namespace>/<secret>/<key>` in the credential
+namespace.
+
+When the credential namespace is shared (the operator sets
+`BRIDGE_NAMESPACE`), every Secret the gateway injects or model discovery reads
+(endpoint, MCP, agent and extra-rule credentials) must list the bridge's
+namespace in `multica-ax.dev/allowed-namespaces` and each host of its rule in
+`multica-ax.dev/allowed-hosts` (comma-separated, `*` for any), or the claim
+fails naming the Secret. A git Secret that does not gets a pass-through rule
+with a warning (the operator instead rejects the profile, see
+[operator](operator.md#shared-credential-namespaces)). The task token Secret is
+exempt.
 
 ### Debug shell (`debug`)
 
 `debug: true` sets `spec.debug` on the profile's tasks, so cluster admins with
-`ax ssh` access can open a shell in the sandbox. It is part of the task
-fingerprint, so changing it recreates the profile's tasks.
+`ax ssh` access can open a shell in the sandbox. Changing it recreates the
+profile's tasks.
 
 ### Operator agent config (`agent_config`)
 
-A harness-native config fragment applied on every run. For Claude Code it is
-passed as `--settings` (for example `{"permissions": {"deny": ["WebFetch"]}}`).
-Codex rejects it at load. For OpenCode its top-level keys replace those of the
-harness config, which ranks above a repository's `opencode.json`; `mcp` and
-`skills` are rejected at load. A `permission` key replaces the default
-`{"*": "allow", "question": "deny", "websearch": "deny"}`; a permission
-prompt fails the turn. Claude Code settings keys likewise replace the
-bridge's `skipWebFetchPreflight`.
+A harness-native config fragment per harness, applied on every run; changing
+it recreates tasks. It is hygiene, not enforcement: the gateway stays the
+boundary. Check keys against the harness version pinned in its image's
+Dockerfile. Neither harness can reroute the model through it.
 
-This is hygiene, not enforcement; the gateway stays the boundary. Check keys
-against the harness version pinned in its image's Dockerfile. The fragment is
-part of the task fingerprint, so changing it recreates tasks.
+- Claude Code: passed as `--settings`, e.g.
+  `{"claude-code": {"permissions": {"deny": ["WebFetch"]}}}`; its keys replace
+  the bridge's (e.g. `skipWebFetchPreflight`).
+- OpenCode: top-level keys replace the harness config's; `mcp` and `skills`
+  are rejected. `permission` replaces the default
+  `{"*": "allow", "question": "deny", "websearch": "deny"}`; a permission
+  prompt fails the turn.
+- Codex: rejected at load.
 
 ### Operator MCP servers
 
-`mcp_servers` declares operator-owned remote MCP servers, written into the
-harness's MCP config every run; they win name collisions with
-agent-configured servers and allowlist their host. `mcp_hosts` applies only to
+`mcp_servers` declares operator-owned remote MCP servers, added every run;
+they win name collisions with agent-configured servers and allowlist their
+host. `mcp_hosts` applies only to
 agent-configured servers. Agent-configured local (command) servers are dropped
 unless `mcp_local: true`.
 
@@ -220,8 +255,7 @@ unless `mcp_local: true`.
 }
 ```
 
-`mcp_auth` gives a host a credential that the gateway injects. The task sends
-only a placeholder header:
+`mcp_auth` gives a host a gateway-injected credential:
 
 ```json
 "mcp_auth": {
@@ -230,14 +264,13 @@ only a placeholder header:
 ```
 
 The Secret is `multica-<profile>-mcp-<host>` (key `token`) unless
-`secret_name`/`secret_key` say otherwise. `setup` creates a placeholder and
-warns until the real value is set. Any header value the agent supplies for a
-credentialed host is replaced by the gateway.
+`secret_name`/`secret_key` say otherwise; `setup` creates a placeholder. The
+gateway replaces any header value the agent supplies for that host.
 
 | Posture | Use when |
 |---|---|
 | `mcp_auth` | Default. The sandbox holds no credential material. |
-| `mcp_share_model_host` | MCP is served from the model provider's host. MCP traffic uses the model rule, and the upstream must accept the model key for MCP. |
+| `mcp_share_model_host` | MCP is served from a model endpoint's host. MCP traffic uses that endpoint's rule, and the upstream must accept its key for MCP. |
 | headers in the agent's `mcp_config` | Last resort. The value is visible to the task. |
 
 ## Agent bindings
@@ -248,7 +281,7 @@ tasks.
 ## Egress collisions
 
 One hostname may have only one credentialed rule: config load fails when a git
-host, the model host, the Multica host or an `mcp_auth` host overlaps another,
+host, a model endpoint host, the Multica host or an `mcp_auth` host overlaps another,
 or one agent binding names a host twice, the Multica host or a host a profile's
 `extra_gateway_rules` select. Resolve with `mcp_auth` or `mcp_share_model_host`.
 An agent-binding credential on one of a profile's hosts replaces the profile's

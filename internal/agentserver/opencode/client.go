@@ -112,6 +112,21 @@ type session struct {
 	id string
 }
 
+// switchModel sets the model later prompts run on.
+func (s *session) switchModel(ctx context.Context, model string) error {
+	ref, err := parseModelRef(model)
+	if err != nil {
+		return err
+	}
+	body := struct {
+		Model modelRef `json:"model"`
+	}{ref}
+	if err := doJSON(ctx, s.hc, http.MethodPost, s.path("/model"), body, nil); err != nil {
+		return fmt.Errorf("opencode: switch model: %w", err)
+	}
+	return nil
+}
+
 func (s *session) sendPrompt(ctx context.Context, text string) (string, error) {
 	body := struct {
 		Text string `json:"text"`
@@ -316,7 +331,6 @@ func (r *eventReader) emitError(ctx context.Context, text string) {
 	}
 }
 
-// doJSON sends body (if non-nil) as JSON and decodes the response into out.
 func doJSON(ctx context.Context, hc *http.Client, method, path string, body, out any) error {
 	var requestBody io.Reader
 	if body != nil {

@@ -9,29 +9,19 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 )
 
-var (
-	sqliteSchema = schemaDDL("BLOB")
-	sqliteStmts  = newRunStatements(questionPh)
-)
+var sqliteDialect = newDialect(dialect{
+	ph:       func(int) string { return "?" },
+	updateTx: immediateTx,
+})
 
-// SQLiteStore implements Store on a SQLite database file. It holds an
-// exclusive flock on <path>.lock for its lifetime so a second process opening
-// the same journal fails immediately.
-type SQLiteStore struct {
-	reader
-	lock *os.File
-}
-
-var _ Store = (*SQLiteStore)(nil)
-
-// NewSQLite opens or creates the journal at path (directory 0700, file 0600)
-// and takes the exclusive lock.
-func NewSQLite(path string) (_ *SQLiteStore, err error) {
+// NewSQLite opens or creates the journal at path (directory 0700, file 0600).
+// The store holds an exclusive flock on <path>.lock for its lifetime so a
+// second process opening the same journal fails immediately.
+func NewSQLite(path string) (_ *SQLStore, err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("journal: create directory: %w", err)
@@ -56,7 +46,7 @@ func NewSQLite(path string) (_ *SQLiteStore, err error) {
 	}
 	defer func() {
 		if err != nil {
-			releaseLock(lock)
+			_ = fileLock{lock}.release()
 		}
 	}()
 	if err := writeLockHolder(lock, os.Getpid()); err != nil {
@@ -77,52 +67,39 @@ func NewSQLite(path string) (_ *SQLiteStore, err error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec(sqliteSchema); err != nil {
-		return nil, fmt.Errorf("journal: apply schema: %w", err)
-	}
-	var version int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
-		return nil, fmt.Errorf("journal: read schema version: %w", err)
-	}
-	if err := checkSchemaVersion(version); err != nil {
+	err = migrate(context.Background(), db, func() (int, error) {
+		var version int
+		if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+			return 0, fmt.Errorf("journal: read schema version: %w", err)
+		}
+		return version, nil
+	}, func() error {
+		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+			return fmt.Errorf("journal: set schema version: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
 		return nil, err
-	}
-	if err := addMissingRunColumns(context.Background(), db, "ALTER TABLE runs ADD COLUMN "); err != nil {
-		return nil, err
-	}
-	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
-		return nil, fmt.Errorf("journal: set schema version: %w", err)
 	}
 	if err := os.Chmod(path, 0600); err != nil {
 		return nil, fmt.Errorf("journal: chmod database: %w", err)
 	}
-	return &SQLiteStore{reader: reader{db: db, stmts: sqliteStmts, ph: questionPh}, lock: lock}, nil
+	return &SQLStore{db: db, d: sqliteDialect, lock: fileLock{lock}}, nil
 }
 
-func releaseLock(lock *os.File) {
-	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	_ = lock.Close()
-}
+// fileLock is the flock NewSQLite holds; another process cannot take it while
+// this one lives, so writes need no check.
+type fileLock struct{ f *os.File }
 
-// Close implements Store.
-func (s *SQLiteStore) Close() error {
-	var first error
-	if s.lock != nil {
-		if err := syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN); err != nil {
-			first = err
-		}
-		if err := s.lock.Close(); err != nil && first == nil {
-			first = err
-		}
-		s.lock = nil
+func (fileLock) check(context.Context) error { return nil }
+
+func (l fileLock) release() error {
+	err := syscall.Flock(int(l.f.Fd()), syscall.LOCK_UN)
+	if cerr := l.f.Close(); err == nil {
+		err = cerr
 	}
-	if s.db != nil {
-		if err := s.db.Close(); err != nil && first == nil {
-			first = err
-		}
-		s.db = nil
-	}
-	return first
+	return err
 }
 
 // writeLockHolder records "pid <pid>" in the lock file. It is advisory only:
@@ -160,13 +137,13 @@ func uriEscape(path string) string {
 	).Replace(path)
 }
 
-// runInImmediateTx runs fn on the pool's connection inside BEGIN IMMEDIATE and
+// immediateTx runs fn on the pool's connection inside BEGIN IMMEDIATE and
 // commits. On error the transaction is rolled back on a background context so
 // the rollback still runs when ctx is done.
-func runInImmediateTx(ctx context.Context, db *sql.DB, op string, fn func(conn *sql.Conn) error) error {
+func immediateTx(ctx context.Context, db *sql.DB, fn func(runExecutor) error) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("journal: acquire conn for %s: %w", op, err)
+		return fmt.Errorf("journal: acquire conn for update: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -184,42 +161,8 @@ func runInImmediateTx(ctx context.Context, db *sql.DB, op string, fn func(conn *
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return fmt.Errorf("journal: commit %s: %w", op, err)
+		return fmt.Errorf("journal: commit update: %w", err)
 	}
 	committed = true
 	return nil
-}
-
-// CreateRun implements Store.
-func (s *SQLiteStore) CreateRun(ctx context.Context, r Run) error {
-	enc, err := prepareRun(&r)
-	if err != nil {
-		return err
-	}
-	if _, err := s.db.ExecContext(ctx, sqliteStmts.insert, runArgs(&r, enc)...); err != nil {
-		return fmt.Errorf("journal: create run: %w", err)
-	}
-	return nil
-}
-
-// UpdateRun implements Store.
-func (s *SQLiteStore) UpdateRun(ctx context.Context, id string, fn func(r *Run) error) error {
-	return runInImmediateTx(ctx, s.db, "update", func(conn *sql.Conn) error {
-		return updateRunInTx(ctx, conn, sqliteStmts.selectByID, sqliteStmts.update, id, fn)
-	})
-}
-
-// TouchActor implements Store.
-func (s *SQLiteStore) TouchActor(ctx context.Context, actorName string, at time.Time) error {
-	return touchActor(ctx, s.db, actorName, at, questionPh)
-}
-
-// PruneRuns implements Store.
-func (s *SQLiteStore) PruneRuns(ctx context.Context, before time.Time, terminal ...RunStatus) (int, error) {
-	return pruneRuns(ctx, s.db, questionPh, before, terminal)
-}
-
-// DeleteActorActivity implements Store.
-func (s *SQLiteStore) DeleteActorActivity(ctx context.Context, actorName string) error {
-	return deleteActorActivity(ctx, s.db, actorName, questionPh)
 }

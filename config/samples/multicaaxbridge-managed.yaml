@@ -1,8 +1,11 @@
 # A bridge whose connection multica-operator manages: the token, workspace
 # and server URL come from a MulticaToken, and the operator declares one
-# multica-operator.dev MulticaRuntime per profile, named <bridge>-<profile>,
-# instead of calling the Multica API. Without multica-operator the bridge
-# reports MulticaOperatorMissing. The multica-operator objects it needs:
+# multica-operator.dev MulticaRuntime per profile and harness, named
+# <bridge>-<profile>-<harness>-<hash>, instead of calling the Multica API.
+# Without multica-operator the bridge reports MulticaOperatorMissing. It sits next to its MulticaToken and uses
+# the platform class, so its worker runs in multica-workers and its
+# credentials live in multica-credentials. The multica-operator objects it
+# needs:
 #
 #   apiVersion: multica-operator.dev/v1alpha1
 #   kind: MulticaToken
@@ -17,7 +20,7 @@
 #     name: multica-ax bridge
 #     secretName: bridge-token
 #   ---
-#   # An agent bound to the claude-code profile's runtime.
+#   # An agent bound to the claude-code profile's Claude Code runtime.
 #   apiVersion: multica-operator.dev/v1alpha1
 #   kind: MulticaAgent
 #   metadata:
@@ -30,11 +33,14 @@
 #       name: demo
 #     name: Reviewer
 #     runtimeRef:
-#       name: workspace-demo-claude-code
+#       name: workspace-demo-claude-code-claude-code-e200ca5a
 apiVersion: v1
 kind: Namespace
 metadata:
   name: multica-managed
+  labels:
+    # Selected by the platform class's allowedBridgeNamespaces.
+    multica-ax.dev/bridges: "true"
 ---
 apiVersion: multica-ax.dev/v1alpha1
 kind: MulticaAXBridge
@@ -42,16 +48,24 @@ metadata:
   name: workspace-demo
   namespace: multica-managed
 spec:
-  bridgeClassName: standard
+  bridgeClassName: platform
   managed:
     tokenRef:
       name: bridge
-    # Set on each MulticaRuntime; unset leaves it to Multica.
-    visibility: Public
+  # Workspace (default) or Private, set on each MulticaRuntime.
+  visibility: Workspace
   agentServerPasswordSecretRef:
     name: bridge-server-password
-  profiles:
-    - name: claude-code
+---
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXModelEndpoint
+metadata:
+  name: anthropic
+  namespace: multica-managed
+spec:
+  type: Anthropic
+  models:
+    - id: claude-sonnet-4-5
 ---
 apiVersion: multica-ax.dev/v1alpha1
 kind: MulticaAXProfile
@@ -59,10 +73,41 @@ metadata:
   name: claude-code
   namespace: multica-managed
 spec:
-  harness: ClaudeCode
-  taskImage: ghcr.io/fayusohenson/multica-ax-actor-claude-code@sha256:0000000000000000000000000000000000000000000000000000000000000000
-  model: anthropic/claude-sonnet-4
-  modelProvider: anthropic
+  bridgeRef:
+    name: workspace-demo
+  modelEndpoints:
+    - name: anthropic
+  harnesses:
+    - ClaudeCode
+---
+# The class's credential namespace is shared, so every credential Secret a
+# profile or agent credentials use must exist there (default git Secrets may
+# be absent) and serve only the bridge namespaces and egress hosts its
+# annotations list ("*" for all).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: multica-endpoint-anthropic
+  namespace: multica-credentials
+  annotations:
+    multica-ax.dev/allowed-namespaces: multica-managed
+    multica-ax.dev/allowed-hosts: api.anthropic.com
+type: Opaque
+stringData:
+  api-key: "PLACEHOLDER-ROTATE-ME"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: reviewer-api-token
+  namespace: multica-credentials
+  annotations:
+    multica-ax.dev/allowed-namespaces: multica-managed
+    multica-ax.dev/allowed-hosts: api.internal.example
+type: Opaque
+stringData:
+  token: "PLACEHOLDER-ROTATE-ME"
 ---
 # Credentials for the MulticaAgent above, once it reports status.agentID.
 apiVersion: multica-ax.dev/v1alpha1
@@ -77,6 +122,8 @@ spec:
     - host: api.internal.example
       header: X-Api-Token
       prefix: "Token "
+      secretRef:
+        name: reviewer-api-token
 ---
 # The agent server's Basic-auth password; see token-secret.yaml.
 apiVersion: v1

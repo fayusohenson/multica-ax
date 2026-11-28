@@ -10,15 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 )
 
 // The TestRealModel* tests run the core issue scenario against a production
-// harness image and a real model, so they are opt-in and CI's skip check
-// ignores them. They need INTEGRATION_REAL_MODELS=1, the image (kind-up's
-// .state/.claude-code-image and .state/.codex-image, or
-// INTEGRATION_CLAUDE_CODE_IMAGE and INTEGRATION_CODEX_IMAGE) and the model key
+// task image and a real model, so they are opt-in and CI's skip check
+// ignores them. They need INTEGRATION_REAL_MODELS=1, the task image (kind-up's
+// .state/.task-image, or INTEGRATION_TASK_IMAGE) and the model key
 // (ANTHROPIC_API_KEY, OPENAI_API_KEY).
 //
 // INTEGRATION_MODEL_GATEWAY (a bare https hostname) with
@@ -27,36 +27,33 @@ import (
 // with an optional _KEY) set one harness's gateway.
 // A real model gets a 15-minute run deadline (INTEGRATION_REAL_MODEL_DEADLINE).
 // INTEGRATION_CLAUDE_CODE_MODEL and INTEGRATION_CODEX_MODEL override the
-// models. The key is stored in the profile's model Secret, which the egress
+// model ids. The key is stored in the endpoint's Secret, which the egress
 // gateway injects; it never enters the sandbox.
 
 type realModelHarness struct {
-	harness, imageEnv, imageState, keyEnv, modelEnv, gatewayEnv, defaultModel, modelProvider string
+	harness, keyEnv, modelEnv, gatewayEnv, defaultModel string
+	endpoint                                            config.ModelEndpoint
 }
 
 func TestRealModelClaudeCode(t *testing.T) {
 	runRealModel(t, realModelHarness{
-		harness:       config.HarnessClaudeCode,
-		imageEnv:      "INTEGRATION_CLAUDE_CODE_IMAGE",
-		imageState:    ".claude-code-image",
-		keyEnv:        "ANTHROPIC_API_KEY",
-		modelEnv:      "INTEGRATION_CLAUDE_CODE_MODEL",
-		gatewayEnv:    "INTEGRATION_CLAUDE_CODE_MODEL_GATEWAY",
-		defaultModel:  "anthropic/claude-sonnet-4-5",
-		modelProvider: "anthropic",
+		harness:      agentapi.HarnessClaudeCode,
+		keyEnv:       "ANTHROPIC_API_KEY",
+		modelEnv:     "INTEGRATION_CLAUDE_CODE_MODEL",
+		gatewayEnv:   "INTEGRATION_CLAUDE_CODE_MODEL_GATEWAY",
+		defaultModel: "claude-sonnet-4-5",
+		endpoint:     config.ModelEndpoint{Type: agentapi.EndpointAnthropic},
 	})
 }
 
 func TestRealModelCodex(t *testing.T) {
 	runRealModel(t, realModelHarness{
-		harness:       config.HarnessCodex,
-		imageEnv:      "INTEGRATION_CODEX_IMAGE",
-		imageState:    ".codex-image",
-		keyEnv:        "OPENAI_API_KEY",
-		modelEnv:      "INTEGRATION_CODEX_MODEL",
-		gatewayEnv:    "INTEGRATION_CODEX_MODEL_GATEWAY",
-		defaultModel:  "openai/gpt-5",
-		modelProvider: "openai",
+		harness:      agentapi.HarnessCodex,
+		keyEnv:       "OPENAI_API_KEY",
+		modelEnv:     "INTEGRATION_CODEX_MODEL",
+		gatewayEnv:   "INTEGRATION_CODEX_MODEL_GATEWAY",
+		defaultModel: "gpt-5",
+		endpoint:     config.ModelEndpoint{Type: agentapi.EndpointOpenAIResponses},
 	})
 }
 
@@ -66,14 +63,17 @@ func runRealModel(t *testing.T, h realModelHarness) {
 	if os.Getenv("INTEGRATION_REAL_MODELS") != "1" {
 		t.Skip("set INTEGRATION_REAL_MODELS=1 to run the real-model harness tests")
 	}
-	image := stateImage(t, h.imageEnv, h.imageState)
+	image := stateImage(t, "INTEGRATION_TASK_IMAGE", ".task-image")
 	if image == "" {
-		t.Skipf("%s image digest unknown; run `mise run kind-up` or set %s", h.harness, h.imageEnv)
+		t.Skip("task image digest unknown; run `mise run kind-up` or set INTEGRATION_TASK_IMAGE")
 	}
 	// A gateway such as a LiteLLM proxy replaces the provider and key; a
 	// harness's own gateway and key win over the shared ones.
 	if gateway := cmp.Or(strings.TrimSpace(os.Getenv(h.gatewayEnv)), strings.TrimSpace(os.Getenv("INTEGRATION_MODEL_GATEWAY"))); gateway != "" {
-		h.modelProvider, h.keyEnv = gateway, "INTEGRATION_MODEL_GATEWAY_KEY"
+		h.endpoint.BaseURL, h.keyEnv = "https://"+gateway, "INTEGRATION_MODEL_GATEWAY_KEY"
+		if h.endpoint.Type == agentapi.EndpointOpenAIResponses {
+			h.endpoint.BaseURL += "/v1"
+		}
 		if os.Getenv(h.gatewayEnv+"_KEY") != "" {
 			h.keyEnv = h.gatewayEnv + "_KEY"
 		}
@@ -85,7 +85,9 @@ func runRealModel(t *testing.T, h realModelHarness) {
 	}
 
 	profileName := "real-" + h.harness
-	profile := config.Profile{Harness: h.harness, Model: envOr(h.modelEnv, h.defaultModel), ModelProvider: h.modelProvider}
+	const endpoint = "real"
+	model := envOr(h.modelEnv, h.defaultModel)
+	profile := config.Profile{ModelEndpoints: []string{endpoint}, Harnesses: []string{h.harness}, DefaultModel: endpoint + "/" + model}
 	imageFor := func(*testing.T, *cluster) taskImage {
 		return taskImage{image: image, memoryMB: 2048, cpuMillis: 2000}
 	}
@@ -98,10 +100,13 @@ func runRealModel(t *testing.T, h realModelHarness) {
 		deadline = d
 	}
 	rf := startRun(t, imageFor, profileName, profile, h.harness+"-"+randomSuffix(t)[:6],
-		func(cfg *config.Config) { cfg.AX.RunDeadline = deadline })
+		func(cfg *config.Config) {
+			cfg.AX.RunDeadline = deadline
+			cfg.Endpoints[endpoint] = h.endpoint
+		})
 	m := rf.multicaServer
 
-	ref := kube.ModelCredentialRef(rf.cfg.Credentials.Namespace, profileName)
+	ref := config.EndpointCredentialRef(rf.cfg.Credentials.Namespace, endpoint)
 	creds := kube.NewK8sCredentials(rf.cluster.client)
 	if err := creds.EnsureSecret(rf.ctx, ref.Namespace, ref.Secret, ref.Key, key); err != nil {
 		t.Fatalf("store the model key: %v", err)

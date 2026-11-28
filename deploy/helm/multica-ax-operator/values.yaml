@@ -16,7 +16,9 @@ image:
 # Replicas above 1 are standbys; they need leaderElect.
 replicaCount: 1
 leaderElect: true
-# Empty watches all namespaces. The ClusterRole is cluster-wide either way.
+# Empty watches all namespaces. The ClusterRole is cluster-wide either way. A
+# MulticaAXBridgeClass workerNamespace must then be empty or this namespace, and
+# in the latter case the class needs a credentialNamespace elsewhere.
 watchNamespace: ""
 # Defaults for MulticaAXBridgeClasses that leave spec.bridge.image /
 # spec.tasks.image unset. taskImage must be digest-pinned.

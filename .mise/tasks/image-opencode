@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-#MISE description="Build the base and opencode actor images"
-#MISE depends=["image-base"]
-set -o errexit -o nounset -o pipefail
-cd "${MISE_PROJECT_ROOT:-.}"
-
-docker build -f images/opencode/Dockerfile -t ghcr.io/fayusohenson/multica-ax-actor-opencode:dev .

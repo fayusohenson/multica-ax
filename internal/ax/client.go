@@ -1,7 +1,6 @@
 // Package ax is the bridge's client for Google AX's ax.v1alpha1 control plane:
 // the Task/Gateway gRPC client, the CONNECT-tunnel transport to an actor's
-// agent server, egress rule derivation, entity naming, and load-time
-// validation of AX's documented gateway and task rules.
+// agent server, entity naming, and validation of AX's documented task rules.
 //
 // It uses the generated github.com/google/ax/pkg/apis/v1alpha1 types directly
 // and never imports AX or Substrate internal packages.
@@ -14,8 +13,9 @@ import (
 )
 
 // Client is the subset of the ax.v1alpha1 AX service the bridge uses. Missing
-// resources wrap ErrNotFound, duplicate creates wrap ErrAlreadyExists, and pool
-// exhaustion satisfies IsTransient.
+// resources wrap ErrNotFound, a duplicate gateway fails with AlreadyExists (a
+// duplicate task with FailedPrecondition), and pool exhaustion
+// satisfies IsTransient.
 type Client interface {
 	// CreateTask creates a Task. Tasks are immutable, so a changed spec means
 	// DeleteTask + CreateTask. A new task starts TASK_STATE_SUSPENDED and runs
@@ -23,7 +23,6 @@ type Client interface {
 	// creation; later Gateway edits never reach it.
 	CreateTask(ctx context.Context, task *v1alpha1.Task) (*v1alpha1.Task, error)
 
-	// GetTask returns the named Task with its current status.
 	GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error)
 
 	// ListTasks returns one page of the atespace's tasks. An empty
@@ -42,10 +41,8 @@ type Client interface {
 	// report the transient TASK_STATE_SUSPENDING.
 	SuspendTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error)
 
-	// GetGateway returns the named Gateway.
 	GetGateway(ctx context.Context, atespace, name string) (*v1alpha1.Gateway, error)
 
-	// CreateGateway creates a Gateway.
 	CreateGateway(ctx context.Context, gateway *v1alpha1.Gateway) (*v1alpha1.Gateway, error)
 
 	// UpdateGateway replaces an existing Gateway's spec. There is no upsert

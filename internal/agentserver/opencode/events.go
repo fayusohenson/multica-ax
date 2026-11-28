@@ -6,11 +6,10 @@ import (
 	"time"
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
-	"github.com/fayusohenson/multica-ax/internal/agentserver/cli"
+	"github.com/fayusohenson/multica-ax/internal/agentserver"
 )
 
-// Event type strings of the pinned OpenCode V2 release. Every reference to an
-// event name goes through these constants (enforced by a test).
+// Event type strings of the pinned OpenCode V2 release.
 const (
 	eventTextEnded      = "session.text.ended"
 	eventReasoningEnded = "session.reasoning.ended"
@@ -32,7 +31,6 @@ const (
 	eventCompactionEnded = "session.compaction.ended"
 )
 
-// eventEnvelope is the common event envelope.
 type eventEnvelope struct {
 	Created int64           `json:"created"`
 	Type    string          `json:"type"`
@@ -87,7 +85,7 @@ func mapEnvelope(envelope eventEnvelope) (agentapi.Event, bool, error) {
 		if json.Valid(data.Input) {
 			event.Input = data.Input
 		}
-		event.Text = cli.CompactJSON(data.Input)
+		event.Text = agentserver.CompactJSON(data.Input)
 
 	case eventToolSuccess:
 		var data struct {
@@ -120,7 +118,7 @@ func mapEnvelope(envelope eventEnvelope) (agentapi.Event, bool, error) {
 		event.CallID = data.ID
 		event.Text = text.String()
 		if !sawText {
-			event.Text = cli.CompactJSON(envelope.Data)
+			event.Text = agentserver.CompactJSON(envelope.Data)
 		}
 
 	case eventToolFailed, eventExecutionFailed:
@@ -192,7 +190,6 @@ func (u *usageTracker) observe(envelope eventEnvelope) bool {
 	var data struct {
 		AssistantMessageID string    `json:"assistantMessageID"`
 		Model              *modelRef `json:"model"`
-		Cost               float64   `json:"cost"`
 		Tokens             *struct {
 			Input     float64 `json:"input"`
 			Output    float64 `json:"output"`
@@ -228,7 +225,6 @@ func (u *usageTracker) observe(envelope eventEnvelope) bool {
 		OutputTokens:     int64(data.Tokens.Output + data.Tokens.Reasoning),
 		CacheReadTokens:  int64(data.Tokens.Cache.Read),
 		CacheWriteTokens: int64(data.Tokens.Cache.Write),
-		CostUSDTicks:     agentapi.USDTicks(data.Cost),
 	})
 	return true
 }
@@ -240,7 +236,6 @@ func (u *usageTracker) add(usage agentapi.Usage) {
 			sum.OutputTokens += usage.OutputTokens
 			sum.CacheReadTokens += usage.CacheReadTokens
 			sum.CacheWriteTokens += usage.CacheWriteTokens
-			sum.CostUSDTicks += usage.CostUSDTicks
 			return
 		}
 	}

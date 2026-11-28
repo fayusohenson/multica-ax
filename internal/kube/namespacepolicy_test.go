@@ -16,6 +16,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/yaml"
+
+	"github.com/fayusohenson/multica-ax/internal/workerpod"
 )
 
 const twoAtespacesPolicy = `policies:
@@ -29,12 +31,11 @@ const twoAtespacesPolicy = `policies:
 
 func policyConfigMap(doc string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: namespacePolicyConfigMap, Namespace: namespacePolicyNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: namespacePolicyConfigMap, Namespace: workerpod.CredentialProviderNamespace},
 		Data:       map[string]string{namespacePolicyKey: doc},
 	}
 }
 
-// storedPolicy decodes the policy ConfigMap in namespace into atespace -> namespaces.
 func storedPolicy(t *testing.T, cs kubernetes.Interface, namespace string) map[string][]string {
 	t.Helper()
 	cm, err := cs.CoreV1().ConfigMaps(namespace).Get(context.Background(), namespacePolicyConfigMap, metav1.GetOptions{})
@@ -49,7 +50,7 @@ func storedPolicy(t *testing.T, cs kubernetes.Interface, namespace string) map[s
 }
 
 func TestNamespacePolicyAbsent(t *testing.T) {
-	p := NewK8sNamespacePolicy(fake.NewClientset(), namespacePolicyNamespace)
+	p := NewK8sNamespacePolicy(fake.NewClientset(), workerpod.CredentialProviderNamespace)
 	_, err := p.Allowed(context.Background(), "ate")
 	require.ErrorIs(t, err, ErrNotFound)
 }
@@ -58,14 +59,11 @@ func TestNamespacePolicyProviderNamespace(t *testing.T) {
 	cs := fake.NewClientset()
 	require.NoError(t, NewK8sNamespacePolicy(cs, "substrate-ops").EnsureAllowed(context.Background(), "ate", "creds"))
 	require.Equal(t, map[string][]string{"ate": {"creds"}}, storedPolicy(t, cs, "substrate-ops"))
-
-	require.NoError(t, NewK8sNamespacePolicy(cs, "  ").EnsureAllowed(context.Background(), "ate2", "creds2"))
-	require.Equal(t, map[string][]string{"ate2": {"creds2"}}, storedPolicy(t, cs, namespacePolicyNamespace))
 }
 
 func TestNamespacePolicyEnsureCreatesConfigMap(t *testing.T) {
 	ctx := context.Background()
-	p := NewK8sNamespacePolicy(fake.NewClientset(), namespacePolicyNamespace)
+	p := NewK8sNamespacePolicy(fake.NewClientset(), workerpod.CredentialProviderNamespace)
 
 	for range 2 { // idempotent
 		require.NoError(t, p.EnsureAllowed(ctx, "ate.example", "creds"))
@@ -77,7 +75,7 @@ func TestNamespacePolicyEnsureCreatesConfigMap(t *testing.T) {
 
 func TestNamespacePolicyMergesAndPreservesOtherEntries(t *testing.T) {
 	cs := fake.NewClientset(policyConfigMap(twoAtespacesPolicy))
-	p := NewK8sNamespacePolicy(cs, namespacePolicyNamespace)
+	p := NewK8sNamespacePolicy(cs, workerpod.CredentialProviderNamespace)
 
 	require.NoError(t, p.EnsureAllowed(context.Background(), "ate", "creds"))
 	require.NoError(t, p.EnsureAllowed(context.Background(), "newspace", "new-ns"))
@@ -86,7 +84,7 @@ func TestNamespacePolicyMergesAndPreservesOtherEntries(t *testing.T) {
 		"other":    {"other-ns"},
 		"ate":      {"old-ns", "creds"},
 		"newspace": {"new-ns"},
-	}, storedPolicy(t, cs, namespacePolicyNamespace))
+	}, storedPolicy(t, cs, workerpod.CredentialProviderNamespace))
 }
 
 // A broken or case-mismatched document is never overwritten: writing back what
@@ -98,13 +96,13 @@ func TestNamespacePolicyUnparseableIsHardError(t *testing.T) {
 		"policies:\n- atespace: ate\n  allowednamespaces: [a]\n",
 	} {
 		cs := fake.NewClientset(policyConfigMap(doc))
-		p := NewK8sNamespacePolicy(cs, namespacePolicyNamespace)
+		p := NewK8sNamespacePolicy(cs, workerpod.CredentialProviderNamespace)
 
 		require.ErrorContains(t, p.EnsureAllowed(context.Background(), "ate", "creds"), "unparseable", doc)
 		_, err := p.Allowed(context.Background(), "ate")
 		require.ErrorContains(t, err, "unparseable", doc)
 
-		cm, err := cs.CoreV1().ConfigMaps(namespacePolicyNamespace).Get(context.Background(), namespacePolicyConfigMap, metav1.GetOptions{})
+		cm, err := cs.CoreV1().ConfigMaps(workerpod.CredentialProviderNamespace).Get(context.Background(), namespacePolicyConfigMap, metav1.GetOptions{})
 		require.NoError(t, err)
 		require.Equal(t, doc, cm.Data[namespacePolicyKey])
 	}
@@ -120,14 +118,14 @@ func TestNamespacePolicyUpdateConflictRetries(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	p := NewK8sNamespacePolicy(cs, namespacePolicyNamespace)
+	p := NewK8sNamespacePolicy(cs, workerpod.CredentialProviderNamespace)
 
 	require.NoError(t, p.EnsureAllowed(context.Background(), "ate", "creds"))
 	require.EqualValues(t, 2, conflicts.Load())
 	require.Equal(t, map[string][]string{
 		"other": {"other-ns"},
 		"ate":   {"old-ns", "creds"},
-	}, storedPolicy(t, cs, namespacePolicyNamespace))
+	}, storedPolicy(t, cs, workerpod.CredentialProviderNamespace))
 }
 
 func TestNamespacePolicyCreateRaceFallsThroughToMerge(t *testing.T) {
@@ -143,13 +141,13 @@ func TestNamespacePolicyCreateRaceFallsThroughToMerge(t *testing.T) {
 		require.NoError(t, cs.Tracker().Add(competing))
 		return true, nil, k8serrors.NewAlreadyExists(schema.GroupResource{Resource: "configmaps"}, namespacePolicyConfigMap)
 	})
-	p := NewK8sNamespacePolicy(cs, namespacePolicyNamespace)
+	p := NewK8sNamespacePolicy(cs, workerpod.CredentialProviderNamespace)
 
 	require.NoError(t, p.EnsureAllowed(context.Background(), "ate", "creds"))
 	require.Equal(t, map[string][]string{
 		"other": {"other-ns"},
 		"ate":   {"creds"},
-	}, storedPolicy(t, cs, namespacePolicyNamespace))
+	}, storedPolicy(t, cs, workerpod.CredentialProviderNamespace))
 }
 
 func TestNamespacePolicyCreateFailure(t *testing.T) {
@@ -157,7 +155,7 @@ func TestNamespacePolicyCreateFailure(t *testing.T) {
 	cs.PrependReactor("create", "configmaps", func(clienttesting.Action) (bool, runtime.Object, error) {
 		return true, nil, k8serrors.NewInternalError(errors.New("boom"))
 	})
-	p := NewK8sNamespacePolicy(cs, namespacePolicyNamespace)
+	p := NewK8sNamespacePolicy(cs, workerpod.CredentialProviderNamespace)
 	require.ErrorContains(t, p.EnsureAllowed(context.Background(), "ate", "creds"), "create namespace policy")
 }
 
@@ -179,7 +177,7 @@ const axInstallPolicy = `policies:
 func TestNamespacePolicySecretSelector(t *testing.T) {
 	ctx := context.Background()
 	cs := fake.NewClientset(policyConfigMap(axInstallPolicy))
-	p := NewK8sNamespacePolicy(cs, namespacePolicyNamespace)
+	p := NewK8sNamespacePolicy(cs, workerpod.CredentialProviderNamespace)
 
 	allowed, err := p.Allowed(ctx, "multica-it")
 	require.NoError(t, err)
@@ -189,7 +187,7 @@ func TestNamespacePolicySecretSelector(t *testing.T) {
 	require.Empty(t, allowed, "a label-limited grant does not cover the bridge's unlabeled Secrets")
 
 	require.NoError(t, p.EnsureAllowed(ctx, "default", "creds"))
-	cm, err := cs.CoreV1().ConfigMaps(namespacePolicyNamespace).Get(ctx, namespacePolicyConfigMap, metav1.GetOptions{})
+	cm, err := cs.CoreV1().ConfigMaps(workerpod.CredentialProviderNamespace).Get(ctx, namespacePolicyConfigMap, metav1.GetOptions{})
 	require.NoError(t, err)
 	doc, err := parseNamespacePolicy(cm.Data[namespacePolicyKey])
 	require.NoError(t, err)

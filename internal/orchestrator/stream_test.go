@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -14,10 +15,11 @@ import (
 
 	v1 "github.com/google/ax/pkg/apis/v1alpha1"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/ax/axtest"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
 // repoless strips the repository so HandleTask skips the bootstrap clone.
@@ -29,8 +31,8 @@ func repoless(task multicaclient.Task) multicaclient.Task {
 // claimTask is a minimal repo-less issue claim.
 func claimTask(id string) multicaclient.Task {
 	return multicaclient.Task{
-		RunID: "run-" + id, TaskID: "task-" + id, WorkspaceID: "ws-1",
-		AgentID: "agent-1", RuntimeID: "rt-test", Kind: "issue", IssueID: "issue-" + id,
+		TaskID: "task-" + id, WorkspaceID: "ws-1",
+		AgentID: "agent-1", RuntimeID: "rt-test", Kind: multicaclient.KindIssue, IssueID: "issue-" + id,
 		AuthToken: "mat_supersecret",
 	}
 }
@@ -49,18 +51,18 @@ func streamingRun(t *testing.T, h *harness, task multicaclient.Task, cursor stri
 	return got
 }
 
-func msg(id, text string) provider.Event {
-	return provider.Event{ID: id, Kind: provider.EventMessagePart, Text: text}
+func msg(id, text string) agentapi.Event {
+	return agentapi.Event{ID: id, Kind: agentapi.EventMessagePart, Text: text}
 }
 
-func turnEnd(id string) provider.Event {
-	return provider.Event{ID: id, Kind: provider.EventTurnEnd}
+func turnEnd(id string) agentapi.Event {
+	return agentapi.Event{ID: id, Kind: agentapi.EventTurnEnd}
 }
 
 // turnEndText is a turn_end carrying the turn's answer, as the agent server
 // sends it.
-func turnEndText(id, text string) provider.Event {
-	return provider.Event{ID: id, Kind: provider.EventTurnEnd, Text: text}
+func turnEndText(id, text string) agentapi.Event {
+	return agentapi.Event{ID: id, Kind: agentapi.EventTurnEnd, Text: text}
 }
 
 func TestStreamLoop_PostsTranscriptsInOrder(t *testing.T) {
@@ -69,11 +71,11 @@ func TestStreamLoop_PostsTranscriptsInOrder(t *testing.T) {
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "first"),
-		{ID: "2", Kind: provider.EventThinking, Text: "pondering"},
-		{ID: "3", Kind: provider.EventToolCall, Text: `{"path":"a.txt"}`, CallID: "call-1", Tool: "read", Input: map[string]any{"path": "a.txt"}},
-		{ID: "4", Kind: provider.EventToolResult, Text: "ok", CallID: "call-1", Tool: "read"},
+		{ID: "2", Kind: agentapi.EventThinking, Text: "pondering"},
+		{ID: "3", Kind: agentapi.EventToolCall, Text: `{"path":"a.txt"}`, CallID: "call-1", Tool: "read", Input: json.RawMessage(`{"path":"a.txt"}`)},
+		{ID: "4", Kind: agentapi.EventToolResult, Text: "ok", CallID: "call-1", Tool: "read"},
 		turnEnd("5"),
 	}
 	turn := &turnState{Cursor: r.EventCursor}
@@ -111,10 +113,10 @@ func TestStreamLoop_FinalTextIsTurnEndText(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	r := streamingRun(t, h, issueTask(), "")
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "the reply"),
-		{ID: "2", Kind: provider.EventToolCall, CallID: "call-1", Tool: "multica"},
-		{ID: "3", Kind: provider.EventToolResult, Text: "ok", CallID: "call-1", Tool: "multica"},
+		{ID: "2", Kind: agentapi.EventToolCall, CallID: "call-1", Tool: "multica"},
+		{ID: "3", Kind: agentapi.EventToolResult, Text: "ok", CallID: "call-1", Tool: "multica"},
 		turnEndText("4", "the reply"),
 	}
 	turn := &turnState{Cursor: r.EventCursor}
@@ -131,9 +133,9 @@ func TestStreamLoop_TurnEndTextWins(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	r := streamingRun(t, h, issueTask(), "")
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "streamed"),
-		{ID: "2", Kind: provider.EventTurnEnd, Text: "authoritative"},
+		{ID: "2", Kind: agentapi.EventTurnEnd, Text: "authoritative"},
 	}
 	turn := &turnState{Cursor: r.EventCursor}
 
@@ -149,7 +151,7 @@ func TestStreamLoop_CompletionRequiresTurnEnd(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	r := streamingRun(t, h, issueTask(), "")
 
-	stalled := make(chan provider.Event, 1)
+	stalled := make(chan agentapi.Event, 1)
 	stalled <- msg("1", "partial answer")
 	h.prov.sess.eventsCh = stalled
 	turn := &turnState{}
@@ -179,7 +181,7 @@ func TestStreamLoop_DoesNotDuplicateAfterReplay(t *testing.T) {
 	r := streamingRun(t, h, task, "2")
 
 	// The stream re-delivers the already-seen prefix after a restart.
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "one"),
 		msg("2", "two"),
 		msg("3", "three"),
@@ -239,12 +241,12 @@ func TestStreamLoop_CursorFlushIsBatched(t *testing.T) {
 	orch.cursorFlushInterval = time.Second
 
 	r := journal.Run{
-		ID: "run-1", TaskID: "task-1", Kind: "issue", Profile: "default",
-		Payload: []byte(`{}`), Status: statusStreaming, Deadline: time.Now().Add(time.Hour),
+		ID: "run-1", Kind: multicaclient.KindIssue, Profile: "default",
+		Status: statusStreaming, Deadline: time.Now().Add(time.Hour),
 	}
 	require.NoError(t, counting.CreateRun(context.Background(), r))
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "one"), msg("2", "two"), msg("3", "three"), msg("4", "four"),
 		turnEndText("5", "one\ntwo\nthree\nfour"),
 	}
@@ -264,16 +266,16 @@ func TestStreamLoop_ErrorEventFailsRun(t *testing.T) {
 	orch := h.orchestrator(sub)
 	task := repoless(issueTask())
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "working"),
-		{ID: "2", Kind: provider.EventError, Text: "model exploded"},
+		{ID: "2", Kind: agentapi.EventError, Text: "model exploded"},
 	}
 
 	err := orch.HandleTask(context.Background(), task)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "model exploded")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 	require.Equal(t, "2", r.EventCursor)
@@ -296,9 +298,9 @@ func TestStreamLoop_ErrorEventReusingLastSeqStillFails(t *testing.T) {
 	r := streamingRun(t, h, task, "")
 
 	// A synthetic read-failure event reuses the last durable seq.
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("5", "working"),
-		{ID: "5", Kind: provider.EventError, Text: "event stream read failed"},
+		{ID: "5", Kind: agentapi.EventError, Text: "event stream read failed"},
 	}
 	turn := &turnState{}
 
@@ -312,24 +314,6 @@ func TestStreamLoop_ErrorEventReusingLastSeqStillFails(t *testing.T) {
 	require.Equal(t, "5", got.EventCursor)
 }
 
-// A synthetic error reusing the baseline sequence must fail the drain, not be
-// skipped as a replay (which would hang the run to its deadline).
-func TestDrainBootstrapTurn_ErrorEventReusingLastSeqStillFails(t *testing.T) {
-	h := newHarness(t, testConfig())
-	orch := h.orchestrator(newRecAX())
-	task := issueTask()
-	r := streamingRun(t, h, task, "")
-
-	h.prov.sess.events = []provider.Event{
-		msg("5", "cloning"),
-		{ID: "5", Kind: provider.EventError, Text: "event stream read failed"},
-	}
-
-	_, err := orch.drainBootstrapTurn(context.Background(), &r, h.prov.sess, "5")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "event stream read failed")
-}
-
 func TestStreamLoop_PostRetriesThenSucceeds(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
@@ -338,7 +322,7 @@ func TestStreamLoop_PostRetriesThenSucceeds(t *testing.T) {
 	r := streamingRun(t, h, task, "")
 
 	h.mc.postErrs = []error{errors.New("transient post failure")}
-	h.prov.sess.events = []provider.Event{msg("1", "hello"), turnEndText("2", "hello")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "hello"), turnEndText("2", "hello")}
 	turn := &turnState{}
 
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, turn))
@@ -392,25 +376,17 @@ func TestRun_Isolation_SlowResumeDoesNotBlockHeartbeat(t *testing.T) {
 
 func waitForCalls(t *testing.T, sub *recAX, name string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if slices.Contains(sub.callSnapshot(), name) {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("ax call %q never happened; calls=%v", name, sub.callSnapshot())
+	require.Eventually(t, func() bool { return slices.Contains(sub.callSnapshot(), name) },
+		2*time.Second, time.Millisecond, "ax call %q never happened", name)
 }
 
-type scriptedProvider struct {
+type scriptedAgent struct {
 	mu       sync.Mutex
 	n        int
-	sessions []provider.Session
+	sessions []Session
 }
 
-func (p *scriptedProvider) Name() string { return "scripted" }
-
-func (p *scriptedProvider) next() (provider.Session, error) {
+func (p *scriptedAgent) next() (Session, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.n >= len(p.sessions) {
@@ -421,18 +397,18 @@ func (p *scriptedProvider) next() (provider.Session, error) {
 	return sess, nil
 }
 
-func (p *scriptedProvider) Start(_ context.Context, _ provider.SessionOpts) (provider.Session, error) {
+func (p *scriptedAgent) Start(_ context.Context, _ agentapi.CreateSessionRequest) (Session, error) {
 	return p.next()
 }
 
-func (p *scriptedProvider) Attach(_ context.Context, _ string) (provider.Session, error) {
+func (p *scriptedAgent) Attach(_ context.Context, _ string) (Session, error) {
 	return p.next()
 }
 
-// scriptedProviderFor hands out sessions in order, one per Start or Attach.
-func scriptedProviderFor(sessions ...provider.Session) func(string, string) (provider.Provider, error) {
-	prov := &scriptedProvider{sessions: sessions}
-	return func(string, string) (provider.Provider, error) { return prov, nil }
+// scriptedAgentFor hands out sessions in order, one per Start or Attach.
+func scriptedAgentFor(sessions ...Session) func(string) (Agent, error) {
+	prov := &scriptedAgent{sessions: sessions}
+	return func(string) (Agent, error) { return prov, nil }
 }
 
 func TestClaimLoop_ConcurrencyBound(t *testing.T) {
@@ -445,14 +421,14 @@ func TestClaimLoop_ConcurrencyBound(t *testing.T) {
 	gate := make(chan struct{})
 	first := &fakeSession{
 		id: "sess-1", trace: trace, traceName: "first", eventsGate: gate,
-		events: []provider.Event{turnEnd("1")},
+		events: []agentapi.Event{turnEnd("1")},
 	}
 	second := &fakeSession{
 		id: "sess-2", trace: trace, traceName: "second",
-		events: []provider.Event{turnEnd("1")},
+		events: []agentapi.Event{turnEnd("1")},
 	}
 	orch := h.orchestrator(sub)
-	orch.providerFor = scriptedProviderFor(first, second)
+	orch.agentFor = scriptedAgentFor(first, second)
 	h.mc.claimQueue = []multicaclient.Task{claimTask("a"), claimTask("b")}
 
 	done := make(chan error, 1)
@@ -478,14 +454,8 @@ func TestClaimLoop_ConcurrencyBound(t *testing.T) {
 
 func waitForTrace(t *testing.T, trace *traceLog, want string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if slices.Contains(trace.snapshot(), want) {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("trace %q never happened; trace=%v", want, trace.snapshot())
+	require.Eventually(t, func() bool { return slices.Contains(trace.snapshot(), want) },
+		2*time.Second, time.Millisecond, "trace %q never happened", want)
 }
 
 func TestHandleTask_StreamsAndSuspends(t *testing.T) {
@@ -494,30 +464,25 @@ func TestHandleTask_StreamsAndSuspends(t *testing.T) {
 	orch := h.orchestrator(sub)
 	task := issueTask()
 
-	// The first subscription drains the clone turn; its terminal becomes the
-	// task turn's baseline.
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{turnEnd("6")},
+	h.prov.sess.eventScripts = [][]agentapi.Event{
 		{msg("7", "final answer"), turnEndText("8", "final answer")},
 	}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
 	require.Equal(t, "8", r.EventCursor)
 	require.Equal(t, "sess-1", r.ProviderSessionID)
 	require.Equal(t, "final answer", r.FinalText)
-	require.True(t, r.BootstrapDone)
 
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
-	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[1])
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
+	requireTaskTurn(t, prompts[0], "Issue ID: "+task.IssueID)
 
-	require.Equal(t, []string{"", "6"}, h.prov.sess.sinceIDs,
-		"bootstrap drains from the session baseline; the task turn starts at its terminal")
+	require.Equal(t, []string{""}, h.prov.sess.sinceIDs, "only the task turn is streamed")
 	posts := h.mc.transcriptSnapshot()
 	require.Len(t, posts, 1)
 	require.Equal(t, "task-1:sess-1:7", posts[0].msg.IdempotencyKey)
@@ -534,7 +499,7 @@ func TestStreamLoop_OldTurnEndReplayDoesNotComplete(t *testing.T) {
 	// turn's terminal event first.
 	r := streamingRun(t, h, task, "4")
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		turnEnd("4"),
 		msg("5", "new answer"),
 		turnEndText("6", "new answer"),
@@ -569,7 +534,7 @@ func TestStreamLoop_ChannelCloseBeforeTurnEndFails(t *testing.T) {
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 
-	h.prov.sess.events = []provider.Event{msg("1", "partial")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "partial")}
 	turn := &turnState{}
 
 	err := orch.streamLoop(context.Background(), &r, h.prov.sess, turn)
@@ -591,13 +556,13 @@ func TestStreamLoop_ReconnectsAfterCloseWhileTurnRunning(t *testing.T) {
 	orch.attachBackoff = time.Millisecond
 	r := streamingRun(t, h, issueTask(), "")
 
-	first := make(chan provider.Event, 1)
+	first := make(chan agentapi.Event, 1)
 	first <- msg("1", "early")
-	reopened := make(chan provider.Event, 2)
+	reopened := make(chan agentapi.Event, 2)
 	reopened <- msg("2", "late answer")
 	reopened <- turnEndText("3", "early\nlate answer")
 	h.prov.sess.eventsCh = first
-	h.prov.sess.extraCh = []<-chan provider.Event{reopened}
+	h.prov.sess.extraCh = []<-chan agentapi.Event{reopened}
 	turn := &turnState{}
 
 	done := make(chan error, 1)
@@ -649,7 +614,7 @@ func TestHandleTask_ReconnectWindowExhaustedFailsRun(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(start), orch.streamReconnect, "the whole window is spent")
 	require.Greater(t, h.prov.sess.eventCallCount(), 2, "subscribe is retried inside the window")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 	requireWorkerLostNotice(t, h, task)
@@ -681,7 +646,7 @@ func TestHandleTask_ReconnectsAfterTransientSubscribeFailures(t *testing.T) {
 	orch.attachBackoff = time.Millisecond
 	task := chatTask()
 	h.prov.sess.eventsErrs = slices.Repeat([]error{errors.New("dial router: connection refused")}, 3)
-	h.prov.sess.events = []provider.Event{msg("1", "the reply"), turnEndText("2", "the reply")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "the reply"), turnEndText("2", "the reply")}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 	require.Equal(t, 4, h.prov.sess.eventCallCount())
@@ -718,7 +683,7 @@ func TestHandleTask_CancelDuringReconnectBackoff(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the cancel must stop the reconnecting run")
 	}
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusCancelled, r.Status)
 	require.Empty(t, h.mc.failedSnapshot())
@@ -740,7 +705,7 @@ func TestStreamLoop_CrashedActorFailsFast(t *testing.T) {
 	r := streamingRun(t, h, task, "")
 	seedTask(t, sub, h.cfg, r.ActorName)
 	require.NoError(t, sub.Client.(*axtest.FakeClient).CrashTask(context.Background(), h.cfg.AX.Atespace, r.ActorName))
-	closed := make(chan provider.Event)
+	closed := make(chan agentapi.Event)
 	close(closed)
 	h.prov.sess.eventsCh = closed
 
@@ -768,12 +733,12 @@ func TestStreamLoop_AgentServerExitedOnRunningTaskFails(t *testing.T) {
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 	runningTask(t, h, sub, r)
-	unreachable := errors.Join(errors.New("HTTP 503: upstream connect error"), provider.ErrAgentUnreachable)
+	unreachable := errors.Join(errors.New("HTTP 503: upstream connect error"), agentclient.ErrAgentUnreachable)
 	h.prov.sess.eventsErrs = slices.Repeat([]error{unreachable}, 1000)
 
 	err := orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{})
 	require.ErrorIs(t, err, errStreamLost)
-	require.ErrorIs(t, err, provider.ErrAgentUnreachable)
+	require.ErrorIs(t, err, agentclient.ErrAgentUnreachable)
 	posts := h.mc.transcriptSnapshot()
 	require.Len(t, posts, 1)
 	require.Equal(t, agentExitedNotice, posts[0].msg.Content)
@@ -792,7 +757,7 @@ func TestStreamLoop_UnreachableRouterOutlastsAgentGrace(t *testing.T) {
 	r := streamingRun(t, h, task, "")
 	runningTask(t, h, sub, r)
 	h.prov.sess.eventsErrs = slices.Repeat([]error{errors.New("ax: dial router: connection refused")}, 6)
-	h.prov.sess.events = []provider.Event{msg("1", "reply"), turnEndText("2", "reply")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "reply"), turnEndText("2", "reply")}
 
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{}))
 	require.Equal(t, statusFinalizing, r.Status)
@@ -813,10 +778,10 @@ func TestStreamLoop_AgentGraceResetsPerLoss(t *testing.T) {
 	orch.agentServerGrace = 30 * time.Millisecond
 	r := streamingRun(t, h, issueTask(), "")
 	runningTask(t, h, sub, r)
-	unreachable := errors.Join(errors.New("HTTP 503"), provider.ErrAgentUnreachable)
+	unreachable := errors.Join(errors.New("HTTP 503"), agentclient.ErrAgentUnreachable)
 	h.prov.sess.eventsErrs = []error{unreachable, unreachable, nil, unreachable}
-	first, last := make(chan provider.Event), make(chan provider.Event)
-	h.prov.sess.extraCh = []<-chan provider.Event{first}
+	first, last := make(chan agentapi.Event), make(chan agentapi.Event)
+	h.prov.sess.extraCh = []<-chan agentapi.Event{first}
 	h.prov.sess.eventsCh = last
 	go func() {
 		first <- msg("1", "progress")
@@ -837,10 +802,10 @@ func TestStreamLoop_SessionGoneFailsFast(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
-	h.prov.sess.eventsErrs = []error{provider.ErrSessionGone}
+	h.prov.sess.eventsErrs = []error{agentclient.ErrSessionGone}
 
 	err := orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{})
-	require.ErrorIs(t, err, provider.ErrSessionGone)
+	require.ErrorIs(t, err, agentclient.ErrSessionGone)
 	requireWorkerLostNotice(t, h, task)
 }
 
@@ -850,9 +815,9 @@ func TestStreamLoop_CursorAheadResetsToSessionEnd(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	r := streamingRun(t, h, issueTask(), "9")
-	h.prov.sess.eventsErrs = []error{provider.ErrCursorAhead}
+	h.prov.sess.eventsErrs = []error{agentclient.ErrCursorAhead}
 	h.prov.sess.latestID = "4"
-	h.prov.sess.eventScripts = [][]provider.Event{nil, {msg("5", "after reset"), turnEndText("6", "after reset")}}
+	h.prov.sess.eventScripts = [][]agentapi.Event{nil, {msg("5", "after reset"), turnEndText("6", "after reset")}}
 
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{}))
 	require.Equal(t, []string{"9", "4"}, h.prov.sess.sinceIDs)
@@ -874,9 +839,9 @@ func TestStreamLoop_EventResetsReconnectWindow(t *testing.T) {
 	orch.streamReconnect = 60 * time.Millisecond
 	r := streamingRun(t, h, issueTask(), "")
 
-	var streams []chan provider.Event
+	var streams []chan agentapi.Event
 	for range 8 {
-		streams = append(streams, make(chan provider.Event))
+		streams = append(streams, make(chan agentapi.Event))
 	}
 	h.prov.sess.eventsCh = streams[0]
 	for _, ch := range streams[1:] {
@@ -913,7 +878,7 @@ func TestStreamLoop_TranscriptRetryExhaustionKeepsCursor(t *testing.T) {
 		errors.New("post failed 2"),
 		errors.New("post failed 3"),
 	}
-	h.prov.sess.events = []provider.Event{msg("2", "never reported")}
+	h.prov.sess.events = []agentapi.Event{msg("2", "never reported")}
 	turn := &turnState{}
 
 	err := orch.streamLoop(context.Background(), &r, h.prov.sess, turn)
@@ -937,7 +902,7 @@ func TestStreamLoop_PermissionEventSkipsTranscript(t *testing.T) {
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		{ID: "2", Kind: "permission", Text: "allow?"},
 		turnEnd("3"),
 	}
@@ -958,7 +923,7 @@ func TestStreamLoop_TurnEndPersistsFinalizingOutcome(t *testing.T) {
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "first line"),
 		msg("2", "second line"),
 		turnEndText("3", "first line\nsecond line"),
@@ -974,59 +939,52 @@ func TestStreamLoop_TurnEndPersistsFinalizingOutcome(t *testing.T) {
 	require.Equal(t, "first line\nsecond line", got.FinalText)
 }
 
-func TestHandleTask_BootstrapInterruptedCancelsRun(t *testing.T) {
+// A cancel in Multica while the workspace is prepared aborts the clone.
+func TestHandleTask_CancelDuringBootstrapAbortsIt(t *testing.T) {
 	h := newHarness(t, testConfig())
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	orch.taskStatusInterval = 5 * time.Millisecond
 	task := issueTask()
 
-	h.prov.sess.eventScripts = [][]provider.Event{{
-		{ID: "1", Kind: provider.EventError, Text: "shutdown", Cancelled: true},
-	}}
+	h.prov.sess.workspaceHang = true
 	h.mc.setTaskStatus("cancelled")
 
 	err := orch.HandleTask(context.Background(), task)
 	require.ErrorIs(t, err, errRunCancelled)
-	require.True(t, isRemoteTermination(err))
-	require.Empty(t, h.mc.failedSnapshot(), "an interrupted bootstrap is never reported as failed")
+	require.Equal(t, 1, h.prov.sess.abortCount())
+	require.Zero(t, h.prov.sess.promptCount())
+	require.Empty(t, h.mc.failedSnapshot(), "a cancelled bootstrap is never reported as failed")
 	require.Len(t, h.mc.cancelAckSnapshot(), 1)
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusCancelled, r.Status)
-	require.False(t, r.BootstrapDone)
 }
 
-func TestHandleTask_BootstrapDrainFailureFailsRun(t *testing.T) {
+func TestHandleTask_BootstrapFailureFailsRun(t *testing.T) {
 	h := newHarness(t, testConfig())
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	task := issueTask()
 
-	h.prov.sess.eventScripts = [][]provider.Event{{msg("1", "cloning")}}
+	h.prov.sess.workspace = &agentapi.Workspace{State: agentapi.WorkspaceFailed, Error: "repository x: git clone failed"}
 
 	err := orch.HandleTask(context.Background(), task)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "bootstrap turn ended before completion")
+	require.ErrorContains(t, err, "git clone failed")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
-	require.False(t, r.BootstrapDone)
 
-	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 1, "the task turn must not be sent after a failed bootstrap")
-	require.Contains(t, prompts[0], "git clone")
-	require.Empty(t, h.mc.transcriptSnapshot(), "bootstrap events are never transcribed")
+	require.Zero(t, h.prov.sess.promptCount(), "the task turn must not be sent after a failed bootstrap")
 }
 
-// No prompt may be sent without an event baseline, whether the failing query
-// is the bootstrap's or the task turn's.
+// No prompt may be sent without an event baseline.
 func TestHandleTask_LatestEventIDFailureFailsRun(t *testing.T) {
 	for name, task := range map[string]multicaclient.Task{
-		"bootstrap baseline": issueTask(),
-		"task baseline":      repoless(issueTask()),
+		"with repository": issueTask(),
+		"repoless":        repoless(issueTask()),
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, testConfig())
@@ -1037,7 +995,7 @@ func TestHandleTask_LatestEventIDFailureFailsRun(t *testing.T) {
 			require.ErrorContains(t, err, "baseline")
 			require.Zero(t, h.prov.sess.promptCount())
 
-			r, err := h.store.Run(context.Background(), task.RunID)
+			r, err := h.store.Run(context.Background(), task.TaskID)
 			require.NoError(t, err)
 			require.Equal(t, statusFailed, r.Status)
 		})
@@ -1062,10 +1020,10 @@ func TestHandleTask_PriorCursorSeeding(t *testing.T) {
 			sub := newRecAX()
 			orch := h.orchestrator(sub)
 			task := issueTask()
-			fp, _, _ := h.runFingerprintFor(t, orch, "default", task)
+			fp := h.runFingerprintFor(t, orch, task)
 
 			priorTask := task
-			priorTask.RunID = "run-prior"
+			priorTask.TaskID = "run-prior"
 			priorTask.TaskID = "task-prior"
 			prior := seedRun(t, h, priorTask, fp, tc.priorSession)
 			updateRun(t, h, prior.ID, func(rr *journal.Run) error {
@@ -1077,12 +1035,12 @@ func TestHandleTask_PriorCursorSeeding(t *testing.T) {
 
 			// The fake attach always returns session "sess-1".
 			h.prov.sess.latestID = tc.latestID
-			h.prov.sess.events = []provider.Event{turnEnd(tc.wantCursor)}
+			h.prov.sess.events = []agentapi.Event{turnEnd(tc.wantCursor)}
 
 			require.NoError(t, orch.HandleTask(context.Background(), task))
 			require.Equal(t, []string{tc.wantSince}, h.prov.sess.sinceIDs)
 
-			r, err := h.store.Run(context.Background(), task.RunID)
+			r, err := h.store.Run(context.Background(), task.TaskID)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantCursor, r.EventCursor)
 		})
@@ -1097,10 +1055,10 @@ func TestClaimLoop_CanceledWhileWaitingReleasesClaim(t *testing.T) {
 	gate := make(chan struct{})
 	first := &fakeSession{
 		id: "sess-1", eventsGate: gate,
-		events: []provider.Event{turnEnd("1")},
+		events: []agentapi.Event{turnEnd("1")},
 	}
 	orch := h.orchestrator(newRecAX())
-	orch.providerFor = scriptedProviderFor(first)
+	orch.agentFor = scriptedAgentFor(first)
 
 	h.mc.claimQueue = []multicaclient.Task{claimTask("a"), claimTask("b")}
 	h.mc.claimCh = make(chan struct{}, len(h.mc.claimQueue))
@@ -1136,10 +1094,11 @@ type canceledClaimClient struct {
 	task multicaclient.Task
 }
 
-func (c *canceledClaimClient) ClaimLoop(ctx context.Context, handle func(context.Context, multicaclient.Task) error) error {
+func (c *canceledClaimClient) ClaimLoop(ctx context.Context, handle func(context.Context, multicaclient.Task)) error {
 	hctx, cancel := context.WithCancel(ctx)
 	cancel()
-	return handle(hctx, c.task)
+	handle(hctx, c.task)
+	return nil
 }
 
 // Shutdown with a free slot must not start a task: the claim is released just
@@ -1166,7 +1125,7 @@ func TestClaimLoop_CanceledWithFreeSlotDoesNotStartTask(t *testing.T) {
 	start, attach := h.prov.counts()
 	require.Zero(t, start)
 	require.Zero(t, attach, "no run may start on a cancelled claim context")
-	_, err := h.store.Run(context.Background(), task.RunID)
+	_, err := h.store.Run(context.Background(), task.TaskID)
 	require.Error(t, err, "the task must not be journaled when shutdown wins")
 }
 
@@ -1190,13 +1149,13 @@ func (s *failUsageStore) UpdateRun(ctx context.Context, id string, fn func(r *jo
 
 // A failed usage write leaves an error event's outcome unchanged.
 func TestStreamLoop_ErrorUsageWriteFailureKeepsOutcome(t *testing.T) {
-	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7}}
+	usage := []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7}}
 	t.Run("error", func(t *testing.T) {
 		h := newHarness(t, testConfig())
 		orch := h.orchestrator(newRecAX())
 		orch.store = &failUsageStore{Store: h.store}
 		r := streamingRun(t, h, issueTask(), "")
-		h.prov.sess.events = []provider.Event{{ID: "1", Kind: provider.EventError, Text: "model exploded", Usage: usage}}
+		h.prov.sess.events = []agentapi.Event{{ID: "1", Kind: agentapi.EventError, Text: "model exploded", Usage: usage}}
 
 		err := orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{Cursor: r.EventCursor})
 		require.ErrorContains(t, err, "provider error")
@@ -1209,7 +1168,7 @@ func TestStreamLoop_ErrorUsageWriteFailureKeepsOutcome(t *testing.T) {
 		orch.store = &failUsageStore{Store: h.store}
 		r := streamingRun(t, h, issueTask(), "")
 		h.mc.setTaskStatus("cancelled")
-		h.prov.sess.events = []provider.Event{{ID: "1", Kind: provider.EventError, Text: "user", Cancelled: true, Usage: usage}}
+		h.prov.sess.events = []agentapi.Event{{ID: "1", Kind: agentapi.EventError, Text: "user", Cancelled: true, Usage: usage}}
 
 		err := orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{Cursor: r.EventCursor})
 		require.ErrorIs(t, err, errRunCancelled)
@@ -1218,34 +1177,4 @@ func TestStreamLoop_ErrorUsageWriteFailureKeepsOutcome(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, statusCancelled, got.Status)
 	})
-}
-
-// A turn_end without text, as an older agent server sends it, takes the
-// answer from session history; a failed history read keeps the empty text.
-func TestStreamLoop_EmptyTurnEndTextFallsBackToHistory(t *testing.T) {
-	h := newHarness(t, testConfig())
-	orch := h.orchestrator(newRecAX())
-	r := streamingRun(t, h, issueTask(), "")
-	h.prov.sess.events = []provider.Event{msg("1", "the answer"), turnEnd("2")}
-	h.prov.sess.history = []provider.Message{
-		{ID: "msg_u1", Role: "user", Text: "do the work"},
-		{ID: "msg_a1", Role: "assistant", Text: "the answer"},
-	}
-
-	turn := &turnState{Cursor: r.EventCursor}
-	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, turn))
-	require.Equal(t, "the answer", turn.FinalText)
-	got, err := h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.Equal(t, "the answer", got.FinalText)
-
-	r = streamingRun(t, h, claimTask("2"), "")
-	h.prov.sess.historyErr = errors.New("history unavailable")
-	turn = &turnState{Cursor: r.EventCursor}
-	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, turn))
-	require.Empty(t, turn.FinalText)
-	got, err = h.store.Run(context.Background(), r.ID)
-	require.NoError(t, err)
-	require.Equal(t, statusFinalizing, got.Status)
-	require.Empty(t, got.FinalText)
 }

@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -17,24 +16,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+)
+
+// The router TLS settings, as errors name them.
+const (
+	routerCAFile         = "router CA file"
+	routerClientCertFile = "router client cert file"
+	routerClientKeyFile  = "router client key file"
 )
 
 const (
-	routerCAFileEnv         = "ATENET_ROUTER_CA_FILE"
-	routerClientCertFileEnv = "ATENET_ROUTER_CLIENT_CERT_FILE"
-	routerClientKeyFileEnv  = "ATENET_ROUTER_CLIENT_KEY_FILE"
-	routerServerNameEnv     = "ATENET_ROUTER_SERVER_NAME"
-)
-
-const (
-	// DefaultRouterConnectPort is the atenet router's CONNECT-TLS listener port.
-	DefaultRouterConnectPort = 8444
-
-	// defaultAgentServerPort is the actor-side port the agent server listens
-	// on. atenet ingress only forwards to port 80, which the runner owns, so
-	// the agent server is reachable only through the CONNECT tunnel.
-	defaultAgentServerPort = 4096
-
 	// routerTargetHeader selects the tunnel's actor as <atespace>/<actor>.
 	routerTargetHeader = "ate-target-actor"
 
@@ -67,8 +60,9 @@ type RouterConfig struct {
 	// the CONNECT. Empty sends no Authorization header.
 	Password string
 
-	// Router TLS inputs. An empty field falls back to the matching
-	// ATENET_ROUTER_* environment variable.
+	// Router TLS inputs: extra roots, a client certificate (a kubelet
+	// podCertificate bundle when ClientKeyFile is empty), and the SNI name,
+	// by default the endpoint host.
 	CAFile         string
 	ClientCertFile string
 	ClientKeyFile  string
@@ -101,11 +95,9 @@ func newActorHTTPClient(d *tunnelDialer) *http.Client {
 	}
 }
 
-// tunnelDialer opens CONNECT tunnels through the router, one per dial.
 type tunnelDialer struct {
 	router   string
 	actor    string
-	port     int
 	target   string
 	password string
 	tlsCfg   *tls.Config
@@ -137,7 +129,6 @@ func newTunnelDialer(cfg RouterConfig) (*tunnelDialer, error) {
 	return &tunnelDialer{
 		router:   endpoint,
 		actor:    actor,
-		port:     defaultAgentServerPort,
 		target:   atespace + "/" + actor,
 		password: cfg.Password,
 		tlsCfg:   tlsCfg,
@@ -173,15 +164,16 @@ func (d *tunnelDialer) dial(ctx context.Context) (net.Conn, error) {
 	return tunnel, nil
 }
 
-// connect completes the TLS handshake and the CONNECT exchange on conn.
 func (d *tunnelDialer) connect(conn *tls.Conn) (net.Conn, error) {
 	if err := conn.Handshake(); err != nil {
 		return nil, fmt.Errorf("ax: router TLS handshake: %w", err)
 	}
 
 	// The router rejects an authority without a port and ignores its host,
-	// which carries the actor name only for readable logs.
-	authority := net.JoinHostPort(d.actor, strconv.Itoa(d.port))
+	// which carries the actor name only for readable logs. atenet ingress
+	// only forwards to port 80, which the runner owns, so the agent server
+	// is reachable only through the CONNECT tunnel.
+	authority := net.JoinHostPort(d.actor, strconv.Itoa(agentapi.Port))
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: authority},
@@ -239,39 +231,21 @@ func (t *routerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(r)
 }
 
-// routerTLSConfig builds the CONNECT-TLS client config from cfg, falling back
-// to the ATENET_ROUTER_* environment per field.
 func routerTLSConfig(endpointHost string, cfg RouterConfig) (*tls.Config, error) {
-	fieldOrEnv := func(field, env string) string {
-		return cmp.Or(strings.TrimSpace(field), strings.TrimSpace(os.Getenv(env)))
-	}
-	caFile := fieldOrEnv(cfg.CAFile, routerCAFileEnv)
-	certFile := fieldOrEnv(cfg.ClientCertFile, routerClientCertFileEnv)
-	keyFile := fieldOrEnv(cfg.ClientKeyFile, routerClientKeyFileEnv)
-	serverName := fieldOrEnv(cfg.ServerName, routerServerNameEnv)
-
+	certFile := strings.TrimSpace(cfg.ClientCertFile)
+	keyFile := strings.TrimSpace(cfg.ClientKeyFile)
 	if keyFile != "" && certFile == "" {
-		return nil, fmt.Errorf("ax: %s is set without %s", routerClientKeyFileEnv, routerClientCertFileEnv)
+		return nil, fmt.Errorf("ax: %s is set without %s", routerClientKeyFile, routerClientCertFile)
 	}
-
-	roots, err := x509.SystemCertPool()
-	if err != nil || roots == nil {
-		roots = x509.NewCertPool()
-	}
-	if caFile != "" {
-		pemBytes, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, fmt.Errorf("ax: read %s: %w", routerCAFileEnv, err)
-		}
-		if !roots.AppendCertsFromPEM(pemBytes) {
-			return nil, fmt.Errorf("ax: %s %q contains no valid certificates", routerCAFileEnv, caFile)
-		}
+	roots, err := certPool(cfg.CAFile, routerCAFile)
+	if err != nil {
+		return nil, err
 	}
 
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		RootCAs:    roots,
-		ServerName: cmp.Or(serverName, endpointHost),
+		ServerName: cmp.Or(strings.TrimSpace(cfg.ServerName), endpointHost),
 	}
 	if certFile != "" {
 		cert, err := loadRouterClientCert(certFile, keyFile)
@@ -289,22 +263,22 @@ func routerTLSConfig(endpointHost string, cfg RouterConfig) (*tls.Config, error)
 func loadRouterClientCert(certFile, keyFile string) (tls.Certificate, error) {
 	certPEM, err := os.ReadFile(certFile)
 	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("ax: read %s: %w", routerClientCertFileEnv, err)
+		return tls.Certificate{}, fmt.Errorf("ax: read %s: %w", routerClientCertFile, err)
 	}
 
 	var keyPEM []byte
 	if keyFile != "" {
 		keyPEM, err = os.ReadFile(keyFile)
 		if err != nil {
-			return tls.Certificate{}, fmt.Errorf("ax: read %s: %w", routerClientKeyFileEnv, err)
+			return tls.Certificate{}, fmt.Errorf("ax: read %s: %w", routerClientKeyFile, err)
 		}
 	} else {
 		certPEM, keyPEM = splitCredentialBundle(certPEM)
 		if len(certPEM) == 0 {
-			return tls.Certificate{}, fmt.Errorf("ax: %s %q contains no CERTIFICATE block", routerClientCertFileEnv, certFile)
+			return tls.Certificate{}, fmt.Errorf("ax: %s %q contains no CERTIFICATE block", routerClientCertFile, certFile)
 		}
 		if keyPEM == nil {
-			return tls.Certificate{}, fmt.Errorf("ax: %s %q contains no PRIVATE KEY block (or set %s)", routerClientCertFileEnv, certFile, routerClientKeyFileEnv)
+			return tls.Certificate{}, fmt.Errorf("ax: %s %q contains no PRIVATE KEY block (or set %s)", routerClientCertFile, certFile, routerClientKeyFile)
 		}
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)

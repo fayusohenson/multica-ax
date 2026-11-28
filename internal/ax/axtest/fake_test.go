@@ -40,7 +40,7 @@ func TestFakeTaskLifecycle(t *testing.T) {
 	requireReady(t, created, "False", v1alpha1.ReasonSuspended)
 
 	_, err = f.CreateTask(ctx, newTask("t1"))
-	require.ErrorIs(t, err, ax.ErrAlreadyExists)
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
 
 	got, err := f.GetTask(ctx, "ns", "t1")
 	require.NoError(t, err)
@@ -113,26 +113,6 @@ func TestFakeSuspendingSettle(t *testing.T) {
 	require.Equal(t, v1alpha1.TaskState_TASK_STATE_SUSPENDED, suspended.GetStatus().GetState())
 }
 
-func TestFakePoolExhausted(t *testing.T) {
-	ctx := context.Background()
-	f := New()
-	_, err := f.CreateTask(ctx, newTask("t1"))
-	require.NoError(t, err)
-
-	f.SetPoolExhausted(2)
-	for i := range 2 {
-		_, err = f.ResumeTask(ctx, "ns", "t1")
-		require.Error(t, err)
-		require.True(t, ax.IsTransient(err), "resume %d should be pool-exhausted", i)
-		require.False(t, errors.Is(err, ax.ErrNotFound))
-	}
-
-	resumed, err := f.ResumeTask(ctx, "ns", "t1")
-	require.NoError(t, err)
-	require.Equal(t, v1alpha1.TaskState_TASK_STATE_WORKING, resumed.GetStatus().GetState())
-	require.Equal(t, 3, f.CallsOf("ResumeTask"))
-}
-
 func TestFakeCrashTask(t *testing.T) {
 	ctx := context.Background()
 	f := New()
@@ -178,7 +158,7 @@ func TestFakeGateways(t *testing.T) {
 	require.Len(t, created.GetSpec().GetEgress(), 1)
 
 	_, err = f.CreateGateway(ctx, gw(1))
-	require.ErrorIs(t, err, ax.ErrAlreadyExists)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
 
 	got, err := f.GetGateway(ctx, "ns", "multica-default")
 	require.NoError(t, err)
@@ -250,5 +230,28 @@ func TestFakeConcurrentUse(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	require.Len(t, f.tasks, 8)
+	list, err := f.ListTasks(ctx, "ns", 0, "")
+	require.NoError(t, err)
+	require.Len(t, list.GetTasks(), 8)
+}
+
+func TestFakeListTasksPages(t *testing.T) {
+	ctx := context.Background()
+	f := New()
+	for _, name := range []string{"c", "a", "b"} {
+		_, err := f.CreateTask(ctx, newTask(name))
+		require.NoError(t, err)
+	}
+	var got []string
+	for token := ""; ; {
+		page, err := f.ListTasks(ctx, "ns", 2, token)
+		require.NoError(t, err)
+		for _, task := range page.GetTasks() {
+			got = append(got, task.GetMetadata().GetName())
+		}
+		if token = page.GetNextPageToken(); token == "" {
+			break
+		}
+	}
+	require.Equal(t, []string{"a", "b", "c"}, got)
 }

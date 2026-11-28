@@ -1,0 +1,39 @@
+# A class that runs every worker in one platform namespace, where the router
+# allowlist and network policies are keyed, while each MulticaAXBridge, its
+# profiles, Secrets and MulticaRuntimes stay in the bridge's namespace. The
+# egress credential Secrets live in a separate platform credential namespace,
+# which the credential provider's policy grants: it must differ from the
+# worker namespace, where the operator keeps copies of every bridge's token,
+# password and journal DSN. Both namespaces must exist. A worker is named
+# multica-ax-<bridge namespace>-<bridge>-<hash>; add each bridge's
+# status.workerSPIFFEID to the router's --ingress-allowed-spiffe-ids.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: multica-workers
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: multica-credentials
+---
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXBridgeClass
+metadata:
+  name: platform
+spec:
+  ax:
+    serverEndpoint: ax-server.ax-system:8080
+  atenet:
+    routerEndpoint: https://atenet-router.ate-system.svc:8444
+  tasks:
+    image: ghcr.io/fayusohenson/multica-ax-actor-task@sha256:0000000000000000000000000000000000000000000000000000000000000000
+  workerNamespace: multica-workers
+  credentialNamespace: multica-credentials
+  # Only bridges in namespaces with this label may use the class. Removing
+  # the label deletes their workers.
+  allowedBridgeNamespaces:
+    from: Selector
+    selector:
+      matchLabels:
+        multica-ax.dev/bridges: "true"

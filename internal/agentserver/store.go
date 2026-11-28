@@ -19,24 +19,22 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
 )
 
-// sessionMeta is the persisted part of a session.
 type sessionMeta struct {
 	agentapi.Session
 	// State is opaque harness state carried between turns.
-	State string `json:"state,omitempty"`
+	State  string             `json:"state,omitempty"`
+	Config agentapi.RunConfig `json:"config,omitzero"`
 	// TurnStart is how many events existed when the running turn began, so
 	// restart recovery can tell whether that turn already ended.
 	TurnStart int `json:"turn_start,omitempty"`
 }
 
-// session is one session's in-memory state, mirrored to dir.
 type session struct {
 	dir string
 
-	mu       sync.Mutex
-	meta     sessionMeta
-	events   []agentapi.Event
-	messages []agentapi.Message
+	mu     sync.Mutex
+	meta   sessionMeta
+	events []agentapi.Event
 	// changed is closed and replaced whenever events or busy change.
 	changed chan struct{}
 	cancel  func()
@@ -53,17 +51,16 @@ func newSessionID() string {
 
 func createSession(root string, meta sessionMeta) (*session, error) {
 	s := &session{dir: filepath.Join(root, meta.ID), meta: meta, changed: make(chan struct{})}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if err := os.MkdirAll(s.skillsDir(), 0o700); err != nil {
 		return nil, err
 	}
 	return s, s.saveMeta()
 }
 
-// loadSessions reads every session under root. A session that was busy when
-// the server stopped gets a terminal error event unless its turn had already
-// recorded one: the turn is gone, but it must still end exactly once. A
-// directory without session.json is a creation that crashed before it was
-// acknowledged, so it is skipped.
+// loadSessions ends a session that was busy when the server stopped: a turn
+// with an error event unless it had already recorded one, a workspace
+// preparation as failed. A directory without
+// session.json is a creation that crashed before it was acknowledged.
 func loadSessions(root string, logger *slog.Logger) (map[string]*session, error) {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -92,16 +89,19 @@ func loadSessions(root string, logger *slog.Logger) (map[string]*session, error)
 		if err := readJSONL(filepath.Join(s.dir, "events.jsonl"), &s.events); err != nil {
 			return nil, fmt.Errorf("load session %s events: %w", entry.Name(), err)
 		}
-		if err := readJSONL(filepath.Join(s.dir, "messages.jsonl"), &s.messages); err != nil {
-			return nil, fmt.Errorf("load session %s messages: %w", entry.Name(), err)
-		}
-		if s.meta.Busy {
+		if ws := s.meta.Workspace; s.meta.Busy && ws != nil && ws.State == agentapi.WorkspacePreparing {
 			s.meta.Busy = false
-			var err error
-			if !turnEnded(s.events[min(s.meta.TurnStart, len(s.events)):]) {
-				err = s.appendEvent(agentapi.Event{Kind: agentapi.EventError, Text: "the agent server restarted during the turn"})
+			s.meta.Workspace = &agentapi.Workspace{State: agentapi.WorkspaceFailed, Error: "the agent server restarted while preparing the workspace"}
+			if err := s.saveMeta(); err != nil {
+				return nil, fmt.Errorf("recover session %s: %w", s.meta.ID, err)
 			}
-			if err = errors.Join(err, s.saveMeta()); err != nil {
+		} else if s.meta.Busy {
+			end, err := s.recoverTurnEnd()
+			if err != nil {
+				return nil, fmt.Errorf("recover session %s: %w", s.meta.ID, err)
+			}
+			s.endTurn(&end)
+			if err := s.saveMeta(); err != nil {
 				return nil, fmt.Errorf("recover session %s: %w", s.meta.ID, err)
 			}
 		}
@@ -110,13 +110,29 @@ func loadSessions(root string, logger *slog.Logger) (map[string]*session, error)
 	return out, nil
 }
 
-// turnEnded reports whether a turn's events already contain its terminal one.
-func turnEnded(events []agentapi.Event) bool {
-	return slices.ContainsFunc(events, agentapi.Event.Terminal)
+// recoverTurnEnd returns the terminal event the interrupted turn logged, or
+// logs one when the server stopped before it.
+func (s *session) recoverTurnEnd() (agentapi.Event, error) {
+	turn := s.events[min(s.meta.TurnStart, len(s.events)):]
+	if i := slices.IndexFunc(turn, agentapi.Event.Terminal); i >= 0 {
+		return turn[i], nil
+	}
+	return s.appendEvent(agentapi.Event{Kind: agentapi.EventError, Text: "the agent server restarted during the turn"})
 }
 
-// readJSONL decodes one value per line into out. A torn final line from a
-// crash mid-write is dropped.
+// endTurn marks the running turn ended by end. s.mu must be held.
+func (s *session) endTurn(end *agentapi.Event) {
+	s.meta.Busy = false
+	if s.meta.Turn != nil {
+		// Raw stays in the event log: the session read is size-capped.
+		e := *end
+		e.Raw = nil
+		s.meta.Turn.Running = false
+		s.meta.Turn.End = &e
+	}
+}
+
+// readJSONL drops a torn final line from a crash mid-write.
 func readJSONL[T any](path string, out *[]T) error {
 	f, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -138,8 +154,8 @@ func readJSONL[T any](path string, out *[]T) error {
 	return scanner.Err()
 }
 
-// appendJSONL appends v as one line. A failed write is truncated away so the
-// next line does not land after a torn one, which readJSONL would stop at.
+// appendJSONL truncates a failed write away so the next line does not land
+// after a torn one, which readJSONL would stop at.
 func appendJSONL(path string, v any) error {
 	line, err := json.Marshal(v)
 	if err != nil {
@@ -173,35 +189,20 @@ func (s *session) saveMeta() error {
 	return os.Rename(tmp, filepath.Join(s.dir, "session.json"))
 }
 
-// appendEvent assigns e the next ID, persists it, then publishes it and wakes
-// waiters. s.mu must be held. Persisting first keeps IDs durable: a client
-// never sees an ID that a crash could make the server hand out again, so an
-// event that cannot be persisted is not published at all.
-func (s *session) appendEvent(e agentapi.Event) error {
+// appendEvent persists e before publishing it, so a client never sees an ID
+// that a crash could make the server hand out again. It returns e as
+// published. s.mu must be held.
+func (s *session) appendEvent(e agentapi.Event) (agentapi.Event, error) {
 	e.ID = strconv.Itoa(len(s.events) + 1)
 	if e.Time.IsZero() {
 		e.Time = time.Now().UTC()
 	}
 	if err := appendJSONL(filepath.Join(s.dir, "events.jsonl"), e); err != nil {
-		return err
+		return agentapi.Event{}, err
 	}
 	s.events = append(s.events, e)
 	s.notify()
-	return nil
-}
-
-func (s *session) appendMessage(role, text string) (agentapi.Message, error) {
-	m := agentapi.Message{
-		ID:   "msg_" + strconv.Itoa(len(s.messages)+1),
-		Role: role,
-		Text: text,
-		Time: time.Now().UTC(),
-	}
-	if err := appendJSONL(filepath.Join(s.dir, "messages.jsonl"), m); err != nil {
-		return m, err
-	}
-	s.messages = append(s.messages, m)
-	return m, nil
+	return e, nil
 }
 
 // notify wakes everyone waiting on s.changed. s.mu must be held.

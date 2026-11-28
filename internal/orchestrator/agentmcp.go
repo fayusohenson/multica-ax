@@ -7,21 +7,12 @@ import (
 	"maps"
 	"net/url"
 	"slices"
-	"strings"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
-	"github.com/fayusohenson/multica-ax/internal/kube"
+	"github.com/fayusohenson/multica-ax/internal/egress"
+	"github.com/fayusohenson/multica-ax/internal/gateway"
 )
-
-// mcpServer is the subset of an OpenCode MCP server entry the bridge reads
-// and writes.
-type mcpServer struct {
-	Type        string            `json:"type"`
-	Command     []string          `json:"command,omitempty"`
-	Environment map[string]string `json:"environment,omitempty"`
-	URL         string            `json:"url,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-}
 
 // agentMCPServers translates the claim's agent.mcp_config (OpenCode-native or
 // Claude-style entries) and filters it against the profile. It returns the
@@ -31,9 +22,9 @@ type mcpServer struct {
 // host is allowlisted (the egress gateway allows exactly those hosts), and a
 // local server only when the profile opts in. Inline headers and env are
 // stripped, since Multica merges the servers' credentials into them.
-func agentMCPServers(raw json.RawMessage, p config.Profile) (map[string]mcpServer, []string, error) {
+func agentMCPServers(raw json.RawMessage, p config.Profile, owners map[string]gateway.Source) (map[string]agentapi.MCPServer, []string, error) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return map[string]mcpServer{}, nil, nil
+		return map[string]agentapi.MCPServer{}, nil, nil
 	}
 	var payload struct {
 		MCPServers map[string]map[string]any  `json:"mcpServers"`
@@ -45,38 +36,43 @@ func agentMCPServers(raw json.RawMessage, p config.Profile) (map[string]mcpServe
 
 	allow := map[string]bool{}
 	for _, host := range p.MCPHosts {
-		allow[strings.ToLower(strings.TrimSpace(host))] = true
+		allow[egress.NormalizeHost(host)] = true
 	}
 
-	servers := map[string]mcpServer{}
+	servers := map[string]agentapi.MCPServer{}
 	var notices []string
 	drop := func(name, format string, args ...any) {
 		notices = append(notices, fmt.Sprintf("MCP server %q dropped: %s", name, fmt.Sprintf(format, args...)))
 	}
-	keep := func(name string, entry mcpServer) {
+	keep := func(name string, entry agentapi.MCPServer) {
 		if issue := validateMCPServer(entry); issue != "" {
 			drop(name, "%s", issue)
 			return
 		}
 		switch {
-		case entry.Type == "local" && !p.MCPLocal:
+		case entry.Type == agentapi.MCPLocal && !p.MCPLocal:
 			drop(name, "local (command) servers are disabled on this runtime profile")
-		case entry.Type == "remote" && !allow[mcpHost(entry.URL)]:
+		case entry.Type == agentapi.MCPRemote && !allow[mcpHost(entry.URL)]:
 			drop(name, "host %q is not allowlisted by the runtime profile", mcpHost(entry.URL))
 		default:
 			var stripped []string
-			servers[name], stripped = stripMCPSecrets(name, entry, p)
+			servers[name], stripped = stripMCPSecrets(name, entry, owners)
 			notices = append(notices, stripped...)
 		}
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(payload.MCP)) {
-		var entry mcpServer
+		// OpenCode's entry names the local server env "environment".
+		var entry struct {
+			agentapi.MCPServer
+			Environment map[string]string `json:"environment"`
+		}
 		if err := json.Unmarshal(payload.MCP[name], &entry); err != nil {
 			drop(name, "malformed entry (%v)", err)
 			continue
 		}
-		keep(name, entry)
+		entry.Env = entry.Environment
+		keep(name, entry.MCPServer)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(payload.MCPServers)) {
@@ -98,47 +94,38 @@ func agentMCPServers(raw json.RawMessage, p config.Profile) (map[string]mcpServe
 // stripMCPSecrets removes the entry's inline headers and env so no
 // agent-supplied credential enters the sandbox. Non-credential headers go too:
 // the bridge cannot tell them apart.
-func stripMCPSecrets(name string, entry mcpServer, p config.Profile) (mcpServer, []string) {
+func stripMCPSecrets(name string, entry agentapi.MCPServer, owners map[string]gateway.Source) (agentapi.MCPServer, []string) {
 	var notices []string
 	if len(entry.Headers) > 0 {
 		entry.Headers = nil
-		if host := mcpHost(entry.URL); !hasMCPCredential(host, p) {
+		if host := mcpHost(entry.URL); !gatewayAuthenticatesMCP(owners[host]) {
 			notices = append(notices, fmt.Sprintf("MCP server %q: its inline headers were removed (credentials never enter the sandbox); declare an MCP credential for host %q on the runtime profile", name, host))
 		}
 	}
-	if len(entry.Environment) > 0 {
-		entry.Environment = nil
+	if len(entry.Env) > 0 {
+		entry.Env = nil
 		notices = append(notices, fmt.Sprintf("MCP server %q: its env was removed (local server env is not passed on this runtime); the command still runs", name))
 	}
 	return entry, notices
 }
 
-// hasMCPCredential reports whether the gateway authenticates requests to host:
-// an mcp_auth credential, or the model provider's rule via mcp_share_model_host.
-func hasMCPCredential(host string, p config.Profile) bool {
-	if _, ok := p.MCPAuth[host]; ok {
-		return true
-	}
-	return p.MCPShareModelHost && host == p.ModelHost()
-}
-
-// translateClaudeMCPServer converts one Claude-style mcpServers entry into
-// OpenCode's shape (url -> remote, command -> local array, env renamed).
-func translateClaudeMCPServer(raw map[string]any) (mcpServer, error) {
-	var entry mcpServer
+// translateClaudeMCPServer converts one Claude-style mcpServers entry (url ->
+// remote, command -> local array).
+func translateClaudeMCPServer(raw map[string]any) (agentapi.MCPServer, error) {
+	var entry agentapi.MCPServer
 	switch {
 	case raw["url"] != nil:
 		text, ok := raw["url"].(string)
 		if !ok {
 			return entry, errors.New("url is not a string")
 		}
-		entry.Type = "remote"
+		entry.Type = agentapi.MCPRemote
 		entry.URL = text
 		if headers, ok := raw["headers"].(map[string]any); ok {
 			entry.Headers = stringMap(headers)
 		}
 	case raw["command"] != nil:
-		entry.Type = "local"
+		entry.Type = agentapi.MCPLocal
 		switch command := raw["command"].(type) {
 		case string:
 			entry.Command = []string{command}
@@ -157,7 +144,7 @@ func translateClaudeMCPServer(raw map[string]any) (mcpServer, error) {
 			return entry, errors.New("local server missing command")
 		}
 		if env, ok := raw["env"].(map[string]any); ok {
-			entry.Environment = stringMap(env)
+			entry.Env = stringMap(env)
 		}
 	default:
 		return entry, errors.New("entry has neither url nor command")
@@ -167,13 +154,13 @@ func translateClaudeMCPServer(raw map[string]any) (mcpServer, error) {
 
 // validateMCPServer checks an entry against OpenCode's MCP schema subset and
 // returns the problem, or "" when the entry is writable.
-func validateMCPServer(entry mcpServer) string {
+func validateMCPServer(entry agentapi.MCPServer) string {
 	switch entry.Type {
-	case "local":
+	case agentapi.MCPLocal:
 		if len(entry.Command) == 0 {
 			return "local server missing command"
 		}
-	case "remote":
+	case agentapi.MCPRemote:
 		u, err := url.Parse(entry.URL)
 		if err != nil || u.Scheme == "" || u.Host == "" {
 			return fmt.Sprintf("remote server has an unusable url %q", entry.URL)
@@ -187,36 +174,40 @@ func validateMCPServer(entry mcpServer) string {
 	return ""
 }
 
-// mcpHost returns the lowercase hostname of a remote MCP server URL.
 func mcpHost(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(u.Hostname())
+	return egress.NormalizeHost(u.Hostname())
 }
 
-// injectMCPPlaceholders makes every remote server on a host with an operator
-// credential (mcp_auth) send the placeholder auth header. The egress gateway
-// replaces it with the real credential, so the workspace never holds secret
-// material. Hosts shared with the model provider (mcp_share_model_host) are
-// skipped: OpenCode's provider config already authenticates there.
-func injectMCPPlaceholders(mcp map[string]mcpServer, p config.Profile) {
+// gatewayAuthenticatesMCP reports whether MCP traffic to a host owned by src
+// is authenticated by the gateway: an mcp_auth or agent credential, or a model
+// endpoint's rule under mcp_share_model_host.
+func gatewayAuthenticatesMCP(src gateway.Source) bool {
+	return src == gateway.SourceMCPAuth || src == gateway.SourceAgent || src == gateway.SourceEndpoint
+}
+
+// injectMCPPlaceholders makes every remote server on a gateway-authenticated
+// host send that rule's header with the placeholder. The egress gateway only
+// replaces headers the request carries, so without it the call goes out
+// unauthenticated; the workspace never holds secret material.
+func injectMCPPlaceholders(mcp map[string]agentapi.MCPServer, gw gateway.Derived) {
 	for name, entry := range mcp {
-		if entry.Type != "remote" {
+		if entry.Type != agentapi.MCPRemote {
 			continue
 		}
 		host := mcpHost(entry.URL)
-		cred, ok := p.MCPAuth[host]
-		if host == "" || !ok || (p.MCPShareModelHost && host == p.ModelHost()) {
+		if !gatewayAuthenticatesMCP(gw.Owners[host]) {
 			continue
 		}
-		header, prefix := cred.AuthHeader()
+		cred := gw.Credentials[host]
 		entry.Headers = maps.Clone(entry.Headers)
 		if entry.Headers == nil {
 			entry.Headers = map[string]string{}
 		}
-		entry.Headers[header] = prefix + kube.EgressHeaderPlaceholder
+		entry.Headers[cred.Header] = cred.Prefix + agentapi.CredentialPlaceholder
 		mcp[name] = entry
 	}
 }

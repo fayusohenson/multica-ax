@@ -92,3 +92,17 @@ func TestEnsureSecretRetriesConflict(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "v", v)
 }
+
+func TestGetSecretWithAnnotations(t *testing.T) {
+	ann := map[string]string{AllowedNamespacesAnnotation: "team-a"}
+	c := NewK8sCredentials(fake.NewClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "creds", Annotations: ann},
+		Data:       map[string][]byte{"api-key": []byte("v")},
+	}))
+	v, got, err := c.GetSecretWithAnnotations(context.Background(), "creds", "s", "api-key")
+	require.NoError(t, err)
+	require.Equal(t, "v", v)
+	require.Equal(t, ann, got)
+	_, _, err = c.GetSecretWithAnnotations(context.Background(), "creds", "missing", "api-key")
+	require.ErrorIs(t, err, ErrNotFound)
+}

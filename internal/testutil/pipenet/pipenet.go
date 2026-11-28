@@ -10,19 +10,19 @@ import (
 	"sync"
 )
 
-// Listener hands out in-memory connections to Accept.
+// Listener hands out net.Pipe connections, so writes block until the peer reads.
 type Listener struct {
 	conns chan net.Conn
 	once  sync.Once
 	done  chan struct{}
 }
 
-// Listen returns a new Listener.
+// Listen returns a Listener reachable only through its DialContext.
 func Listen() *Listener {
 	return &Listener{conns: make(chan net.Conn), done: make(chan struct{})}
 }
 
-// Accept implements net.Listener.
+// Accept waits for the next DialContext.
 func (l *Listener) Accept() (net.Conn, error) {
 	select {
 	case c := <-l.conns:
@@ -32,16 +32,16 @@ func (l *Listener) Accept() (net.Conn, error) {
 	}
 }
 
-// Close implements net.Listener.
+// Close makes pending and later Accept and DialContext calls fail with net.ErrClosed.
 func (l *Listener) Close() error {
 	l.once.Do(func() { close(l.done) })
 	return nil
 }
 
-// Addr implements net.Listener.
+// Addr is a placeholder; the listener has no network address.
 func (l *Listener) Addr() net.Addr { return addr{} }
 
-// DialContext connects to the listener.
+// DialContext connects to the listener; its signature matches net.Dialer's.
 func (l *Listener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
 	client, server := net.Pipe()
 	select {

@@ -15,13 +15,13 @@ import (
 
 	v1alpha1 "github.com/google/ax/pkg/apis/v1alpha1"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/agentserver/fixture"
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/orchestrator"
-	"github.com/fayusohenson/multica-ax/internal/provider"
-	"github.com/fayusohenson/multica-ax/internal/provider/agentclient"
 )
 
 // crashGate wraps the journal and ax client of a bridge that is about to
@@ -59,7 +59,7 @@ func (g *crashGate) SuspendTask(ctx context.Context, atespace, name string) (*v1
 // turnHold lets the first durable event (the assistant reply) through and
 // holds every later event until Release, so the run parks at cursor 1. After
 // Release it is a pass-through, so the recovery pass can use the same
-// provider.
+// agent.
 type turnHold struct {
 	release chan struct{}
 	once    sync.Once
@@ -69,25 +69,25 @@ func newTurnHold() *turnHold { return &turnHold{release: make(chan struct{})} }
 
 func (h *turnHold) Release() { h.once.Do(func() { close(h.release) }) }
 
-func (h *turnHold) wrap(p provider.Provider) provider.Provider {
-	return &holdProvider{Provider: p, hold: h}
+func (h *turnHold) wrap(p orchestrator.Agent) orchestrator.Agent {
+	return &holdAgent{Agent: p, hold: h}
 }
 
-type holdProvider struct {
-	provider.Provider
+type holdAgent struct {
+	orchestrator.Agent
 	hold *turnHold
 }
 
-func (p *holdProvider) Start(ctx context.Context, opts provider.SessionOpts) (provider.Session, error) {
-	sess, err := p.Provider.Start(ctx, opts)
+func (p *holdAgent) Start(ctx context.Context, opts agentapi.CreateSessionRequest) (orchestrator.Session, error) {
+	sess, err := p.Agent.Start(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	return &holdSession{Session: sess, hold: p.hold}, nil
 }
 
-func (p *holdProvider) Attach(ctx context.Context, sessionID string) (provider.Session, error) {
-	sess, err := p.Provider.Attach(ctx, sessionID)
+func (p *holdAgent) Attach(ctx context.Context, sessionID string) (orchestrator.Session, error) {
+	sess, err := p.Agent.Attach(ctx, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -95,16 +95,16 @@ func (p *holdProvider) Attach(ctx context.Context, sessionID string) (provider.S
 }
 
 type holdSession struct {
-	provider.Session
+	orchestrator.Session
 	hold *turnHold
 }
 
-func (s *holdSession) Events(ctx context.Context, sinceID string) (<-chan provider.Event, error) {
+func (s *holdSession) Events(ctx context.Context, sinceID string) (<-chan agentapi.Event, error) {
 	inner, err := s.Session.Events(ctx, sinceID)
 	if err != nil {
 		return nil, err
 	}
-	out := make(chan provider.Event)
+	out := make(chan agentapi.Event)
 	go func() {
 		defer close(out)
 		for ev := range inner {
@@ -137,8 +137,8 @@ func TestCrashRecoveryReportsAtMostOnce(t *testing.T) {
 
 	hold := newTurnHold()
 	defer hold.Release()
-	providerFor := func(profile, taskName string) (provider.Provider, error) {
-		p, err := rf.providerFor(profile, taskName)
+	agentFor := func(taskName string) (orchestrator.Agent, error) {
+		p, err := rf.agentFor(taskName)
 		if err != nil {
 			return nil, err
 		}
@@ -150,7 +150,7 @@ func TestCrashRecoveryReportsAtMostOnce(t *testing.T) {
 			Multica:     rf.multica,
 			AX:          client,
 			Credentials: kube.NewK8sCredentials(rf.cluster.client),
-			ProviderFor: providerFor,
+			AgentFor:    agentFor,
 			Cfg:         rf.cfg,
 		})
 	}
@@ -167,7 +167,7 @@ func TestCrashRecoveryReportsAtMostOnce(t *testing.T) {
 	// reply's transcript post succeeds.
 	deadline := time.Now().Add(60 * time.Second)
 	for {
-		run, err := rf.store.Run(runCtx, rf.task.RunID)
+		run, err := rf.store.Run(runCtx, rf.task.TaskID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("read run: %v", err)
 		}
@@ -195,7 +195,7 @@ func TestCrashRecoveryReportsAtMostOnce(t *testing.T) {
 		t.Fatal("HandleTask did not return after cancellation")
 	}
 
-	run, err := rf.store.Run(context.Background(), rf.task.RunID)
+	run, err := rf.store.Run(context.Background(), rf.task.TaskID)
 	if err != nil {
 		t.Fatalf("read run after crash: %v", err)
 	}
@@ -209,11 +209,15 @@ func TestCrashRecoveryReportsAtMostOnce(t *testing.T) {
 
 	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancelReconcile()
-	if err := newOrchestrator(rf.store, rf.ax).Reconcile(reconcileCtx); err != nil {
+	reconcile, err := newOrchestrator(rf.store, rf.ax).BeginReconcile(reconcileCtx)
+	if err == nil {
+		err = reconcile()
+	}
+	if err != nil {
 		t.Fatalf("Reconcile: %v (multica calls: %s)", err, m.summary())
 	}
 
-	run, err = rf.store.Run(reconcileCtx, rf.task.RunID)
+	run, err = rf.store.Run(reconcileCtx, rf.task.TaskID)
 	if err != nil {
 		t.Fatalf("read run after reconcile: %v", err)
 	}
@@ -248,7 +252,7 @@ func probeEventReplay(t *testing.T, rf *runFixture) {
 	if sessionID == "" {
 		t.Fatal("no provider session ID journaled")
 	}
-	prov := agentclient.New("fixture", rf.cluster.actorClient(t, rf.taskName, fixturePassword))
+	prov := orchestrator.AgentClient(agentclient.New(rf.cluster.actorClient(t, rf.taskName, fixturePassword)))
 	sess, err := prov.Attach(ctx, sessionID)
 	if err != nil {
 		t.Fatalf("attach for the replay probe: %v", err)
@@ -263,7 +267,7 @@ func probeEventReplay(t *testing.T, rf *runFixture) {
 		if !ok {
 			t.Fatalf("event stream ended without the committed reply: %v", ctx.Err())
 		}
-		if ev.ID != "1" || ev.Kind != provider.EventMessagePart || !strings.Contains(ev.Text, fixture.Reply) {
+		if ev.ID != "1" || ev.Kind != agentapi.EventMessagePart || !strings.Contains(ev.Text, fixture.Reply) {
 			t.Fatalf("first replayed event = %+v, want event 1 with the fixture reply", ev)
 		}
 	case <-ctx.Done():
@@ -296,7 +300,7 @@ func TestAgentServerExitRecovers(t *testing.T) {
 			if err := rf.multica.StartTask(rf.ctx, &first); err != nil {
 				t.Fatalf("StartTask: %v", err)
 			}
-			var client ax.Client = rf.ax
+			client := rf.ax
 			want := "SUSPENDED"
 			if tc.leftWorking {
 				client, want = keepWorking{rf.ax}, "WORKING"
@@ -306,7 +310,7 @@ func TestAgentServerExitRecovers(t *testing.T) {
 				Multica:     rf.multica,
 				AX:          client,
 				Credentials: kube.NewK8sCredentials(rf.cluster.client),
-				ProviderFor: rf.providerFor,
+				AgentFor:    rf.agentFor,
 				Cfg:         rf.cfg,
 			})
 			if err := orch.HandleTask(rf.ctx, first); err == nil {
@@ -320,7 +324,7 @@ func TestAgentServerExitRecovers(t *testing.T) {
 			exitedSession := rf.run(t).ProviderSessionID
 
 			second := rf.task
-			second.RunID, second.TaskID = second.RunID+"-2", second.TaskID+"-2"
+			second.TaskID = second.TaskID + "-2"
 			second.PriorSessionID = exitedSession // as Multica hands back the pinned session
 			if err := rf.multica.StartTask(rf.ctx, &second); err != nil {
 				t.Fatalf("StartTask: %v", err)
@@ -328,7 +332,7 @@ func TestAgentServerExitRecovers(t *testing.T) {
 			if err := rf.orch.HandleTask(rf.ctx, second); err != nil {
 				t.Fatalf("second HandleTask: %v (multica calls: %s)", err, m.summary())
 			}
-			run, err := rf.store.Run(rf.ctx, second.RunID)
+			run, err := rf.store.Run(rf.ctx, second.TaskID)
 			if err != nil || run.Status != "done" {
 				t.Fatalf("second run status = %q (err %v), want done (multica calls: %s)", run.Status, err, m.summary())
 			}

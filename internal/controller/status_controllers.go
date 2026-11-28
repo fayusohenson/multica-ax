@@ -1,15 +1,19 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
 
+	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -31,7 +35,6 @@ func setCondition(conditions *[]metav1.Condition, generation int64, conditionTyp
 	})
 }
 
-// updateStatus writes obj's status unless it equals observed.
 func updateStatus(ctx context.Context, c client.Client, obj client.Object, observed, current any) error {
 	if apiequality.Semantic.DeepEqual(observed, current) {
 		return nil
@@ -42,8 +45,6 @@ func updateStatus(ctx context.Context, c client.Client, obj client.Object, obser
 	return nil
 }
 
-// conditionFrom maps a validation result onto a condition status, reason
-// and message.
 func conditionFrom(err error, okReason, okMessage string) (metav1.ConditionStatus, string, string) {
 	if cerr, ok := errors.AsType[*conditionError](err); ok {
 		return metav1.ConditionFalse, cerr.Reason, cerr.Message
@@ -54,29 +55,25 @@ func conditionFrom(err error, okReason, okMessage string) (metav1.ConditionStatu
 	return metav1.ConditionTrue, okReason, okMessage
 }
 
-// mapNamespace maps an event to the agent credentials names returns, given
-// the credentials in the event's namespace.
-func mapNamespace(c client.Reader, names func(client.Object, []multicavaxv1alpha1.MulticaAXAgentCredentials) []string) handler.EventHandler {
+func mapNamespace(c client.Reader) handler.EventHandler {
 	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 		var list multicavaxv1alpha1.MulticaAXAgentCredentialsList
 		if err := c.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "list MulticaAXAgentCredentials for watch mapping")
 			return nil
 		}
-		var requests []reconcile.Request
-		for _, name := range names(obj, list.Items) {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: obj.GetNamespace(), Name: name}})
-		}
-		return requests
+		return requestsOf(list.Items)
 	})
 }
 
-// MulticaAXBridgeClassReconciler reports whether a class renders a config
-// the worker's loader accepts.
+// MulticaAXBridgeClassReconciler reports whether a class renders a config the
+// worker's loader accepts.
 type MulticaAXBridgeClassReconciler struct {
 	client.Client
 	BridgeImage      string
 	DefaultTaskImage string
+	// WatchNamespace is the manager's --watch-namespace; empty watches all.
+	WatchNamespace string
 }
 
 // Reconcile sets the class's Accepted condition.
@@ -86,9 +83,8 @@ func (r *MulticaAXBridgeClassReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	observed := class.Status.DeepCopy()
-	status, reason, msg := conditionFrom(
-		validateClass(&class, imageDefaults{Bridge: r.BridgeImage, Task: r.DefaultTaskImage}),
-		multicavaxv1alpha1.ReasonAccepted, "the class renders a valid worker config")
+	err := validateClass(&class, imageDefaults{Bridge: r.BridgeImage, Task: r.DefaultTaskImage}, r.WatchNamespace)
+	status, reason, msg := conditionFrom(err, multicavaxv1alpha1.ReasonAccepted, "the class renders a valid worker config")
 	setCondition(&class.Status.Conditions, class.Generation, multicavaxv1alpha1.ConditionAccepted, status, reason, msg)
 	class.Status.ObservedGeneration = class.Generation
 	return ctrl.Result{}, updateStatus(ctx, r.Client, &class, *observed, class.Status)
@@ -102,59 +98,167 @@ func (r *MulticaAXBridgeClassReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		Complete(r)
 }
 
-// MulticaAXProfileReconciler reports whether a profile is valid on its own
-// and which bridges list it.
-type MulticaAXProfileReconciler struct {
-	client.Client
+// bridgeServing returns br's credential namespace, or a *conditionError when
+// it may not run a worker.
+func bridgeServing(ctx context.Context, c client.Reader, br *multicavaxv1alpha1.MulticaAXBridge, watchNamespace string) (string, error) {
+	if br.DeletionTimestamp != nil {
+		return "", conditionErrorf(multicavaxv1alpha1.ReasonBridgeUnavailable, "MulticaAXBridge %q is being deleted", br.Name)
+	}
+	class, err := bridgeClass(ctx, c, br)
+	var adm admission
+	if err == nil {
+		adm, err = admitBridge(ctx, c, class, br, watchNamespace)
+	}
+	if cerr, ok := errors.AsType[*conditionError](err); ok {
+		return "", conditionErrorf(cerr.Reason, "MulticaAXBridge %s: %s", br.Name, cerr.Message)
+	}
+	return adm.CredentialNamespace, err
 }
 
-// Reconcile sets the profile's Ready condition and status.bridges.
+// MulticaAXProfileReconciler reports whether a profile's bridge accepts it.
+type MulticaAXProfileReconciler struct {
+	client.Client
+	// APIReader reads credential Secrets uncached.
+	APIReader client.Reader
+	// WatchNamespace is the manager's --watch-namespace; empty watches all.
+	WatchNamespace string
+}
+
+// Reconcile sets the profile's status. Referenced Secrets are not watched but
+// resynced at secretResync.
 func (r *MulticaAXProfileReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var p multicavaxv1alpha1.MulticaAXProfile
 	if err := r.Get(ctx, req.NamespacedName, &p); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	observed := p.Status.DeepCopy()
+	p.Status.Bridge = p.Spec.BridgeRef.Name
+	p.Status.Runtimes = nil
 
-	var bridges multicavaxv1alpha1.MulticaAXBridgeList
-	if err := r.List(ctx, &bridges, client.InNamespace(p.Namespace)); err != nil {
-		return ctrl.Result{}, fmt.Errorf("list MulticaAXBridges: %w", err)
-	}
-	var users []string
-	for i := range bridges.Items {
-		if listsProfile(&bridges.Items[i], p.Name) {
-			users = append(users, bridges.Items[i].Name)
+	var res ctrl.Result
+	var br multicavaxv1alpha1.MulticaAXBridge
+	err := r.Get(ctx, client.ObjectKey{Namespace: p.Namespace, Name: p.Spec.BridgeRef.Name}, &br)
+	switch {
+	case apierrors.IsNotFound(err):
+		err = conditionErrorf(multicavaxv1alpha1.ReasonBridgeUnavailable,
+			"spec.bridgeRef: MulticaAXBridge %q not found in namespace %q", p.Spec.BridgeRef.Name, p.Namespace)
+	case err != nil:
+		return ctrl.Result{}, fmt.Errorf("get MulticaAXBridge %q: %w", p.Spec.BridgeRef.Name, err)
+	default:
+		var credNS string
+		credNS, err = bridgeServing(ctx, r.Client, &br, r.WatchNamespace)
+		if err != nil && !isConditionError(err) {
+			return ctrl.Result{}, err
+		}
+		if err == nil && credNS != br.Namespace {
+			res.RequeueAfter = secretResync
+		}
+		if err == nil {
+			if _, err = acceptProfile(ctx, r.Client, r.APIReader, &p, credNS); err != nil && !isConditionError(err) {
+				return ctrl.Result{}, err
+			}
+		}
+		for _, rt := range br.Status.Runtimes {
+			if rt.Profile == p.Name {
+				p.Status.Runtimes = append(p.Status.Runtimes, multicavaxv1alpha1.ProfileRuntime{Harness: rt.Harness, RuntimeID: rt.RuntimeID, Provider: rt.Provider})
+			}
 		}
 	}
-	slices.Sort(users)
-	p.Status.Bridges = users
-
-	msg := "valid; not listed by any MulticaAXBridge"
-	if len(users) > 0 {
-		msg = fmt.Sprintf("valid; listed by %d MulticaAXBridge(s)", len(users))
-	}
-	status, reason, msg := conditionFrom(validateProfile(&p), multicavaxv1alpha1.ReasonReady, msg)
-	setCondition(&p.Status.Conditions, p.Generation, multicavaxv1alpha1.ConditionReady, status, reason, msg)
+	msg := fmt.Sprintf("accepted by MulticaAXBridge %s; %d runtime(s) registered", br.Name, len(p.Status.Runtimes))
+	status, reason, msg := conditionFrom(err, multicavaxv1alpha1.ReasonAccepted, msg)
+	setCondition(&p.Status.Conditions, p.Generation, multicavaxv1alpha1.ConditionAccepted, status, reason, msg)
 	p.Status.ObservedGeneration = p.Generation
-	return ctrl.Result{}, updateStatus(ctx, r.Client, &p, *observed, p.Status)
+	return res, updateStatus(ctx, r.Client, &p, *observed, p.Status)
 }
 
-// SetupWithManager registers the controller. A bridge change enqueues the
-// profiles it lists. Update events map both the old and the new object, so a
-// profile that stops being listed is enqueued too.
+// SetupWithManager requires IndexFields on the manager.
 func (r *MulticaAXProfileReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&multicavaxv1alpha1.MulticaAXProfile{}).
-		Watches(&multicavaxv1alpha1.MulticaAXBridge{}, handler.EnqueueRequestsFromMapFunc(profilesOfBridge)).
+		Watches(&multicavaxv1alpha1.MulticaAXBridge{}, r.profilesBy(profileBridgeIndex)).
+		Watches(&multicavaxv1alpha1.MulticaAXModelEndpoint{}, r.profilesBy(profileEndpointIndex)).
+		Watches(&multicavaxv1alpha1.MulticaAXBridgeClass{}, handler.EnqueueRequestsFromMapFunc(r.profilesOfClass)).
+		WatchesMetadata(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.profilesInNamespace), builder.WithPredicates(namespacePredicate)).
 		Named("multicaaxprofile").
 		Complete(r)
 }
 
-func profilesOfBridge(_ context.Context, obj client.Object) []reconcile.Request {
-	br := obj.(*multicavaxv1alpha1.MulticaAXBridge)
-	requests := make([]reconcile.Request, 0, len(br.Spec.Profiles))
-	for _, p := range br.Spec.Profiles {
-		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: br.Namespace, Name: p.Name}})
+func (r *MulticaAXProfileReconciler) profilesInNamespace(ctx context.Context, ns client.Object) []reconcile.Request {
+	var list multicavaxv1alpha1.MulticaAXProfileList
+	if err := r.List(ctx, &list, client.InNamespace(ns.GetName())); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "list MulticaAXProfiles for watch mapping")
+		return nil
+	}
+	return requestsOf(list.Items)
+}
+
+func (r *MulticaAXProfileReconciler) profilesOfClass(ctx context.Context, class client.Object) []reconcile.Request {
+	var requests []reconcile.Request
+	for _, br := range listBridges(ctx, r.Client, "", class.GetName()) {
+		profiles, err := listProfiles(ctx, r.Client, br.Namespace, profileBridgeIndex, br.Name)
+		if err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "list MulticaAXProfiles for watch mapping")
+			return nil
+		}
+		requests = append(requests, requestsOf(profiles)...)
+	}
+	return requests
+}
+
+func (r *MulticaAXProfileReconciler) profilesBy(field string) handler.EventHandler {
+	return handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+		profiles, err := listProfiles(ctx, r.Client, obj.GetNamespace(), field, obj.GetName())
+		if err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "list MulticaAXProfiles for watch mapping")
+			return nil
+		}
+		return requestsOf(profiles)
+	})
+}
+
+// MulticaAXModelEndpointReconciler reports whether an endpoint is valid and
+// which profiles reference it.
+type MulticaAXModelEndpointReconciler struct {
+	client.Client
+}
+
+// Reconcile sets the Accepted condition and status.profiles.
+func (r *MulticaAXModelEndpointReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var e multicavaxv1alpha1.MulticaAXModelEndpoint
+	if err := r.Get(ctx, req.NamespacedName, &e); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	observed := e.Status.DeepCopy()
+	profiles, err := listProfiles(ctx, r.Client, e.Namespace, profileEndpointIndex, e.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	e.Status.Profiles = nil
+	for _, p := range profiles {
+		e.Status.Profiles = append(e.Status.Profiles, p.Name)
+	}
+	msg := fmt.Sprintf("valid; referenced by %d MulticaAXProfile(s)", len(profiles))
+	status, reason, msg := conditionFrom(validateEndpoint(&e), multicavaxv1alpha1.ReasonAccepted, msg)
+	setCondition(&e.Status.Conditions, e.Generation, multicavaxv1alpha1.ConditionAccepted, status, reason, msg)
+	e.Status.ObservedGeneration = e.Generation
+	return ctrl.Result{}, updateStatus(ctx, r.Client, &e, *observed, e.Status)
+}
+
+// SetupWithManager maps old and new profiles, so an endpoint a profile stops
+// referencing is enqueued too.
+func (r *MulticaAXModelEndpointReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&multicavaxv1alpha1.MulticaAXModelEndpoint{}).
+		Watches(&multicavaxv1alpha1.MulticaAXProfile{}, handler.EnqueueRequestsFromMapFunc(endpointsOfProfile)).
+		Named("multicaaxmodelendpoint").
+		Complete(r)
+}
+
+func endpointsOfProfile(_ context.Context, obj client.Object) []reconcile.Request {
+	p := obj.(*multicavaxv1alpha1.MulticaAXProfile)
+	requests := make([]reconcile.Request, 0, len(p.Spec.ModelEndpoints))
+	for _, ref := range p.Spec.ModelEndpoints {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: p.Namespace, Name: ref.Name}})
 	}
 	return requests
 }
@@ -163,10 +267,13 @@ func profilesOfBridge(_ context.Context, obj client.Object) []reconcile.Request 
 // agent, their problems, and which bridges apply them.
 type MulticaAXAgentCredentialsReconciler struct {
 	client.Client
+	// APIReader reads credential Secrets uncached.
+	APIReader client.Reader
+	// WatchNamespace is the manager's --watch-namespace; empty watches all.
+	WatchNamespace string
 }
 
-// Reconcile sets the credentials' Ready condition, status.agentID and
-// status.bridges.
+// Reconcile sets the Ready condition, status.agentID and status.bridges.
 func (r *MulticaAXAgentCredentialsReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var cr multicavaxv1alpha1.MulticaAXAgentCredentials
 	if err := r.Get(ctx, req.NamespacedName, &cr); err != nil {
@@ -182,7 +289,7 @@ func (r *MulticaAXAgentCredentialsReconciler) Reconcile(ctx context.Context, req
 	if err := r.List(ctx, &all, client.InNamespace(cr.Namespace)); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list MulticaAXAgentCredentials: %w", err)
 	}
-	resolved, err := resolveCredentials(ctx, r.Client, sortedCredentials(all.Items))
+	resolved, err := resolveCredentials(ctx, r.Client, all.Items)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -194,17 +301,36 @@ func (r *MulticaAXAgentCredentialsReconciler) Reconcile(ctx context.Context, req
 	own := resolved[i]
 	cr.Status.AgentID = own.AgentID
 
-	var res ctrl.Result
+	// agentIDFrom and agentRef sources and Secrets are not watched.
+	res := ctrl.Result{RequeueAfter: secretResync}
 	err = own.Err
-	if err != nil {
-		res.RequeueAfter = registrationPoll
+	if cerr, ok := errors.AsType[*conditionError](err); ok {
+		res.RequeueAfter = requeueAfter(cerr.Reason)
 	} else if own.ConflictsWith != "" {
 		err = conditionErrorf(multicavaxv1alpha1.ReasonAgentConflict,
 			"the older agent credentials %q cover agent %q; these are left out", own.ConflictsWith, own.AgentID)
 	}
 	cr.Status.Bridges = nil
 	if err == nil {
-		for _, br := range bridges.Items {
+		for i := range bridges.Items {
+			br := &bridges.Items[i]
+			// A bridge that may not run a worker applies nothing; its own
+			// status says why.
+			credNS, nsErr := bridgeServing(ctx, r.Client, br, r.WatchNamespace)
+			switch {
+			case isConditionError(nsErr):
+				continue
+			case nsErr != nil:
+				return ctrl.Result{}, nsErr
+			}
+			allowed := secretsAllowed(ctx, r.APIReader, credNS, br.Namespace, credentialsSecrets(&cr, own.AgentID, credNS))
+			switch {
+			case isConditionError(allowed):
+				err = cmp.Or(err, allowed)
+				continue
+			case allowed != nil:
+				return ctrl.Result{}, allowed
+			}
 			cr.Status.Bridges = append(cr.Status.Bridges, br.Name)
 		}
 		slices.Sort(cr.Status.Bridges)
@@ -219,22 +345,43 @@ func (r *MulticaAXAgentCredentialsReconciler) Reconcile(ctx context.Context, req
 	return res, updateStatus(ctx, r.Client, &cr, *observed, cr.Status)
 }
 
-// SetupWithManager registers the controller. A change to any credentials can
-// change another's conflict, and a bridge change which bridges apply them, so
-// both enqueue every credentials object in the namespace. agentIDFrom and
-// agentRef sources are polled, not watched.
+// SetupWithManager enqueues every credentials object in the namespace on a
+// credentials or bridge change, since either can change another's conflict or
+// bridges.
 func (r *MulticaAXAgentCredentialsReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("multicaaxagentcredentials").
-		Watches(&multicavaxv1alpha1.MulticaAXAgentCredentials{}, mapNamespace(r.Client, allCredentials)).
-		Watches(&multicavaxv1alpha1.MulticaAXBridge{}, mapNamespace(r.Client, allCredentials)).
+		Watches(&multicavaxv1alpha1.MulticaAXAgentCredentials{}, mapNamespace(r.Client)).
+		Watches(&multicavaxv1alpha1.MulticaAXBridge{}, mapNamespace(r.Client)).
+		Watches(&multicavaxv1alpha1.MulticaAXBridgeClass{}, handler.EnqueueRequestsFromMapFunc(r.credentialsOfClass)).
 		Complete(r)
 }
 
-func allCredentials(_ client.Object, creds []multicavaxv1alpha1.MulticaAXAgentCredentials) []string {
-	names := make([]string, 0, len(creds))
-	for i := range creds {
-		names = append(names, creds[i].Name)
+func (r *MulticaAXAgentCredentialsReconciler) credentialsOfClass(ctx context.Context, class client.Object) []reconcile.Request {
+	var requests []reconcile.Request
+	seen := map[string]bool{}
+	for _, br := range listBridges(ctx, r.Client, "", class.GetName()) {
+		if seen[br.Namespace] {
+			continue
+		}
+		seen[br.Namespace] = true
+		var list multicavaxv1alpha1.MulticaAXAgentCredentialsList
+		if err := r.List(ctx, &list, client.InNamespace(br.Namespace)); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "list MulticaAXAgentCredentials for watch mapping")
+			return nil
+		}
+		requests = append(requests, requestsOf(list.Items)...)
 	}
-	return names
+	return requests
+}
+
+func requestsOf[T any, PT interface {
+	*T
+	client.Object
+}](items []T) []reconcile.Request {
+	requests := make([]reconcile.Request, 0, len(items))
+	for i := range items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(PT(&items[i]))})
+	}
+	return requests
 }

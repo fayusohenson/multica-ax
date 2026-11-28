@@ -4,25 +4,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/egress"
+	"github.com/fayusohenson/multica-ax/internal/identity"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 )
 
-// setupConfig has six credential refs: four optional git refs (alpha has two
-// hosts, beta and gamma one each) and two required model refs (alpha, beta).
+// setupConfig has four optional git refs and three required endpoint refs.
 func setupConfig() config.Config {
 	cfg := config.Config{
+		Endpoints: map[string]config.ModelEndpoint{
+			"anthropic": {Type: agentapi.EndpointAnthropic},
+			"openai":    {Type: agentapi.EndpointOpenAIResponses},
+			"router":    {Type: agentapi.EndpointOpenAIChat, BaseURL: "https://openrouter.ai/api/v1", Models: []config.EndpointModel{{ID: "m"}}},
+		},
 		Profiles: map[string]config.Profile{
-			"alpha": {Model: "model-a", ModelProvider: "anthropic", GitHosts: []string{"github.com", "api.github.com"}},
-			"beta":  {Model: "model-b", ModelProvider: "openai", GitHosts: []string{"github.com"}},
-			"gamma": {Model: "model-c", GitHosts: []string{"github.com"}},
+			"alpha": {DisplayName: "Alpha", ModelEndpoints: []string{"anthropic", "openai"}, GitHosts: []string{"github.com", "api.github.com"}},
+			"beta":  {DisplayName: "beta", ModelEndpoints: []string{"openai"}, GitHosts: []string{"github.com"}},
+			"gamma": {DisplayName: "gamma", ModelEndpoints: []string{"router"}, GitHosts: []string{"github.com"}},
 		},
 		Bindings: map[string]config.Binding{},
 	}
@@ -70,7 +79,7 @@ func (f *fakeCredentials) put(ns, name, key, value string) {
 	f.data[ns+"/"+name+"/"+key] = value
 }
 
-func (f *fakeCredentials) value(ref kube.CredentialRef) string {
+func (f *fakeCredentials) value(ref egress.SecretRef) string {
 	return f.data[ref.Namespace+"/"+ref.Secret+"/"+ref.Key]
 }
 
@@ -93,6 +102,11 @@ func (f *fakeCredentials) EnsureSecretIfKeyAbsent(_ context.Context, ns, name, k
 	f.writes++
 	f.put(ns, name, key, value)
 	return "", false, nil
+}
+
+func (f *fakeCredentials) GetSecretWithAnnotations(ctx context.Context, ns, name, key string) (string, map[string]string, error) {
+	v, err := f.GetSecret(ctx, ns, name, key)
+	return v, nil, err
 }
 
 func (f *fakeCredentials) GetSecret(_ context.Context, ns, name, key string) (string, error) {
@@ -131,24 +145,34 @@ func (f *fakePolicy) EnsureAllowed(_ context.Context, atespace, namespace string
 }
 
 type fakeMultica struct {
-	registered  []multicaclient.RegisterRequest
-	native      []multicaclient.NativeRuntime
-	readable    int
-	registerErr error
-	readableErr error
+	registerCalls int
+	registered    []identity.Host
+	readable      int
+	registerErr   error
+	readableErr   error
 }
 
-func (f *fakeMultica) RegisterNative(_ context.Context, req multicaclient.RegisterRequest, runtimes []multicaclient.NativeRuntime) ([]multicaclient.RegisteredRuntime, error) {
-	f.registered = append(f.registered, req)
+// registeredRuntimes is the registered client; setup only lists its runtimes.
+type registeredRuntimes struct {
+	multicaclient.Client
+	runtimes []multicaclient.RegisteredRuntime
+}
+
+func (r registeredRuntimes) Runtimes() []multicaclient.RegisteredRuntime { return r.runtimes }
+
+func (f *fakeMultica) Register(_ context.Context, profiles []identity.Host) (multicaclient.Client, error) {
+	f.registerCalls++
 	if f.registerErr != nil {
 		return nil, f.registerErr
 	}
-	f.native = append(f.native, runtimes...)
+	f.registered = append(f.registered, profiles...)
 	var out []multicaclient.RegisteredRuntime
-	for _, n := range runtimes {
-		out = append(out, multicaclient.RegisteredRuntime{ID: "rt-" + n.Profile, Profile: n.Profile, Provider: n.Provider})
+	for _, p := range profiles {
+		for _, n := range p.Runtimes {
+			out = append(out, multicaclient.RegisteredRuntime{ID: "rt-" + p.Profile + "-" + n.Provider, Profile: p.Profile, Harness: n.Harness, Provider: n.Provider})
+		}
 	}
-	return out, nil
+	return registeredRuntimes{runtimes: out}, nil
 }
 
 func (f *fakeMultica) WorkspaceReadable(context.Context) error {
@@ -167,52 +191,44 @@ func (f *fakeRestarter) RestartDeployment(_ context.Context, namespace, name str
 }
 
 type fixture struct {
-	deps     Deps
-	password string
-	ax       *fakeAX
-	creds    *fakeCredentials
-	policy   *fakePolicy
-	mc       *fakeMultica
+	deps    Deps
+	ax      *fakeAX
+	creds   *fakeCredentials
+	policy  *fakePolicy
+	mc      *fakeMultica
+	restart *fakeRestarter
 }
 
-func newFixture(password string) *fixture {
+func newFixture() *fixture {
 	f := &fixture{
-		password: password,
-		ax:       &fakeAX{},
-		creds:    newFakeCredentials(),
-		policy:   &fakePolicy{allowed: map[string][]string{}},
-		mc:       &fakeMultica{},
+		ax:      &fakeAX{},
+		creds:   newFakeCredentials(),
+		policy:  &fakePolicy{allowed: map[string][]string{}},
+		mc:      &fakeMultica{},
+		restart: &fakeRestarter{},
 	}
 	f.deps = Deps{
 		AX:          f.ax,
 		Credentials: f.creds,
 		Policy:      f.policy,
+		Deployments: f.restart,
 		Multica:     f.mc,
+		Logger:      slog.New(slog.DiscardHandler),
 	}
 	return f
 }
 
 // provisioned makes the fixture look like a completed provision.
 func (f *fixture) provisioned(cfg config.Config) *fixture {
-	for name, p := range cfg.Profiles {
-		for _, host := range p.GitHosts {
-			ref := kube.GitCredentialRef(cfg.Credentials.Namespace, name, host)
-			f.creds.put(ref.Namespace, ref.Secret, ref.Key, "real-value")
-		}
-		if p.ModelHost() != "" {
-			ref := kube.ModelCredentialRef(cfg.Credentials.Namespace, name)
-			f.creds.put(ref.Namespace, ref.Secret, ref.Key, "real-value")
-		}
+	for _, ref := range credentialRefs(cfg) {
+		f.creds.put(ref.Namespace, ref.Secret, ref.Key, "real-value")
 	}
 	f.policy.allowed[cfg.AX.Atespace] = []string{cfg.Credentials.Namespace}
 	return f
 }
 
-// provision runs Provision with the fixture's agent server password, which
-// config.Load takes from MULTICA_AGENT_SERVER_PASSWORD.
 func (f *fixture) provision(t *testing.T, cfg config.Config, dryRun bool) (Report, error) {
 	t.Helper()
-	cfg.AgentServerPassword = f.password
 	return Provision(context.Background(), f.deps, cfg, dryRun)
 }
 
@@ -229,26 +245,9 @@ func secretStatus(t *testing.T, report Report, secret string) SecretStatus {
 
 func warnings(r Report) string { return strings.Join(r.Warnings, "\n") }
 
-func TestProvisionRequiresCollaborators(t *testing.T) {
-	for _, tc := range []struct {
-		drop func(*Deps)
-		want string
-	}{
-		{func(d *Deps) { d.AX = nil }, "ax client is required"},
-		{func(d *Deps) { d.Credentials = nil }, "credentials are required"},
-		{func(d *Deps) { d.Policy = nil }, "namespace policy is required"},
-		{func(d *Deps) { d.Multica = nil }, "multica client is required"},
-	} {
-		f := newFixture("pw")
-		tc.drop(&f.deps)
-		_, err := f.provision(t, setupConfig(), true)
-		require.ErrorContains(t, err, tc.want)
-	}
-}
-
 func TestProvisionCreatesPlaceholdersPolicyAndRegisters(t *testing.T) {
 	cfg := setupConfig()
-	f := newFixture("pw")
+	f := newFixture()
 
 	report, err := f.provision(t, cfg, false)
 	require.NoError(t, err)
@@ -257,60 +256,59 @@ func TestProvisionCreatesPlaceholdersPolicyAndRegisters(t *testing.T) {
 	require.Equal(t, []string{"ate"}, f.ax.listed)
 	require.Equal(t, []int32{1}, f.ax.pageSize)
 
-	require.Len(t, report.Secrets, 6)
-	require.Equal(t, 2, f.creds.writes, "only the required model refs get placeholders")
+	require.Len(t, report.Secrets, 7)
+	require.Equal(t, 3, f.creds.writes, "only the required endpoint refs get placeholders")
 	var missing int
 	for _, s := range report.Secrets {
-		if s.Action == "missing" {
+		if s.Action == SecretMissing {
 			missing++
-			require.False(t, s.Present)
 			continue
 		}
-		require.Equal(t, SecretStatus{Namespace: s.Namespace, Name: s.Name, Key: s.Key, Present: true, Placeholder: true, Action: "created"}, s)
-		require.Equal(t, kube.PlaceholderSecretValue, f.creds.value(kube.CredentialRef{Namespace: s.Namespace, Secret: s.Name, Key: s.Key}))
+		require.Equal(t, SecretStatus{Namespace: s.Namespace, Name: s.Name, Key: s.Key, Placeholder: true, Action: SecretCreated}, s)
+		require.Equal(t, kube.PlaceholderSecretValue, f.creds.value(egress.SecretRef{Namespace: s.Namespace, Secret: s.Name, Key: s.Key}))
 	}
 	require.Equal(t, 4, missing, "optional git credentials are only reported")
 
-	require.Equal(t, NamespacePolicyStatus{Granted: true, Action: "granted-by-setup"}, report.NamespacePolicy)
+	require.Equal(t, PolicyGrantedBySetup, report.NamespacePolicy)
 	require.Equal(t, []string{"ate/creds"}, f.policy.ensured)
 
-	require.Equal(t, []multicaclient.RegisterRequest{{WorkspaceID: "ws-1", DeviceName: "Bridge"}}, f.mc.registered)
+	require.Equal(t, 1, f.mc.registerCalls)
 	require.Zero(t, f.mc.readable)
-	require.Len(t, report.Runtimes, 3)
+	require.Len(t, report.Runtimes, 6)
 	require.True(t, report.WorkspaceOK)
 	require.Contains(t, warnings(report), "placeholder")
-	require.Contains(t, warnings(report), "restart deployment")
+	require.Equal(t, []string{"ate-system/k8s-credential-provider"}, f.restart.restarted)
 }
 
 func TestProvisionAlreadyProvisioned(t *testing.T) {
 	cfg := setupConfig()
-	f := newFixture("pw").provisioned(cfg)
+	f := newFixture().provisioned(cfg)
 
 	report, err := f.provision(t, cfg, false)
 	require.NoError(t, err)
 	require.Zero(t, f.creds.writes)
-	require.Equal(t, NamespacePolicyStatus{Granted: true, Action: "granted"}, report.NamespacePolicy)
+	require.Equal(t, PolicyGranted, report.NamespacePolicy)
 	require.Empty(t, f.policy.ensured, "an existing grant is not rewritten")
 	require.Empty(t, report.Warnings)
-	require.Len(t, report.Runtimes, 3)
+	require.Len(t, report.Runtimes, 6)
 }
 
 func TestProvisionDryRunPerformsZeroWrites(t *testing.T) {
 	cfg := setupConfig()
-	f := newFixture("pw").provisioned(cfg)
+	f := newFixture().provisioned(cfg)
 
 	report, err := f.provision(t, cfg, true)
 	require.NoError(t, err)
 	require.Zero(t, f.creds.writes)
 	require.Empty(t, f.policy.ensured)
-	require.Empty(t, f.mc.registered, "a dry run never registers")
+	require.Zero(t, f.mc.registerCalls, "a dry run never registers")
 	require.Equal(t, 1, f.mc.readable)
 	require.Equal(t, []string{"ate"}, f.ax.listed)
 
 	for _, s := range report.Secrets {
-		require.Equal(t, "verified", s.Action)
+		require.Equal(t, SecretVerified, s.Action)
 	}
-	require.Equal(t, NamespacePolicyStatus{Granted: true, Action: "granted"}, report.NamespacePolicy)
+	require.Equal(t, PolicyGranted, report.NamespacePolicy)
 	require.True(t, report.AXOK)
 	require.True(t, report.WorkspaceOK)
 	require.Empty(t, report.Runtimes)
@@ -320,27 +318,22 @@ func TestProvisionDryRunPerformsZeroWrites(t *testing.T) {
 func TestProvisionRestartsCredentialProviderAfterGrant(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
-		restarter   *fakeRestarter
+		restartErr  error
 		wantWarning bool
 	}{
-		{"restarted", &fakeRestarter{}, false},
-		{"restart denied", &fakeRestarter{err: errors.New("forbidden")}, true},
-		{"no restarter", nil, true},
+		{"restarted", nil, false},
+		{"restart denied", errors.New("forbidden"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := setupConfig()
-			f := newFixture("pw").provisioned(cfg)
+			f := newFixture().provisioned(cfg)
 			f.policy.allowed = map[string][]string{} // force the grant path
-			if tc.restarter != nil {
-				f.deps.Deployments = tc.restarter
-			}
+			f.restart.err = tc.restartErr
 
 			report, err := f.provision(t, cfg, false)
 			require.NoError(t, err)
-			require.Equal(t, "granted-by-setup", report.NamespacePolicy.Action)
-			if tc.restarter != nil {
-				require.Equal(t, []string{"ate-system/k8s-credential-provider"}, tc.restarter.restarted)
-			}
+			require.Equal(t, PolicyGrantedBySetup, report.NamespacePolicy)
+			require.Equal(t, []string{"ate-system/k8s-credential-provider"}, f.restart.restarted)
 			if tc.wantWarning {
 				require.Contains(t, warnings(report), "restart deployment ate-system/k8s-credential-provider")
 			} else {
@@ -351,7 +344,6 @@ func TestProvisionRestartsCredentialProviderAfterGrant(t *testing.T) {
 }
 
 func TestProvisionHardFailures(t *testing.T) {
-	noPassword := func(f *fixture) { f.password = "" }
 	axDown := func(f *fixture) { f.ax.err = errors.New("connection refused") }
 	tests := []struct {
 		name    string
@@ -361,20 +353,18 @@ func TestProvisionHardFailures(t *testing.T) {
 	}{
 		{"ax probe", false, axDown, "ax ListTasks"},
 		{"ax probe dry run", true, axDown, "ax ListTasks"},
-		{"no server password", false, noPassword, "MULTICA_AGENT_SERVER_PASSWORD must be set"},
-		{"no server password dry run", true, noPassword, "MULTICA_AGENT_SERVER_PASSWORD must be set"},
 		{"placeholder write", false, func(f *fixture) { f.creds.err = errors.New("forbidden") }, "forbidden"},
 		{"policy grant", false, func(f *fixture) { f.policy.ensureErr = errors.New("conflict") }, "grant namespace policy"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture("pw")
+			f := newFixture()
 			tc.breakIt(f)
 
 			report, err := f.provision(t, setupConfig(), tc.dryRun)
 			require.ErrorContains(t, err, tc.want)
-			require.Len(t, report.Secrets, 6, "the report is populated even on failure")
-			require.Empty(t, f.mc.registered, "a runtime is never registered after a hard failure")
+			require.Len(t, report.Secrets, 7, "the report is populated even on failure")
+			require.Zero(t, f.mc.registerCalls, "a runtime is never registered after a hard failure")
 			require.Empty(t, report.Runtimes)
 			if !tc.dryRun {
 				require.Contains(t, warnings(report), "registration skipped")
@@ -385,7 +375,7 @@ func TestProvisionHardFailures(t *testing.T) {
 
 func TestProvisionRegisterFailure(t *testing.T) {
 	cfg := setupConfig()
-	f := newFixture("pw").provisioned(cfg)
+	f := newFixture().provisioned(cfg)
 	f.mc.registerErr = errors.New("unauthorized")
 
 	report, err := f.provision(t, cfg, false)
@@ -395,65 +385,65 @@ func TestProvisionRegisterFailure(t *testing.T) {
 }
 
 func TestCheckReportsEveryHardFailure(t *testing.T) {
-	f := newFixture("")
+	f := newFixture()
 	f.mc.readableErr = errors.New("workspace unreadable")
 
 	report, err := f.provision(t, setupConfig(), true)
-	for _, want := range []string{"MULTICA_AGENT_SERVER_PASSWORD", "secret", "namespace policy", "workspace unreadable"} {
+	for _, want := range []string{"secret", "namespace policy", "workspace unreadable"} {
 		require.ErrorContains(t, err, want)
 	}
 	require.ErrorIs(t, err, kube.ErrNotFound)
 	for _, s := range report.Secrets {
-		require.Equal(t, "missing", s.Action)
+		require.Equal(t, SecretMissing, s.Action)
+		require.LessOrEqual(t, strings.Count(err.Error(), fmt.Sprintf("secret %s/%s key %q", s.Namespace, s.Name, s.Key)), 1, "named at most once")
 	}
-	require.False(t, report.NamespacePolicy.Granted)
+	require.Equal(t, PolicyMissing, report.NamespacePolicy)
 	require.False(t, report.WorkspaceOK)
 	require.Zero(t, f.creds.writes)
 }
 
 func TestCheckPolicyWithoutGrant(t *testing.T) {
 	cfg := setupConfig()
-	f := newFixture("pw").provisioned(cfg)
+	f := newFixture().provisioned(cfg)
 	f.policy.allowed["ate"] = []string{"other"}
 
 	report, err := f.provision(t, cfg, true)
 	require.ErrorContains(t, err, `does not allow atespace "ate" to read namespace "creds"`)
-	require.Equal(t, "missing", report.NamespacePolicy.Action)
+	require.Equal(t, PolicyMissing, report.NamespacePolicy)
 }
 
 func TestCheckPlaceholderIsWarningOnly(t *testing.T) {
 	cfg := setupConfig()
-	f := newFixture("pw").provisioned(cfg)
-	ref := kube.GitCredentialRef("creds", "alpha", "github.com")
+	f := newFixture().provisioned(cfg)
+	ref := config.GitCredentialRef("creds", "alpha", "github.com")
 	f.creds.put(ref.Namespace, ref.Secret, ref.Key, kube.PlaceholderSecretValue)
 
 	report, err := f.provision(t, cfg, true)
 	require.NoError(t, err)
 	status := secretStatus(t, report, ref.Secret)
-	require.True(t, status.Present)
 	require.True(t, status.Placeholder)
-	require.Equal(t, "placeholder", status.Action)
+	require.Equal(t, SecretPlaceholder, status.Action)
 	require.Contains(t, warnings(report), "still holds the setup placeholder")
 }
 
 func TestProvisionLeavesExistingSecretUntouched(t *testing.T) {
-	f := newFixture("pw")
-	existing := kube.GitCredentialRef("creds", "alpha", "github.com")
+	f := newFixture()
+	existing := config.GitCredentialRef("creds", "alpha", "github.com")
 	f.creds.put(existing.Namespace, existing.Secret, existing.Key, "real-pat")
 
 	report, err := f.provision(t, setupConfig(), false)
 	require.NoError(t, err)
 	require.Equal(t, "real-pat", f.creds.value(existing))
-	require.Equal(t, "verified", secretStatus(t, report, existing.Secret).Action)
+	require.Equal(t, SecretVerified, secretStatus(t, report, existing.Secret).Action)
 }
 
 // A Secret that exists without the key: a dry run reports it missing, a
 // provision adds the key and keeps the Secret's other keys.
 func TestProvisionMissingSecretKey(t *testing.T) {
 	cfg := setupConfig()
-	ref := kube.ModelCredentialRef("creds", "alpha")
+	ref := config.EndpointCredentialRef("creds", "anthropic")
 	for _, dryRun := range []bool{true, false} {
-		f := newFixture("pw").provisioned(cfg)
+		f := newFixture().provisioned(cfg)
 		delete(f.creds.data, ref.Namespace+"/"+ref.Secret+"/"+ref.Key)
 		f.creds.put(ref.Namespace, ref.Secret, "other-key", "real-value")
 
@@ -462,29 +452,27 @@ func TestProvisionMissingSecretKey(t *testing.T) {
 		if dryRun {
 			require.ErrorIs(t, err, kube.ErrNotFound)
 			require.Zero(t, f.creds.writes)
-			require.False(t, status.Present)
-			require.Equal(t, "missing", status.Action)
+			require.Equal(t, SecretMissing, status.Action)
 			continue
 		}
 		require.NoError(t, err)
-		require.Equal(t, "created", status.Action)
+		require.Equal(t, SecretCreated, status.Action)
 		require.Equal(t, kube.PlaceholderSecretValue, f.creds.value(ref))
 		require.Equal(t, "real-value", f.creds.data[ref.Namespace+"/"+ref.Secret+"/other-key"])
 	}
 }
 
 func TestProvisionPlaceholderDoesNotClobberConcurrentCredential(t *testing.T) {
-	f := newFixture("pw")
-	ref := kube.ModelCredentialRef("creds", "alpha")
+	f := newFixture()
+	ref := config.EndpointCredentialRef("creds", "anthropic")
 	f.creds.raceWrite = func(ns, name, key string) { f.creds.put(ns, name, key, "real-pat") }
 
 	report, err := f.provision(t, setupConfig(), false)
 	require.NoError(t, err)
 	require.Equal(t, "real-pat", f.creds.value(ref))
 	status := secretStatus(t, report, ref.Secret)
-	require.True(t, status.Present)
 	require.False(t, status.Placeholder)
-	require.Equal(t, "verified", status.Action)
+	require.Equal(t, SecretVerified, status.Action)
 	require.NotContains(t, warnings(report), "placeholder secret "+ref.Secret)
 }
 
@@ -500,52 +488,75 @@ func TestProvisionAgentAndMCPCredentials(t *testing.T) {
 		"tools.example.com": {SecretName: "Operator/Secret", SecretKey: "pat"},
 	}
 	cfg.Profiles["gamma"] = p
-	f := newFixture("pw")
+	f := newFixture()
 
 	report, err := f.provision(t, cfg, false)
 	require.NoError(t, err)
-	for _, ref := range []kube.CredentialRef{
-		kube.AgentCredentialRef("creds", "agent-a", "api.example.com"),
-		kube.MCPCredentialRef("creds", "gamma", "mcp.example.com"),
-		{Namespace: "creds", Secret: kube.SanitizeSecretName("Operator/Secret"), Key: "pat"},
+	for _, ref := range []egress.SecretRef{
+		config.AgentCredentialRef("creds", "agent-a", "api.example.com"),
+		config.MCPCredentialRef("creds", "gamma", "mcp.example.com"),
+		{Namespace: "creds", Secret: config.SanitizeSecretName("Operator/Secret"), Key: "pat"},
 		{Namespace: "creds", Secret: "agent-other", Key: "key"},
 	} {
-		require.Equal(t, "created", secretStatus(t, report, ref.Secret).Action, ref.Secret)
+		require.Equal(t, SecretCreated, secretStatus(t, report, ref.Secret).Action, ref.Secret)
 		require.Equal(t, kube.PlaceholderSecretValue, f.creds.value(ref))
 	}
 }
 
-func TestCheckUnknownModelProviderIsHardError(t *testing.T) {
+// Every referenced endpoint needs its Secret, even one no harness may use:
+// the gateway carries its rule.
+func TestProvisionEndpointCredentials(t *testing.T) {
 	cfg := setupConfig()
-	p := cfg.Profiles["gamma"]
-	p.ModelProvider = "unknownvendor"
-	cfg.Profiles["gamma"] = p
-
-	_, err := newFixture("pw").provision(t, cfg, true)
-	require.ErrorContains(t, err, `profile "gamma": model provider "unknownvendor" has no known host`)
-}
-
-// Each profile registers its own runtime, and the report lists the command
-// binding an agent to each.
-func TestProvisionRegistersRuntimePerProfile(t *testing.T) {
-	cfg := setupConfig()
-	cfg.Profiles["delta"] = config.Profile{Model: "model-d", Harness: config.HarnessCodex, GitHosts: []string{}}
-	f := newFixture("pw")
+	e := cfg.Endpoints["router"]
+	e.Auth = config.EndpointAuth{SecretName: "shared-keys", SecretKey: "router"}
+	cfg.Endpoints["router"] = e
+	cfg.Endpoints["unused"] = config.ModelEndpoint{Type: agentapi.EndpointGoogle}
+	cfg.Endpoints["gemini"] = config.ModelEndpoint{Type: agentapi.EndpointGoogle}
+	alpha := cfg.Profiles["alpha"]
+	alpha.ModelEndpoints = append(slices.Clone(alpha.ModelEndpoints), "gemini")
+	alpha.Harnesses = []string{agentapi.HarnessClaudeCode}
+	cfg.Profiles["alpha"] = alpha
+	f := newFixture()
 
 	report, err := f.provision(t, cfg, false)
 	require.NoError(t, err)
+	var got []egress.SecretRef
+	for _, s := range report.Secrets {
+		if s.Action == SecretCreated {
+			got = append(got, egress.SecretRef{Namespace: s.Namespace, Secret: s.Name, Key: s.Key})
+		}
+	}
+	require.Equal(t, []egress.SecretRef{
+		config.EndpointCredentialRef("creds", "anthropic"),
+		config.EndpointCredentialRef("creds", "gemini"),
+		config.EndpointCredentialRef("creds", "openai"),
+		{Namespace: "creds", Secret: "shared-keys", Key: "router"},
+	}, got)
+}
+
+func TestProvisionRegistersRuntimePerHarness(t *testing.T) {
+	cfg := setupConfig()
+	f := newFixture()
+
+	report, err := f.provision(t, cfg, false)
+	require.NoError(t, err)
+	require.Len(t, f.mc.registered, 3)
+	require.Equal(t, "Alpha", f.mc.registered[0].DeviceName)
 	require.Equal(t, []multicaclient.RegisteredRuntime{
-		{ID: "rt-alpha", Profile: "alpha", Provider: "opencode"},
-		{ID: "rt-beta", Profile: "beta", Provider: "opencode"},
-		{ID: "rt-delta", Profile: "delta", Provider: "codex"},
-		{ID: "rt-gamma", Profile: "gamma", Provider: "opencode"},
+		{ID: "rt-alpha-claude", Profile: "alpha", Harness: agentapi.HarnessClaudeCode, Provider: "claude"},
+		{ID: "rt-alpha-codex", Profile: "alpha", Harness: agentapi.HarnessCodex, Provider: "codex"},
+		{ID: "rt-alpha-opencode", Profile: "alpha", Harness: agentapi.HarnessOpenCode, Provider: "opencode"},
+		{ID: "rt-beta-codex", Profile: "beta", Harness: agentapi.HarnessCodex, Provider: "codex"},
+		{ID: "rt-beta-opencode", Profile: "beta", Harness: agentapi.HarnessOpenCode, Provider: "opencode"},
+		{ID: "rt-gamma-opencode", Profile: "gamma", Harness: agentapi.HarnessOpenCode, Provider: "opencode"},
 	}, report.Runtimes)
-	require.Equal(t, "Codex (AX, delta)", f.mc.native[2].Name)
 	require.Equal(t, []string{
-		"bind agents in Multica to the runtime of their profile:",
-		"  profile alpha: multica agent update <agent-id> --runtime-id rt-alpha",
-		"  profile beta: multica agent update <agent-id> --runtime-id rt-beta",
-		"  profile delta: multica agent update <agent-id> --runtime-id rt-delta",
-		"  profile gamma: multica agent update <agent-id> --runtime-id rt-gamma",
+		"bind agents in Multica to the runtime of their profile and harness:",
+		"  profile alpha, Claude Code: multica agent update <agent-id> --runtime-id rt-alpha-claude",
+		"  profile alpha, Codex: multica agent update <agent-id> --runtime-id rt-alpha-codex",
+		"  profile alpha, OpenCode: multica agent update <agent-id> --runtime-id rt-alpha-opencode",
+		"  profile beta, Codex: multica agent update <agent-id> --runtime-id rt-beta-codex",
+		"  profile beta, OpenCode: multica agent update <agent-id> --runtime-id rt-beta-opencode",
+		"  profile gamma, OpenCode: multica agent update <agent-id> --runtime-id rt-gamma-opencode",
 	}, report.AgentUpdateLines)
 }

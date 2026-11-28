@@ -19,15 +19,15 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/agentserver/fixture"
-	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/identity"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/fayusohenson/multica-ax/internal/orchestrator"
-	"github.com/fayusohenson/multica-ax/internal/provider"
-	"github.com/fayusohenson/multica-ax/internal/provider/agentclient"
 )
 
 // The TestRealMultica* tests run the bridge against the Multica server that
@@ -177,11 +177,11 @@ func (m *multicaAPI) registerBridge(t *testing.T, c *cluster, profiles map[strin
 	cfg.Multica.WorkspaceID = m.workspaceID
 	// Its own daemon IDs, so tests sharing the workspace get their own runtimes.
 	cfg.Multica.BridgeName = "it-" + randomSuffix(t)[:8]
+	cfg.Endpoints = testEndpoints()
 	cfg.Profiles = profiles
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	mc := multicaclient.New(cfg, nil)
-	registered, err := multicaclient.RegisterRuntimes(ctx, mc, cfg)
+	mc, err := multicaclient.New(multicaclient.Settings{ServerURL: cfg.Multica.ServerURL, Token: cfg.Multica.Token, WorkspaceID: cfg.Multica.WorkspaceID}, nil).Register(ctx, cfg.Hosts())
 	if err != nil {
 		t.Fatalf("register runtimes: %v", err)
 	}
@@ -190,7 +190,7 @@ func (m *multicaAPI) registerBridge(t *testing.T, c *cluster, profiles map[strin
 		defer cancel()
 		_ = mc.Deregister(ctx)
 	})
-	return cfg, mc, registered
+	return cfg, mc, mc.Runtimes()
 }
 
 type taskMessage struct {
@@ -199,36 +199,35 @@ type taskMessage struct {
 }
 
 func claudeCodeProfile() config.Profile {
-	return config.Profile{Harness: config.HarnessClaudeCode, Model: "anthropic/claude-sonnet-4-5", ModelProvider: "anthropic"}
+	return config.Profile{ModelEndpoints: []string{"anthropic"}, Harnesses: []string{agentapi.HarnessClaudeCode, agentapi.HarnessOpenCode}}
 }
 
 // TestRealMulticaRegistration checks that the bridge registers one cloud
-// runtime per profile, typed as the harness's provider, and online.
+// runtime per profile harness, named and typed after the harness, and online.
 func TestRealMulticaRegistration(t *testing.T) {
 	c := newCluster(t)
 	api := realMultica(t, c)
 	profiles := map[string]config.Profile{"oc": fixtureProfile(), "cc": claudeCodeProfile()}
 	_, _, registered := api.registerBridge(t, c, profiles)
-	if len(registered) != len(profiles) {
-		t.Fatalf("registered %d runtimes, want %d", len(registered), len(profiles))
+	if want := 3; len(registered) != want {
+		t.Fatalf("registered %d runtimes, want %d", len(registered), want)
 	}
 
-	wantProvider := map[string]string{"oc": "opencode", "cc": "claude"}
 	listed := api.runtimes(t)
 	for _, r := range registered {
 		got, ok := listed[r.ID]
 		if !ok {
-			t.Fatalf("runtime %s (profile %s) is not in GET /api/runtimes", r.ID, r.Profile)
+			t.Fatalf("runtime %s (profile %s, %s) is not in GET /api/runtimes", r.ID, r.Profile, r.Harness)
 		}
 		want := multicaRuntime{
 			ID:          r.ID,
-			Name:        profiles[r.Profile].NativeRuntimeName(r.Profile),
-			Provider:    wantProvider[r.Profile],
+			Name:        config.HarnessLabel(r.Harness),
+			Provider:    config.HarnessProvider(r.Harness),
 			RuntimeMode: "cloud",
 			Status:      "online",
 		}
 		if got != want {
-			t.Fatalf("profile %s runtime = %+v, want %+v", r.Profile, got, want)
+			t.Fatalf("profile %s %s runtime = %+v, want %+v", r.Profile, r.Harness, got, want)
 		}
 	}
 }
@@ -270,7 +269,7 @@ func TestRealMulticaIssueRun(t *testing.T) {
 		t.Fatalf("open journal: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	// Providers are built on run goroutines, where t.Setenv must not run.
+	// Providers are built on run goroutines, where t.Fatalf must not run.
 	c.ensureRouterCertificate(t)
 	axClient := c.axClient(ctx, t)
 	orch := orchestrator.New(orchestrator.Deps{
@@ -278,8 +277,8 @@ func TestRealMulticaIssueRun(t *testing.T) {
 		Multica:     mc,
 		AX:          axClient,
 		Credentials: kube.NewK8sCredentials(c.client),
-		ProviderFor: func(profile, taskName string) (provider.Provider, error) {
-			return agentclient.New(profile, c.actorClient(t, taskName, fixturePassword)), nil
+		AgentFor: func(taskName string) (orchestrator.Agent, error) {
+			return orchestrator.AgentClient(agentclient.New(c.actorClient(t, taskName, fixturePassword))), nil
 		},
 		Cfg: cfg,
 	})
@@ -297,7 +296,8 @@ func TestRealMulticaIssueRun(t *testing.T) {
 	}, &issue)
 	// Named the way the orchestrator names it, so a failed run cannot leave the
 	// task holding the only worker for later tests.
-	taskName, err := ax.TaskName(ax.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName), "issue", agent.ID+"-"+issue.ID)
+	taskName, _, err := orchestrator.TaskNameFor(identity.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName), agentapi.HarnessOpenCode,
+		multicaclient.Task{Kind: multicaclient.KindIssue, AgentID: agent.ID, IssueID: issue.ID})
 	if err != nil {
 		t.Fatalf("task name: %v", err)
 	}
@@ -312,13 +312,12 @@ func TestRealMulticaIssueRun(t *testing.T) {
 	var loops sync.WaitGroup
 	loops.Go(func() { orch.HeartbeatLoop(loopCtx) })
 	loops.Go(func() {
-		_ = mc.ClaimLoop(loopCtx, func(ctx context.Context, task multicaclient.Task) error {
+		_ = mc.ClaimLoop(loopCtx, func(ctx context.Context, task multicaclient.Task) {
 			err := orch.HandleTask(ctx, task)
 			select {
 			case done <- handled{task, err}:
 			default:
 			}
-			return err
 		})
 	})
 	// Registered after registerBridge's cleanup, so the loops stop before it
@@ -337,7 +336,7 @@ func TestRealMulticaIssueRun(t *testing.T) {
 	if got.task.IssueID != issue.ID || got.task.AgentID != agent.ID {
 		t.Fatalf("claimed task for issue %s agent %s, want issue %s agent %s", got.task.IssueID, got.task.AgentID, issue.ID, agent.ID)
 	}
-	run, err := store.Run(ctx, got.task.RunID)
+	run, err := store.Run(ctx, got.task.TaskID)
 	if err != nil {
 		t.Fatalf("read run: %v", err)
 	}

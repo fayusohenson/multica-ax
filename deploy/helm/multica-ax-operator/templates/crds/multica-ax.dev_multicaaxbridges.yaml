@@ -36,14 +36,18 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
+    - jsonPath: .status.workerSPIFFEID
+      name: SPIFFE ID
+      priority: 1
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
         description: |-
           MulticaAXBridge connects one Multica workspace to AX: the operator renders
           a single worker Deployment for it from its MulticaAXBridgeClass, the
-          MulticaAXProfiles it lists and the MulticaAXAgentCredentials in its
-          namespace.
+          MulticaAXProfiles whose spec.bridgeRef names it, their
+          MulticaAXModelEndpoints and the MulticaAXAgentCredentials in its namespace.
         properties:
           apiVersion:
             description: |-
@@ -131,14 +135,6 @@ spec:
                     required:
                     - name
                     type: object
-                  visibility:
-                    description: |-
-                      Visibility is set on each MulticaRuntime the operator declares. Unset
-                      leaves it to Multica.
-                    enum:
-                    - Private
-                    - Public
-                    type: string
                 required:
                 - tokenRef
                 type: object
@@ -149,28 +145,6 @@ spec:
                 format: int32
                 minimum: 1
                 type: integer
-              profiles:
-                description: |-
-                  Profiles are the MulticaAXProfiles in this namespace the bridge
-                  serves, one Multica runtime each.
-                items:
-                  description: |-
-                    LocalObjectReference names an object of the kind the referencing field
-                    documents, in the referencing resource's namespace.
-                  properties:
-                    name:
-                      description: Name of the object.
-                      maxLength: 253
-                      minLength: 1
-                      type: string
-                  required:
-                  - name
-                  type: object
-                minItems: 1
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
               runtimeIDsConfigMap:
                 description: |-
                   RuntimeIDsConfigMap publishes status.runtimes in a ConfigMap, so other
@@ -242,15 +216,6 @@ spec:
                     required:
                     - name
                     type: object
-                  visibility:
-                    default: Workspace
-                    description: |-
-                      Visibility is who may bind agents to the runtimes: any workspace
-                      member (Workspace) or only the token's account (Private).
-                    enum:
-                    - Workspace
-                    - Private
-                    type: string
                   workspaceID:
                     description: |-
                       WorkspaceID is the Multica workspace this bridge serves
@@ -267,10 +232,18 @@ spec:
                 - serverURL
                 - tokenSecretRef
                 type: object
+              visibility:
+                default: Workspace
+                description: |-
+                  Visibility is who may bind agents to the runtimes: any workspace
+                  member (Workspace) or only the token's account (Private).
+                enum:
+                - Workspace
+                - Private
+                type: string
             required:
             - agentServerPasswordSecretRef
             - bridgeClassName
-            - profiles
             type: object
             x-kubernetes-validations:
             - message: exactly one of standalone and managed must be set
@@ -282,8 +255,8 @@ spec:
               conditions:
                 description: |-
                   Conditions holds the Ready condition. Ready is True once the worker
-                  Deployment is available and every profile's runtime is registered
-                  (standalone: with the declared visibility).
+                  Deployment is available and every Accepted profile's runtimes are
+                  registered (standalone: with the declared visibility).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -342,6 +315,28 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              credentialNamespace:
+                description: |-
+                  CredentialNamespace is where the worker's credential Role and
+                  RoleBinding were last created, so they are deleted from there when the
+                  bridge is deleted or the class's credentialNamespace changes.
+                type: string
+              journalClaim:
+                description: |-
+                  JournalClaim is the SQLite journal's PersistentVolumeClaim. It survives
+                  revocation and is deleted with the bridge, when the worker moves or
+                  when the class switches to Postgres.
+                properties:
+                  name:
+                    description: Name of the object.
+                    type: string
+                  namespace:
+                    description: Namespace of the object.
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
               observedGeneration:
                 description: ObservedGeneration is the metadata.generation the status
                   reflects.
@@ -349,10 +344,17 @@ spec:
                 type: integer
               runtimes:
                 description: Runtimes are the registered runtimes, one per profile
-                  once known.
+                  and harness.
                 items:
                   description: BridgeRuntime is a Multica runtime the bridge registered.
                   properties:
+                    harness:
+                      description: Harness is the runtime's harness.
+                      enum:
+                      - OpenCode
+                      - ClaudeCode
+                      - Codex
+                      type: string
                     profile:
                       description: Profile is the MulticaAXProfile the runtime serves.
                       type: string
@@ -363,6 +365,7 @@ spec:
                       description: RuntimeID is the Multica runtime ID.
                       type: string
                   required:
+                  - harness
                   - profile
                   - provider
                   - runtimeID
@@ -372,20 +375,25 @@ spec:
                 - runtimeID
                 x-kubernetes-list-type: map
               workerDeployment:
-                description: WorkerDeployment points at the worker Deployment this
-                  controller owns.
+                description: |-
+                  WorkerDeployment points at the worker Deployment, in the class's
+                  workerNamespace or the bridge's.
                 properties:
                   name:
-                    default: ""
-                    description: |-
-                      Name of the referent.
-                      This field is effectively required, but due to backwards compatibility is
-                      allowed to be empty. Instances of this type with an empty value here are
-                      almost certainly wrong.
-                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    description: Name of the object.
                     type: string
+                  namespace:
+                    description: Namespace of the object.
+                    type: string
+                required:
+                - name
+                - namespace
                 type: object
-                x-kubernetes-map-type: atomic
+              workerSPIFFEID:
+                description: |-
+                  WorkerSPIFFEID is the worker ServiceAccount's SPIFFE ID, for the
+                  router's --ingress-allowed-spiffe-ids.
+                type: string
               workspaceID:
                 description: |-
                   WorkspaceID is the workspace the bridge serves, from

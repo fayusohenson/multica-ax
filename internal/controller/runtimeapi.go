@@ -20,16 +20,15 @@ type RegisteredRuntime struct {
 	Visibility string `json:"visibility"`
 }
 
-// RuntimeAPI is the part of the Multica REST API the controller uses to find
-// and configure the runtimes its worker registered.
+// RuntimeAPI is the part of the Multica REST API the controller uses.
 type RuntimeAPI interface {
-	// OwnRuntimes lists the token owner's runtimes in a workspace.
+	// OwnRuntimes lists the token owner's runtimes.
 	OwnRuntimes(ctx context.Context, workspaceID string) ([]RegisteredRuntime, error)
-	// SetVisibility sets a runtime's visibility ("private" or "public").
+	// SetVisibility takes "private" or "public".
 	SetVisibility(ctx context.Context, workspaceID, runtimeID, visibility string) error
 }
 
-// NewRuntimeAPI returns a RuntimeAPI authenticated with a Multica user token.
+// NewRuntimeAPI authenticates with a Multica user token.
 func NewRuntimeAPI(serverURL, token string) RuntimeAPI {
 	return &httpRuntimeAPI{
 		base:  strings.TrimRight(serverURL, "/"),
@@ -53,8 +52,7 @@ func (a *httpRuntimeAPI) SetVisibility(ctx context.Context, workspaceID, runtime
 		map[string]string{"visibility": visibility}, nil)
 }
 
-// do sends one request. Errors never include response bodies, which may
-// carry credentials.
+// do never includes response bodies in errors, as they may carry credentials.
 func (a *httpRuntimeAPI) do(ctx context.Context, method, path, workspaceID string, body, out any) error {
 	var r io.Reader
 	if body != nil {

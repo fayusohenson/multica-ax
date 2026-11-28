@@ -7,17 +7,20 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
-// usageConfig is testConfig with a ModelProvider for bare model ids.
+// usageConfig's anthropic endpoint is the vendor of bare model ids.
 func usageConfig() config.Config {
 	cfg := testConfig()
+	cfg.Endpoints = map[string]config.ModelEndpoint{"anthropic": {Type: agentapi.EndpointAnthropic, Models: []config.EndpointModel{{ID: "claude-sonnet-4-5"}}}}
 	p := cfg.Profiles["default"]
-	p.ModelProvider = "Anthropic"
+	p.ModelEndpoints, p.DefaultModel = []string{"anthropic"}, "anthropic/claude-sonnet-4-5"
+	p.Harnesses = []string{agentapi.HarnessOpenCode}
 	cfg.Profiles["default"] = p
 	return cfg
 }
@@ -32,11 +35,11 @@ func TestStreamLoop_CapturesTurnEndUsage(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	r := streamingRun(t, h, issueTask(), "")
-	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5}}
+	usage := []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5}}
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "done"),
-		{ID: "2", Kind: provider.EventTurnEnd, Usage: usage},
+		{ID: "2", Kind: agentapi.EventTurnEnd, Usage: usage},
 	}
 	turn := &turnState{Cursor: r.EventCursor}
 
@@ -58,9 +61,9 @@ func TestStreamLoop_ReplayedTurnEndCountsUsageOnce(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
-	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5}}
-	end := provider.Event{ID: "2", Kind: provider.EventTurnEnd, Text: "done", Usage: usage}
-	h.prov.sess.eventScripts = [][]provider.Event{{msg("1", "done"), end}, {msg("1", "done"), end, turnEnd("3")}}
+	usage := []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5}}
+	end := agentapi.Event{ID: "2", Kind: agentapi.EventTurnEnd, Text: "done", Usage: usage}
+	h.prov.sess.eventScripts = [][]agentapi.Event{{msg("1", "done"), end}, {msg("1", "done"), end, turnEnd("3")}}
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{Cursor: r.EventCursor}))
 
 	// The crash left the run finalizing; a replay from the journaled cursor
@@ -74,7 +77,7 @@ func TestStreamLoop_ReplayedTurnEndCountsUsageOnce(t *testing.T) {
 	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{Cursor: r.EventCursor}))
 	require.Equal(t, usage, r.Usage)
 
-	require.NoError(t, orch.finalize(context.Background(), &r, task, h.prov.sess, &turnState{FinalText: r.FinalText}))
+	require.NoError(t, orch.finalize(context.Background(), &r, task, h.prov.sess, &turnState{FinalText: r.FinalText}, true))
 	reports := h.mc.usageSnapshot()
 	require.Len(t, reports, 1)
 	require.Equal(t, []multicaclient.UsageEntry{
@@ -82,13 +85,37 @@ func TestStreamLoop_ReplayedTurnEndCountsUsageOnce(t *testing.T) {
 	}, reports[0].entries)
 }
 
+// A turn_end at or below the journaled cursor, e.g. delivered to a stale
+// in-memory run, commits the turn but never counts its usage again.
+func TestStreamLoop_TurnEndAtJournaledCursorCountsUsageOnce(t *testing.T) {
+	h := newHarness(t, usageConfig())
+	orch := h.orchestrator(newRecAX())
+	task := issueTask()
+	r := streamingRun(t, h, task, "")
+	usage := []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 5}}
+	updateRun(t, h, r.ID, func(rr *journal.Run) error {
+		rr.EventCursor = "2"
+		rr.Usage = usage
+		return nil
+	})
+	h.prov.sess.events = []agentapi.Event{{ID: "2", Kind: agentapi.EventTurnEnd, Text: "done", Usage: usage}}
+
+	require.NoError(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{Cursor: r.EventCursor}))
+
+	got, err := h.store.Run(context.Background(), r.ID)
+	require.NoError(t, err)
+	require.Equal(t, statusFinalizing, got.Status)
+	require.Equal(t, "done", got.FinalText)
+	require.Equal(t, usage, got.Usage)
+}
+
 // A replayed error event at or below the journaled cursor adds no usage.
 func TestStreamLoop_ReplayedErrorCountsUsageOnce(t *testing.T) {
 	h := newHarness(t, usageConfig())
 	orch := h.orchestrator(newRecAX())
 	r := streamingRun(t, h, issueTask(), "")
-	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7}}
-	h.prov.sess.events = []provider.Event{{ID: "2", Kind: provider.EventError, Text: "model exploded", Usage: usage}}
+	usage := []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7}}
+	h.prov.sess.events = []agentapi.Event{{ID: "2", Kind: agentapi.EventError, Text: "model exploded", Usage: usage}}
 
 	require.Error(t, orch.streamLoop(context.Background(), &r, h.prov.sess, &turnState{Cursor: r.EventCursor}))
 	got, err := h.store.Run(context.Background(), r.ID)
@@ -105,15 +132,15 @@ func TestHandleTask_ErrorEventReportsUsage(t *testing.T) {
 	h := newHarness(t, usageConfig())
 	orch := h.orchestrator(newRecAX())
 	task := repoless(issueTask())
-	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7, CacheReadTokens: 3}}
+	usage := []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7, CacheReadTokens: 3}}
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "working"),
-		{ID: "2", Kind: provider.EventError, Text: "model exploded", Usage: usage},
+		{ID: "2", Kind: agentapi.EventError, Text: "model exploded", Usage: usage},
 	}
 
 	require.ErrorContains(t, orch.HandleTask(context.Background(), task), "model exploded")
-	got, err := h.store.Run(context.Background(), task.RunID)
+	got, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, got.Status)
 	require.Equal(t, usage, got.Usage)
@@ -132,11 +159,11 @@ func TestStreamLoop_CancelledTurnReportsUsage(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	r := streamingRun(t, h, issueTask(), "")
 	h.mc.setTaskStatus("cancelled")
-	usage := []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2}}
+	usage := []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2}}
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "working"),
-		{ID: "2", Kind: provider.EventError, Text: "user", Cancelled: true, Usage: usage},
+		{ID: "2", Kind: agentapi.EventError, Text: "user", Cancelled: true, Usage: usage},
 	}
 	turn := &turnState{Cursor: r.EventCursor}
 
@@ -158,20 +185,20 @@ func TestFinalize_ReportsMappedUsage(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
 	r := streamingRun(t, h, task, "")
-	r.Usage = []provider.Usage{
-		{Model: "OpenAI/gpt-5", InputTokens: 1, OutputTokens: 2, CostUSDTicks: 9},
+	r.Usage = []agentapi.Usage{
+		{Model: "OpenAI/gpt-5", InputTokens: 1, OutputTokens: 2},
 		{Model: "claude-sonnet-4-5", InputTokens: 10, CacheWriteTokens: 4},
 		{Model: "claude-sonnet-4-5", OutputTokens: 6, CacheReadTokens: 2},
 		{Model: "idle-model"},
 	}
 	turn := &turnState{FinalText: "done"}
 
-	require.NoError(t, orch.finalize(context.Background(), &r, task, h.prov.sess, turn))
+	require.NoError(t, orch.finalize(context.Background(), &r, task, h.prov.sess, turn, true))
 
 	reports := h.mc.usageSnapshot()
 	require.Len(t, reports, 1)
 	require.Equal(t, []multicaclient.UsageEntry{
-		{Provider: "openai", Model: "gpt-5", InputTokens: 1, OutputTokens: 2, CostUSDTicks: 9},
+		{Provider: "openai", Model: "gpt-5", InputTokens: 1, OutputTokens: 2},
 		{Provider: "anthropic", Model: "claude-sonnet-4-5", InputTokens: 10, OutputTokens: 6, CacheReadTokens: 2, CacheWriteTokens: 4},
 	}, reports[0].entries)
 	require.Len(t, h.mc.completions, 1)
@@ -183,15 +210,15 @@ func TestFinalize_UsageReportFailureDoesNotFailRun(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := repoless(issueTask())
 
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "done"),
-		{ID: "2", Kind: provider.EventTurnEnd, Usage: []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 1}}},
+		{ID: "2", Kind: agentapi.EventTurnEnd, Usage: []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 1}}},
 	}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 	require.Len(t, h.mc.usageSnapshot(), 1)
 	require.Len(t, h.mc.completions, 1)
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
 }
@@ -201,30 +228,47 @@ func TestFinalize_NoUsageMakesNoCall(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := repoless(issueTask())
 
-	h.prov.sess.events = []provider.Event{msg("1", "done"), turnEnd("2")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "done"), turnEnd("2")}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 	require.Empty(t, h.mc.usageSnapshot())
 	require.Len(t, h.mc.completions, 1)
 }
 
-func TestUsageEntries_EmptyModelFallsBackToProfile(t *testing.T) {
-	usage := []provider.Usage{{InputTokens: 3}}
+func TestUsageEntries_EmptyModelFallsBackToRunModel(t *testing.T) {
+	usage := []agentapi.Usage{{InputTokens: 3}}
 	require.Equal(t, []multicaclient.UsageEntry{{Provider: "openai", Model: "gpt-5", InputTokens: 3}},
-		usageEntries(usage, config.Profile{Model: "OpenAI/gpt-5"}))
-	require.Equal(t, []multicaclient.UsageEntry{{Provider: "anthropic", Model: "claude-x", InputTokens: 3}},
-		usageEntries(usage, config.Profile{Model: "claude-x", ModelProvider: "Anthropic"}))
-	require.Empty(t, usageEntries(usage, config.Profile{ModelProvider: "anthropic"}), "no model at all is skipped")
+		usageEntries(usage, "openai", "gpt-5", "openai"))
+	require.Empty(t, usageEntries(usage, "claude", "", "anthropic"), "no model at all is skipped")
 }
 
-func TestUsageEntries_StripsVariantAndMapsFamily(t *testing.T) {
-	usage := []provider.Usage{{InputTokens: 3}}
-	require.Equal(t, []multicaclient.UsageEntry{{Provider: "anthropic", Model: "claude-x", InputTokens: 3}},
-		usageEntries(usage, config.Profile{Model: "anthropic/claude-x#high"}))
-	require.Equal(t, []multicaclient.UsageEntry{{Provider: "anthropic", Model: "claude-x", InputTokens: 3}},
-		usageEntries(usage, config.Profile{Model: "claude-x#high", ModelProvider: "anthropic-vertex"}))
-	require.Equal(t, []multicaclient.UsageEntry{{Provider: "llm.example.com", Model: "qwen-3", InputTokens: 3}},
-		usageEntries(usage, config.Profile{Model: "qwen-3", ModelProvider: "LLM.Example.com"}), "a gateway profile reports its hostname")
+func TestUsageEntries_Attribution(t *testing.T) {
+	entry := func(model, endpoint, runModel, vendor string) multicaclient.UsageEntry {
+		out := usageEntries([]agentapi.Usage{{Model: model, InputTokens: 3}}, endpoint, runModel, vendor)
+		require.Len(t, out, 1)
+		out[0].InputTokens = 0
+		return out[0]
+	}
+	claude := func(model string) multicaclient.UsageEntry { return entry(model, "claude", "claude-x", "anthropic") }
+	gateway := func(model string) multicaclient.UsageEntry {
+		return entry(model, "gateway", "qwen-3", "LLM.Example.com")
+	}
+	require.Equal(t, multicaclient.UsageEntry{Provider: "anthropic", Model: "claude-x"}, claude("claude-x"), "Claude Code reports a bare id")
+	require.Equal(t, multicaclient.UsageEntry{Provider: "anthropic", Model: "claude-y"}, claude("claude/claude-y#high"), "OpenCode prefixes the endpoint")
+	require.Equal(t, multicaclient.UsageEntry{Provider: "llm.example.com", Model: "qwen-3"}, gateway("gateway/qwen-3"), "a gateway reports its hostname")
+	require.Equal(t, multicaclient.UsageEntry{Provider: "meta", Model: "llama-4"}, gateway("gateway/meta/llama-4"), "a vendor-prefixed id names its vendor")
+	require.Equal(t, multicaclient.UsageEntry{Provider: "meta", Model: "llama-4"}, gateway("meta/llama-4"))
+}
+
+func TestEndpointVendor(t *testing.T) {
+	for want, ep := range map[string]config.ModelEndpoint{
+		"anthropic":       {Type: agentapi.EndpointAnthropic, BaseURL: "https://claude-gw.example.com"},
+		"openai":          {Type: agentapi.EndpointOpenAIResponses},
+		"llm.example.com": {Type: agentapi.EndpointOpenAIChat, BaseURL: "https://LLM.Example.com/v1"},
+		"google":          {Type: agentapi.EndpointGoogle},
+	} {
+		require.Equal(t, want, endpointVendor(ep))
+	}
 }
 
 // A remote termination reports the run's journaled usage once.
@@ -235,11 +279,11 @@ func TestReconcile_RemoteTerminationReportsUsage(t *testing.T) {
 	task := repoless(issueTask())
 	leftoverRun(t, h, sub, task, func(rr *journal.Run) {
 		rr.Status = statusStreaming
-		rr.Usage = []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2}}
+		rr.Usage = []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2}}
 	})
 	h.mc.setTaskStatus("cancelled")
 
-	require.NoError(t, orch.Reconcile(context.Background()))
+	require.NoError(t, reconcileAll(context.Background(), orch))
 
 	reports := h.mc.usageSnapshot()
 	require.Len(t, reports, 1)
@@ -259,22 +303,20 @@ func TestFinalizeThenRestartReportsUsageOnce(t *testing.T) {
 	r := leftoverRun(t, h, sub, task, func(rr *journal.Run) {
 		rr.Status = statusFinalizing
 		rr.FinalText = "done"
-		rr.Usage = []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2}}
-		rr.Payload = sanitizedPayload(t, task)
+		rr.Usage = []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 4, OutputTokens: 2}}
 	})
-	require.NoError(t, orch.finalize(context.Background(), &r, task, h.prov.sess, &turnState{FinalText: "done"}))
+	require.NoError(t, orch.finalize(context.Background(), &r, task, h.prov.sess, &turnState{FinalText: "done"}, true))
 	// The done mark is lost, so the restart completes the run again.
 	updateRun(t, h, r.ID, func(rr *journal.Run) error {
 		rr.Status = statusFinalizing
 		return nil
 	})
 
-	require.NoError(t, orch.Reconcile(context.Background()))
+	require.NoError(t, reconcileAll(context.Background(), orch))
 
 	require.Len(t, h.mc.completionSnapshot(), 2)
 	reports := h.mc.usageSnapshot()
 	require.Len(t, reports, 1)
-	require.False(t, reports[0].snapshot)
 	got, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, got.Status)
@@ -287,23 +329,22 @@ func TestFailedRunReconciledReportsUsageOnce(t *testing.T) {
 	h := newHarness(t, usageConfig())
 	orch := h.orchestrator(newRecAX())
 	task := repoless(issueTask())
-	h.prov.sess.events = []provider.Event{
+	h.prov.sess.events = []agentapi.Event{
 		msg("1", "working"),
-		{ID: "2", Kind: provider.EventError, Text: "model exploded", Usage: []provider.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7}}},
+		{ID: "2", Kind: agentapi.EventError, Text: "model exploded", Usage: []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 7}}},
 	}
 	require.ErrorContains(t, orch.HandleTask(context.Background(), task), "model exploded")
-	updateRun(t, h, task.RunID, func(rr *journal.Run) error {
+	updateRun(t, h, task.TaskID, func(rr *journal.Run) error {
 		rr.Status = statusStreaming
 		return nil
 	})
-	h.prov.attachErr = provider.ErrSessionGone
+	h.prov.attachErr = agentclient.ErrSessionGone
 
-	require.Error(t, orch.Reconcile(context.Background()))
+	require.Error(t, reconcileAll(context.Background(), orch))
 
-	got, err := h.store.Run(context.Background(), task.RunID)
+	got, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, got.Status)
 	reports := h.mc.usageSnapshot()
 	require.Len(t, reports, 1)
-	require.False(t, reports[0].snapshot)
 }

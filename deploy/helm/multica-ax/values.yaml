@@ -59,8 +59,8 @@ resources:
 
 journal:
   # sqlite or postgres (DSN from JOURNAL_POSTGRES_URL in the env Secret; no PVC).
+  # sqlite lives at /var/lib/multica-ax/journal/journal.db on the PVC.
   backend: sqlite
-  path: /var/lib/multica-ax/journal.db
   persistence:
     size: 5Gi
     # Empty uses the cluster default StorageClass.
@@ -110,22 +110,37 @@ config:
   atenet:
     # The router's CONNECT-TLS listener (default port 8444).
     router_endpoint: ""
+  # Model APIs, referenced by profiles; an agent's model is "<endpoint>/<model id>".
+  # Types: anthropic, openai-responses, openai-chat, google; base_url defaults per type.
+  # The key Secret is multica-endpoint-<endpoint>, key api-key, in the credential
+  # namespace. Without models the bridge discovers them (egress from its pod).
+  # All options: docs/configuration.md#model-endpoints
+  model_endpoints:
+    anthropic:
+      type: anthropic
+      models:
+        - id: claude-sonnet-4-5
+          label: Claude Sonnet 4.5
   provider_profiles:
-    opencode-default:
-      # Agent CLI: opencode (default), claude-code (anthropic or an Anthropic-compatible
-      # gateway) or codex (openai or an OpenAI-compatible gateway, bearer auth only).
-      # harness: opencode
-      # Digest-pinned image carrying the harness's agent server; overrides ax.task_image.
-      # task_image: ghcr.io/fayusohenson/multica-ax-actor-claude-code@sha256:...
-      # "provider/id"; harnesses other than opencode use the id.
-      model: anthropic/claude-sonnet-4-5
-      model_provider: anthropic
+    default:
+      # One Multica host with one runtime per harness: harnesses, else every
+      # harness an endpoint supports (opencode any; claude-code anthropic; codex
+      # openai-responses with bearer auth).
+      model_endpoints:
+        - anthropic
+      # harnesses: [opencode, claude-code]
+      default_model: anthropic/claude-sonnet-4-5
+      # default_models: { codex: openai/gpt-5 }
+      # Digest-pinned image carrying the harnesses and their agent servers;
+      # overrides ax.task_image, whose default image carries every harness.
+      # task_image: ghcr.io/example/custom-task@sha256:...
       git_hosts:
         - github.com
         - api.github.com
-      # Harness-native config applied every run: top-level OpenCode config keys
-      # or --settings (claude-code); not supported by codex.
+      # Harness-native config applied every run, keyed by harness: top-level
+      # OpenCode config keys or --settings (claude-code); not supported by codex.
       # agent_config:
-      #   websearch: false
+      #   opencode:
+      #     websearch: false
       # All profile options: docs/configuration.md#profiles
   agent_bindings: {}

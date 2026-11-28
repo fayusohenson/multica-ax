@@ -2,11 +2,13 @@ package v1alpha1
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // MulticaAXBridgeClassSpec is the install settings shared by every
 // MulticaAXBridge that names the class.
+// +kubebuilder:validation:XValidation:rule="!has(self.credentialNamespace) || !has(self.workerNamespace) || self.credentialNamespace != self.workerNamespace",message="credentialNamespace must differ from workerNamespace"
 type MulticaAXBridgeClassSpec struct {
 	// AX locates the ax-server.
 	// +kubebuilder:validation:Required
@@ -25,21 +27,59 @@ type MulticaAXBridgeClassSpec struct {
 	// +optional
 	Bridge BridgeSpec `json:"bridge,omitempty"`
 
-	// Journal selects the worker's journal backend. Default: SQLite on an
-	// emptyDir volume.
+	// Journal selects the worker's journal backend. Default: SQLite on a
+	// PersistentVolumeClaim.
 	// +optional
 	Journal *JournalSpec `json:"journal,omitempty"`
 
 	// CredentialNamespace is the namespace the workers' egress credential
 	// Secrets live in (CREDENTIAL_NAMESPACE). Default: each MulticaAXBridge's
 	// own namespace. Every namespace with a bridge of this class can read
-	// and overwrite every Secret in it. A worker Role and RoleBinding in
-	// another namespace are not owned by the bridge: delete them by hand
-	// after deleting the bridge or changing this field.
+	// and overwrite every Secret in it. Requires a different workerNamespace,
+	// else bridges outside this namespace report InvalidSpec.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +optional
 	CredentialNamespace string `json:"credentialNamespace,omitempty"`
+
+	// WorkerNamespace is the existing namespace the workers' Deployment,
+	// ServiceAccount and Secret copies run in. Default: each bridge's own.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +optional
+	WorkerNamespace string `json:"workerNamespace,omitempty"`
+
+	// AllowedBridgeNamespaces selects the namespaces whose MulticaAXBridges
+	// may use the class; others report BridgeNamespaceNotAllowed and lose
+	// their worker. Default: all namespaces.
+	// +optional
+	AllowedBridgeNamespaces *AllowedBridgeNamespaces `json:"allowedBridgeNamespaces,omitempty"`
+}
+
+// NamespacesFrom selects namespaces.
+// +kubebuilder:validation:Enum=All;Selector
+type NamespacesFrom string
+
+// Namespace selections.
+const (
+	NamespacesFromAll      NamespacesFrom = "All"
+	NamespacesFromSelector NamespacesFrom = "Selector"
+)
+
+// AllowedBridgeNamespaces selects the namespaces of the bridges a class serves.
+// +kubebuilder:validation:XValidation:rule="self.from != 'Selector' || has(self.selector)",message="selector is required when from is Selector"
+// +kubebuilder:validation:XValidation:rule="self.from == 'Selector' || !has(self.selector)",message="selector may only be set when from is Selector"
+type AllowedBridgeNamespaces struct {
+	// From is All, or Selector to match namespace labels against selector.
+	// +kubebuilder:default=All
+	// +optional
+	From NamespacesFrom `json:"from,omitempty"`
+
+	// Selector matches the labels of a bridge's Namespace.
+	// +optional
+	Selector *metav1.LabelSelector `json:"selector,omitempty"`
 }
 
 // AXSpec locates the ax-server.
@@ -64,7 +104,7 @@ type AtenetSpec struct {
 
 	// PodIdentity mounts the worker's pod identity certificate and the
 	// router CA and defaults routerCAFile and routerClientCertFile to them.
-	// The router must allowlist spiffe://cluster.local/ns/<namespace>/sa/multica-ax-<bridge>.
+	// The router must allowlist the bridge's status.workerSPIFFEID.
 	// +kubebuilder:default=true
 	// +optional
 	PodIdentity *bool `json:"podIdentity,omitempty"`
@@ -135,7 +175,7 @@ type TaskResources struct {
 // BridgeSpec configures the worker (bridge) Deployment.
 type BridgeSpec struct {
 	// Image is the worker (bridge) image. When unset the manager's
-	// -bridge-image flag (env MULTICA_AX_BRIDGE_IMAGE) applies. Pin
+	// -bridge-image flag applies. Pin
 	// repository@sha256:<digest> in production.
 	// +kubebuilder:validation:MinLength=1
 	// +optional
@@ -178,25 +218,26 @@ type JournalSpec struct {
 	Postgres *PostgresJournal `json:"postgres,omitempty"`
 }
 
-// SQLiteJournal configures the SQLite journal. The journal's directory is an
-// emptyDir volume, so its history does not survive rescheduling; use
-// Postgres where it must.
+// SQLiteJournal configures the SQLite journal's ReadWriteOnce
+// PersistentVolumeClaim, created with the worker and deleted with the bridge
+// or when the worker moves. Changes apply only to a new claim.
 type SQLiteJournal struct {
-	// Path is the journal file (JOURNAL_PATH). Default
-	// /var/lib/multica-ax/journal/journal.db. The volume is mounted at the
-	// parent of the file's directory, so the path needs at least three
-	// components.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:Pattern=`^(/[^/]+){3,}$`
+	// Size is the claim's storage request. Default 5Gi.
 	// +optional
-	Path string `json:"path,omitempty"`
+	Size *resource.Quantity `json:"size,omitempty"`
+
+	// StorageClassName is the claim's StorageClass. Default: the cluster's
+	// default StorageClass.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // PostgresJournal configures the Postgres journal.
 type PostgresJournal struct {
 	// URLSecretRef selects the DSN (JOURNAL_POSTGRES_URL); key defaults to
-	// "url". It is read from each MulticaAXBridge's namespace; the operator
-	// does not copy Secrets between namespaces.
+	// "url". It is read from each MulticaAXBridge's namespace and copied to
+	// the workerNamespace.
 	// +kubebuilder:validation:Required
 	URLSecretRef SecretKeySelector `json:"urlSecretRef"`
 }

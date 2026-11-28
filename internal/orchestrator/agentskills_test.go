@@ -3,14 +3,16 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/egress"
+	"github.com/fayusohenson/multica-ax/internal/gateway"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
 // materializeTask is a repo-less issue task, so HandleTask skips the clone.
@@ -33,21 +35,31 @@ func mcpProfile() config.Profile {
 	return withMCPProfile().Profiles["default"]
 }
 
-// materializedConfig is the last applied RunConfig, with the per-run skill
-// directory relative to the workspace (where the fake session's writes land).
-func materializedConfig(t *testing.T, sess *fakeSession) (cfg provider.RunConfig, skillDir string) {
-	t.Helper()
-	cfg = sess.lastConfig(t)
-	require.Len(t, cfg.SkillDirs, 2)
-	require.Equal(t, bakedSkillsDir, cfg.SkillDirs[1])
-	rel, ok := strings.CutPrefix(cfg.SkillDirs[0], workspaceDir+"/")
-	require.True(t, ok, "the per-run skill dir %q must be absolute under the workspace", cfg.SkillDirs[0])
-	require.True(t, strings.HasPrefix(rel, skillsDirPrefix), rel)
-	return cfg, rel
+func specFor(t *testing.T, p config.Profile, modelHosts map[string]bool) runSpec {
+	return runSpec{
+		profileName: "default", profile: p, harness: agentapi.HarnessOpenCode,
+		model: runModel{ModelRef: config.ModelRef{Endpoint: "ep-a", Model: "model-a"}, ep: testConfig().Endpoints["ep-a"]},
+		gw:    gatewayFor(t, p, modelHosts),
+	}
 }
 
-// A claim's skills and MCP servers are materialized into the workspace and
-// pointed at by the owned config keys.
+// gatewayFor derives p's gateway with a model endpoint on each of
+// modelHosts.
+func gatewayFor(t *testing.T, p config.Profile, modelHosts map[string]bool) gateway.Derived {
+	t.Helper()
+	cfg := testConfig()
+	cfg.Profiles["default"] = p
+	in := cfg.GatewayInput("default")
+	in.TaskToken = config.TaskTokenCredentialRef("creds", "task")
+	for host := range modelHosts {
+		in.EndpointCredentials[host] = egress.Credential{Header: "X-Api-Key", Prefix: "Key ", Secret: egress.SecretRef{Namespace: "creds", Secret: "endpoint", Key: "key"}}
+	}
+	gw, err := gateway.Derive(in)
+	require.NoError(t, err)
+	return gw
+}
+
+// A claim's skills are written to the session and its MCP servers configured.
 func TestMaterializeAgentConfig_WritesSkillsAndMCP(t *testing.T) {
 	h := newHarness(t, withMCPProfile())
 	orch := h.orchestrator(newRecAX())
@@ -58,25 +70,21 @@ func TestMaterializeAgentConfig_WritesSkillsAndMCP(t *testing.T) {
 	}}
 	task.AgentMCPConfig = []byte(`{"mcpServers":{"search":{"url":"https://mcp.example.com/v1"}}}`)
 
-	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, mcpProfile())
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
 	require.NoError(t, err)
 	require.Empty(t, notices)
 
-	cfg, skillDir := materializedConfig(t, h.prov.sess)
-	require.Equal(t, map[string]provider.MCPServer{
+	cfg := h.prov.sess.lastConfig(t)
+	require.Equal(t, map[string]agentapi.MCPServer{
 		"search": {Type: "remote", URL: "https://mcp.example.com/v1"},
 	}, cfg.MCPServers)
 	require.Empty(t, cfg.Settings)
 
-	skill, ok := h.prov.sess.writtenFile(skillDir + "/review/SKILL.md")
+	skill, ok := h.prov.sess.skillFile("review/SKILL.md")
 	require.True(t, ok)
 	require.Contains(t, string(skill), "name: review")
-	_, ok = h.prov.sess.writtenFile(skillDir + "/review/scripts/run.sh")
+	_, ok = h.prov.sess.skillFile("review/scripts/run.sh")
 	require.True(t, ok)
-
-	manifest, ok := h.prov.sess.writtenFile(skillDir + "/.multica-manifest.json")
-	require.True(t, ok)
-	require.Contains(t, string(manifest), "review")
 }
 
 // Hash-only skill refs are downloaded before materialization; a resolve
@@ -91,13 +99,12 @@ func TestMaterializeAgentConfig_ResolvesSkillRefs(t *testing.T) {
 	}
 	h.mc.skillBundles = map[string]multicaclient.Skill{"s1": {ID: "s1", Source: "workspace", Name: "resolved", Content: "hi"}}
 
-	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, mcpProfile())
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
 	require.NoError(t, err)
 	require.Len(t, notices, 1)
 	require.Contains(t, notices[0], `skill "missing" skipped`)
 
-	_, skillDir := materializedConfig(t, h.prov.sess)
-	_, ok := h.prov.sess.writtenFile(skillDir + "/resolved/SKILL.md")
+	_, ok := h.prov.sess.skillFile("resolved/SKILL.md")
 	require.True(t, ok)
 }
 
@@ -112,12 +119,12 @@ func TestMaterializeAgentConfig_FiltersMCPServers(t *testing.T) {
 		"unknown":{"url":"https://elsewhere.example.com/v1"},
 		"local":{"command":["npx","thing"]}}}`)
 
-	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, mcpProfile())
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
 	require.NoError(t, err)
 	require.Len(t, notices, 2)
 
-	cfg, _ := materializedConfig(t, h.prov.sess)
-	require.Equal(t, map[string]provider.MCPServer{
+	cfg := h.prov.sess.lastConfig(t)
+	require.Equal(t, map[string]agentapi.MCPServer{
 		"allowed": {Type: "remote", URL: "https://mcp.example.com/v1"},
 	}, cfg.MCPServers)
 
@@ -128,33 +135,24 @@ func TestMaterializeAgentConfig_FiltersMCPServers(t *testing.T) {
 	require.Contains(t, prompt, "local (command) servers are disabled")
 }
 
-// The previous run's skills in the reused rotating directory are neutralized,
-// so a different agent's skills never leak into this turn.
-func TestMaterializeAgentConfig_NeutralizesStaleSkills(t *testing.T) {
+// Each run replaces the previous run's skills, so a different agent's skills
+// never leak into this turn.
+func TestMaterializeAgentConfig_ReplacesPreviousSkills(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
-
-	// Force both runs onto the same rotating side.
-	first := materializeTask()
-	second := materializeTask()
-	first.RunID = "run-1"
-	second.RunID = "run-2"
-	for skillSideFor(second.RunID) != skillSideFor(first.RunID) {
-		second.RunID += "x"
-	}
+	first, second := materializeTask(), materializeTask()
 	first.AgentSkills = []multicaclient.Skill{{ID: "s1", Name: "stale-skill", Content: "old body"}}
+	second.AgentSkills = []multicaclient.Skill{{ID: "s2", Name: "fresh-skill", Content: "new body"}}
 
-	_, err := orch.materializeAgentConfig(context.Background(), first, h.prov.sess, mcpProfile())
+	_, err := orch.materializeAgentConfig(context.Background(), first, h.prov.sess, specFor(t, mcpProfile(), nil))
 	require.NoError(t, err)
-	dir := skillsDirPrefix + skillSideFor(first.RunID)
-	_, ok := h.prov.sess.writtenFile(dir + "/stale-skill/SKILL.md")
-	require.True(t, ok)
-
-	_, err = orch.materializeAgentConfig(context.Background(), second, h.prov.sess, mcpProfile())
+	_, err = orch.materializeAgentConfig(context.Background(), second, h.prov.sess, specFor(t, mcpProfile(), nil))
 	require.NoError(t, err)
-	neutralized, ok := h.prov.sess.writtenFile(dir + "/stale-skill/SKILL.md")
-	require.True(t, ok)
-	require.Empty(t, neutralized, "OpenCode skips an empty SKILL.md")
+	_, stale := h.prov.sess.skillFile("stale-skill/SKILL.md")
+	require.False(t, stale)
+	_, fresh := h.prov.sess.skillFile("fresh-skill/SKILL.md")
+	require.True(t, fresh)
+	require.Equal(t, 2, h.prov.sess.skillClears)
 }
 
 func TestMaterializeAgentConfig_MalformedMCPIsDropped(t *testing.T) {
@@ -163,12 +161,12 @@ func TestMaterializeAgentConfig_MalformedMCPIsDropped(t *testing.T) {
 	task := materializeTask()
 	task.AgentMCPConfig = []byte(`{"mcpServers":{"broken":{}}}`)
 
-	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, mcpProfile())
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
 	require.NoError(t, err)
 	require.Len(t, notices, 1)
 	require.Contains(t, notices[0], `"broken"`)
 
-	cfg, _ := materializedConfig(t, h.prov.sess)
+	cfg := h.prov.sess.lastConfig(t)
 	require.Empty(t, cfg.MCPServers, "no server survived")
 }
 
@@ -176,19 +174,20 @@ func TestMaterializeAgentConfig_WriteErrorFails(t *testing.T) {
 	h := newHarness(t, withMCPProfile())
 	orch := h.orchestrator(newRecAX())
 	task := materializeTask()
-	h.prov.sess.writeErr = provider.ErrSessionClosed
+	task.AgentSkills = []multicaclient.Skill{{ID: "s1", Name: "review", Content: "body"}}
+	h.prov.sess.writeErr = agentclient.ErrSessionClosed
 
-	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, mcpProfile())
-	require.ErrorIs(t, err, provider.ErrSessionClosed)
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
+	require.ErrorIs(t, err, agentclient.ErrSessionClosed)
 }
 
 func TestMaterializeAgentConfig_ConfigureErrorFails(t *testing.T) {
 	h := newHarness(t, withMCPProfile())
 	orch := h.orchestrator(newRecAX())
-	h.prov.sess.configureErr = provider.ErrSessionGone
+	h.prov.sess.configureErr = agentclient.ErrSessionGone
 
-	_, err := orch.materializeAgentConfig(context.Background(), materializeTask(), h.prov.sess, mcpProfile())
-	require.ErrorIs(t, err, provider.ErrSessionGone)
+	_, err := orch.materializeAgentConfig(context.Background(), materializeTask(), h.prov.sess, specFor(t, mcpProfile(), nil))
+	require.ErrorIs(t, err, agentclient.ErrSessionGone)
 }
 
 // The profile's agent_config reaches the harness verbatim as Settings; the
@@ -199,13 +198,13 @@ func TestMaterializeAgentConfig_PassesAgentConfig(t *testing.T) {
 		orch := h.orchestrator(newRecAX())
 		p := mcpProfile()
 		if agentConfig != "" {
-			p.AgentConfig = json.RawMessage(agentConfig)
+			p.AgentConfig = map[string]json.RawMessage{agentapi.HarnessOpenCode: json.RawMessage(agentConfig), agentapi.HarnessCodex: json.RawMessage(`{}`)}
 		}
 
-		notices, err := orch.materializeAgentConfig(context.Background(), materializeTask(), h.prov.sess, p)
+		notices, err := orch.materializeAgentConfig(context.Background(), materializeTask(), h.prov.sess, specFor(t, p, nil))
 		require.NoError(t, err)
 		require.Empty(t, notices)
-		cfg, _ := materializedConfig(t, h.prov.sess)
+		cfg := h.prov.sess.lastConfig(t)
 		require.Equal(t, agentConfig, string(cfg.Settings))
 	}
 }
@@ -216,9 +215,9 @@ func TestMaterializeAgentConfig_PassesWebTools(t *testing.T) {
 	p := mcpProfile()
 	p.WebTools = config.WebToolsOff
 
-	_, err := orch.materializeAgentConfig(context.Background(), materializeTask(), h.prov.sess, p)
+	_, err := orch.materializeAgentConfig(context.Background(), materializeTask(), h.prov.sess, specFor(t, p, nil))
 	require.NoError(t, err)
-	cfg, _ := materializedConfig(t, h.prov.sess)
+	cfg := h.prov.sess.lastConfig(t)
 	require.Equal(t, config.WebToolsOff, cfg.WebTools)
 }
 
@@ -226,7 +225,7 @@ func TestAgentMCPServers(t *testing.T) {
 	p := testConfig().Profiles["default"]
 
 	// Native entries are validated as-is.
-	servers, notices, err := agentMCPServers([]byte(`{"mcp":{"ok":{"type":"local","command":["a"]},"x":{"type":"remote","url":"http://insecure.example.com"}}}`), p)
+	servers, notices, err := agentMCPServers([]byte(`{"mcp":{"ok":{"type":"local","command":["a"]},"x":{"type":"remote","url":"http://insecure.example.com"}}}`), p, gatewayFor(t, p, nil).Owners)
 	require.NoError(t, err)
 	require.Empty(t, servers)
 	require.Len(t, notices, 2)
@@ -234,12 +233,12 @@ func TestAgentMCPServers(t *testing.T) {
 	require.Contains(t, notices[1], "must be https")
 
 	// A translated Claude-style local server is still subject to MCPLocal.
-	servers, notices, err = agentMCPServers([]byte(`{"mcpServers":{"run":{"command":"npx","env":{"A":"b"}}}}`), p)
+	servers, notices, err = agentMCPServers([]byte(`{"mcpServers":{"run":{"command":"npx","env":{"A":"b"}}}}`), p, gatewayFor(t, p, nil).Owners)
 	require.NoError(t, err)
 	require.Len(t, notices, 1)
 	require.Empty(t, servers)
 
-	_, notices, err = agentMCPServers([]byte(`{"mcpServers":{"only":{"enabled":false}}}`), p)
+	_, notices, err = agentMCPServers([]byte(`{"mcpServers":{"only":{"enabled":false}}}`), p, gatewayFor(t, p, nil).Owners)
 	require.NoError(t, err)
 	require.Len(t, notices, 1)
 	require.Contains(t, notices[0], "enable/disable overrides")
@@ -247,7 +246,7 @@ func TestAgentMCPServers(t *testing.T) {
 	profile := p
 	profile.MCPHosts = []string{"mcp.example.com"}
 	profile.MCPLocal = true
-	servers, notices, err = agentMCPServers([]byte(`{"mcpServers":{"run":{"command":"npx"},"search":{"url":"https://mcp.example.com/v1"}}}`), profile)
+	servers, notices, err = agentMCPServers([]byte(`{"mcpServers":{"run":{"command":"npx"},"search":{"url":"https://mcp.example.com/v1"}}}`), profile, gatewayFor(t, profile, nil).Owners)
 	require.NoError(t, err)
 	require.Empty(t, notices)
 	require.Len(t, servers, 2)
@@ -261,9 +260,9 @@ func TestAgentMCPServers_StripsSecrets(t *testing.T) {
 
 	servers, notices, err := agentMCPServers([]byte(`{"mcpServers":{
 		"search":{"url":"https://mcp.example.com/v1","headers":{"Authorization":"Bearer sk-agent-secret"}},
-		"run":{"command":["npx","thing"],"env":{"TOKEN":"sk-local-secret"}}}}`), p)
+		"run":{"command":["npx","thing"],"env":{"TOKEN":"sk-local-secret"}}}}`), p, gatewayFor(t, p, nil).Owners)
 	require.NoError(t, err)
-	require.Equal(t, map[string]mcpServer{
+	require.Equal(t, map[string]agentapi.MCPServer{
 		"search": {Type: "remote", URL: "https://mcp.example.com/v1"},
 		"run":    {Type: "local", Command: []string{"npx", "thing"}},
 	}, servers)
@@ -274,10 +273,10 @@ func TestAgentMCPServers_StripsSecrets(t *testing.T) {
 
 	// A credentialed host gets the placeholder in place of the inline value.
 	p.MCPAuth = map[string]config.HostAuth{"mcp.example.com": {}}
-	servers, notices, err = agentMCPServers([]byte(`{"mcp":{"search":{"type":"remote","url":"https://mcp.example.com/v1","headers":{"Authorization":"Bearer sk-agent-secret"}}}}`), p)
+	servers, notices, err = agentMCPServers([]byte(`{"mcp":{"search":{"type":"remote","url":"https://mcp.example.com/v1","headers":{"Authorization":"Bearer sk-agent-secret"}}}}`), p, gatewayFor(t, p, nil).Owners)
 	require.NoError(t, err)
 	require.Empty(t, notices)
-	injectMCPPlaceholders(servers, p)
+	injectMCPPlaceholders(servers, gatewayFor(t, p, nil))
 	require.Equal(t, map[string]string{"Authorization": "Bearer placeholder-injected-at-egress"}, servers["search"].Headers)
 }
 
@@ -316,11 +315,11 @@ func TestMaterializeAgentConfig_OperatorMCPServers(t *testing.T) {
 	p := mcpProfile()
 	p.MCPServers = map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/operator"}}
 
-	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, p, nil))
 	require.NoError(t, err)
 
-	cfg, _ := materializedConfig(t, h.prov.sess)
-	require.Equal(t, map[string]provider.MCPServer{
+	cfg := h.prov.sess.lastConfig(t)
+	require.Equal(t, map[string]agentapi.MCPServer{
 		"tools":    {Type: "remote", URL: "https://mcp.example.com/operator"},
 		"agentown": {Type: "remote", URL: "https://mcp.example.com/agent2"},
 	}, cfg.MCPServers, "the operator entry wins the collision")
@@ -338,22 +337,21 @@ func TestMaterializeAgentConfig_MCPAuthPlaceholder(t *testing.T) {
 	p.MCPServers = map[string]config.MCPServer{"operator": {URL: "https://mcp.example.com/operator"}}
 	p.MCPAuth = map[string]config.HostAuth{"mcp.example.com": {}}
 
-	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, p, nil))
 	require.NoError(t, err)
 	require.Empty(t, notices)
 
-	cfg, _ := materializedConfig(t, h.prov.sess)
+	cfg := h.prov.sess.lastConfig(t)
 	for _, name := range []string{"operator", "agent"} {
 		require.Equal(t, map[string]string{"Authorization": "Bearer placeholder-injected-at-egress"}, cfg.MCPServers[name].Headers, name)
 	}
 }
 
-// Hosts covered by mcp_share_model_host get no placeholder: OpenCode's
-// provider config supplies the Authorization shape there.
-func TestMaterializeAgentConfig_SharedModelHostNoPlaceholder(t *testing.T) {
+// Hosts covered by mcp_share_model_host send the endpoint's header with the
+// placeholder: the gateway only replaces headers the request carries.
+func TestMaterializeAgentConfig_SharedModelHostPlaceholder(t *testing.T) {
 	cfg := withMCPProfile()
 	p := cfg.Profiles["default"]
-	p.ModelProvider = "mcp.example.com"
 	p.MCPShareModelHost = true
 	cfg.Profiles["default"] = p
 
@@ -362,9 +360,37 @@ func TestMaterializeAgentConfig_SharedModelHostNoPlaceholder(t *testing.T) {
 	task := materializeTask()
 	p.MCPServers = map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/mcp"}}
 
-	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, p)
+	_, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, p, map[string]bool{"mcp.example.com": true}))
 	require.NoError(t, err)
 
-	run, _ := materializedConfig(t, h.prov.sess)
-	require.Equal(t, provider.MCPServer{Type: "remote", URL: "https://mcp.example.com/mcp"}, run.MCPServers["tools"])
+	run := h.prov.sess.lastConfig(t)
+	require.Equal(t, agentapi.MCPServer{Type: "remote", URL: "https://mcp.example.com/mcp", Headers: map[string]string{"X-Api-Key": "Key placeholder-injected-at-egress"}}, run.MCPServers["tools"])
+}
+
+// An agent credential on an mcp_auth host replaces that host's rule, so MCP
+// servers there send the agent credential's header.
+func TestMaterializeAgentConfig_AgentCredentialOnMCPAuthHost(t *testing.T) {
+	cfg := withMCPProfile()
+	p := cfg.Profiles["default"]
+	p.MCPAuth = map[string]config.HostAuth{"mcp.example.com": {}}
+	p.MCPServers = map[string]config.MCPServer{"tools": {URL: "https://mcp.example.com/mcp"}}
+	cfg.Profiles["default"] = p
+	cfg.Bindings = map[string]config.Binding{"agent-1": {Credentials: []config.HostCredential{{Host: "mcp.example.com", Header: "X-Agent-Key"}}}}
+
+	h := newHarness(t, cfg)
+	orch := h.orchestrator(newRecAX())
+	task := materializeTask()
+	task.AgentMCPConfig = []byte(`{"mcpServers":{"agent":{"url":"https://mcp.example.com/v1","headers":{"Authorization":"Bearer sk-agent-secret"}}}}`)
+	spec, err := orch.taskSpecFor(context.Background(), orch.liveConfig(), "multica-issue-1", "default", agentapi.HarnessOpenCode, task.AgentID, nil)
+	require.NoError(t, err)
+	rs := specFor(t, p, nil)
+	rs.gw = spec.gw
+
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, rs)
+	require.NoError(t, err)
+	require.Empty(t, notices)
+	run := h.prov.sess.lastConfig(t)
+	for _, name := range []string{"tools", "agent"} {
+		require.Equal(t, map[string]string{"X-Agent-Key": "placeholder-injected-at-egress"}, run.MCPServers[name].Headers, name)
+	}
 }

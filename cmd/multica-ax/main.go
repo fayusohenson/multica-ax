@@ -8,15 +8,8 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"maps"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
-	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -25,15 +18,15 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/metrics"
+	"github.com/fayusohenson/multica-ax/internal/modelcatalog"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/fayusohenson/multica-ax/internal/orchestrator"
-	"github.com/fayusohenson/multica-ax/internal/provider"
-	"github.com/fayusohenson/multica-ax/internal/provider/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/server"
 	"github.com/fayusohenson/multica-ax/internal/version"
 )
@@ -53,12 +46,8 @@ const (
 	deregisterTimeout = 10 * time.Second
 )
 
-// drainTimeout derives the shutdown drain window from the run deadline,
-// defaulted the way orchestrator.New defaults it.
+// drainTimeout derives the shutdown drain window from the run deadline.
 func drainTimeout(deadline time.Duration) time.Duration {
-	if deadline <= 0 {
-		deadline = orchestrator.RunDeadlineFallback
-	}
 	return min(deadline+shutdownDrainGrace, shutdownDrainCap)
 }
 
@@ -104,12 +93,6 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	password := cfg.AgentServerPassword
-	if password == "" {
-		logger.Error("MULTICA_AGENT_SERVER_PASSWORD must be set: the agent server would run without authentication")
-		return 1
-	}
-
 	startupFailed := func(msg string, err error) int {
 		if errors.Is(err, context.Canceled) {
 			logger.Info("startup canceled")
@@ -119,8 +102,7 @@ func run(args []string) int {
 		return 1
 	}
 
-	store, err := openJournal(ctx, cfg.Journal.Backend, cfg.Journal.Path, cfg.Journal.PostgresURL,
-		cfg.Multica.WorkspaceID+"/"+cfg.Multica.BridgeName)
+	store, err := openJournal(ctx, cfg)
 	if err != nil {
 		return startupFailed("open journal", err)
 	}
@@ -130,7 +112,7 @@ func run(args []string) int {
 		}
 	}()
 
-	axClient, closeAX, err := ax.NewClient(cfg.AX.ServerEndpoint)
+	axClient, closeAX, err := ax.NewClient(axServer(cfg))
 	if err != nil {
 		logger.Error("connect ax server", "error", err)
 		return 1
@@ -143,13 +125,12 @@ func run(args []string) int {
 		return 1
 	}
 
-	mc := multicaclient.New(cfg, nil)
-	runtimes, err := multicaclient.RegisterRuntimes(ctx, mc, cfg)
+	mc, err := multicaclient.New(multicaSettings(cfg), nil).Register(ctx, cfg.Hosts())
 	if err != nil {
 		return startupFailed("register runtime", err)
 	}
-	for _, rt := range runtimes {
-		logger.Info("runtime registered", "runtime_id", rt.ID, "provider", rt.Provider, "profile", rt.Profile)
+	for _, rt := range mc.Runtimes() {
+		logger.Info("runtime registered", "runtime_id", rt.ID, "provider", rt.Provider, "profile", rt.Profile, "harness", rt.Harness)
 	}
 	deregister := func() {
 		dctx, cancel := context.WithTimeout(context.Background(), deregisterTimeout)
@@ -159,24 +140,39 @@ func run(args []string) int {
 		}
 	}
 
-	routers := &routerClients{byTask: map[string]*http.Client{}}
-	defer routers.closeAll()
-	providerFor := func(profile, taskName string) (provider.Provider, error) {
-		client, err := routers.get(cfg, taskName, password)
+	// Each call builds a fresh tunnel client; its idle tunnels expire with the
+	// transport's idle timeout.
+	agentFor := func(taskName string) (orchestrator.Agent, error) {
+		client, err := ax.NewActorHTTPClient(ax.RouterConfig{
+			ConnectEndpoint: cfg.Atenet.RouterConnect,
+			Atespace:        cfg.AX.Atespace,
+			Actor:           taskName,
+			Password:        cfg.AgentServerPassword,
+			CAFile:          cfg.Atenet.RouterCAFile,
+			ClientCertFile:  cfg.Atenet.RouterClientCertFile,
+			ClientKeyFile:   cfg.Atenet.RouterClientKeyFile,
+			ServerName:      cfg.Atenet.RouterServerName,
+		})
 		if err != nil {
 			return nil, err
 		}
-		return agentclient.New(profile, client), nil
+		return orchestrator.AgentClient(agentclient.New(client)), nil
 	}
+
+	credentials := kube.NewK8sCredentials(clientset)
+	// Discovery runs in the background so it never delays serving.
+	catalog := modelcatalog.New(credentials, cfg.Credentials.Namespace, cfg.BridgeNamespace, cfg.Endpoints, logger)
+	go catalog.Warm(ctx)
 
 	m := metrics.New()
 	orch := orchestrator.New(orchestrator.Deps{
 		Store:       store,
 		Multica:     mc,
 		AX:          axClient,
-		Credentials: kube.NewK8sCredentials(clientset),
-		ProviderFor: providerFor,
+		Credentials: credentials,
+		AgentFor:    agentFor,
 		Cfg:         cfg,
+		Models:      catalog,
 		Metrics:     m,
 		Logger:      logger,
 	})
@@ -184,7 +180,15 @@ func run(args []string) int {
 	reloadCh := make(chan os.Signal, 1)
 	signal.Notify(reloadCh, syscall.SIGHUP)
 	defer signal.Stop(reloadCh)
-	go reloadLoop(ctx, reloadCh, *configPath, cfg, orch, logger)
+	reload := func(next config.Config) error {
+		if err := orch.ReloadConfig(next); err != nil {
+			return err
+		}
+		catalog.SetEndpoints(next.Endpoints)
+		go catalog.Warm(ctx)
+		return nil
+	}
+	go reloadLoop(ctx, reloadCh, *configPath, cfg, reload, logger)
 
 	// Background loops are joined before actors are suspended and the
 	// journal is closed. Heartbeats start first so a long recovery does not
@@ -224,10 +228,11 @@ func run(args []string) int {
 	errCh := make(chan error, 2)
 	go func() {
 		errCh <- server.Run(ctx, server.Deps{
-			Metrics:       m,
-			JournalPing:   store.Ping,
-			LastHeartbeat: orch.LastHeartbeat,
-			Logger:        logger,
+			Metrics:           m,
+			JournalPing:       store.Ping,
+			LastHeartbeat:     orch.LastHeartbeat,
+			HeartbeatInterval: multicaclient.HeartbeatInterval,
+			Logger:            logger,
 		})
 	}()
 	bg.Go(func() { orch.TTLReaper(ctx) })
@@ -281,65 +286,12 @@ func run(args []string) int {
 	return exitCode
 }
 
-// routerClients tracks the per-task CONNECT-tunnel clients the provider dials
-// through. Each client keeps idle tunnels open, so a task's previous client is
-// closed when its next one is built (the per-task lock guarantees the previous
-// run has finalized) and every client is closed at shutdown.
-type routerClients struct {
-	mu     sync.Mutex
-	byTask map[string]*http.Client
+func multicaSettings(cfg config.Config) multicaclient.Settings {
+	return multicaclient.Settings{ServerURL: cfg.Multica.ServerURL, Token: cfg.Multica.Token, WorkspaceID: cfg.Multica.WorkspaceID}
 }
 
-func (rc *routerClients) get(cfg config.Config, taskName, password string) (*http.Client, error) {
-	endpoint, err := connectEndpoint(cfg.Atenet.RouterEndpoint)
-	if err != nil {
-		return nil, err
-	}
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	if prev := rc.byTask[taskName]; prev != nil {
-		prev.CloseIdleConnections()
-	}
-	client, err := ax.NewActorHTTPClient(ax.RouterConfig{
-		ConnectEndpoint: endpoint,
-		Atespace:        cfg.AX.Atespace,
-		Actor:           taskName,
-		Password:        password,
-		CAFile:          cfg.Atenet.RouterCAFile,
-		ClientCertFile:  cfg.Atenet.RouterClientCertFile,
-		ClientKeyFile:   cfg.Atenet.RouterClientKeyFile,
-		ServerName:      cfg.Atenet.RouterServerName,
-	})
-	if err != nil {
-		return nil, err
-	}
-	rc.byTask[taskName] = client
-	return client, nil
-}
-
-func (rc *routerClients) closeAll() {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	for _, client := range rc.byTask {
-		client.CloseIdleConnections()
-	}
-	clear(rc.byTask)
-}
-
-// connectEndpoint turns the router URL into the host:port the CONNECT-TLS
-// tunnel dials, defaulting the router's CONNECT port.
-func connectEndpoint(routerEndpoint string) (string, error) {
-	u, err := url.Parse(strings.TrimRight(routerEndpoint, "/"))
-	if err != nil {
-		return "", fmt.Errorf("parse router endpoint %q: %w", routerEndpoint, err)
-	}
-	if u.Host == "" {
-		return "", fmt.Errorf("router endpoint %q has no host", routerEndpoint)
-	}
-	if u.Port() != "" {
-		return u.Host, nil
-	}
-	return net.JoinHostPort(u.Hostname(), strconv.Itoa(ax.DefaultRouterConnectPort)), nil
+func axServer(cfg config.Config) ax.Server {
+	return ax.Server{Target: cfg.AX.Target, TLS: cfg.AX.TLS, CAFile: cfg.AX.APICAFile, TokenFile: cfg.AX.APITokenFile}
 }
 
 // loadConfig overlays the optional JSON file on the environment.
@@ -354,15 +306,12 @@ func loadConfig(path string) (config.Config, error) {
 	return config.Load(os.Environ(), data)
 }
 
-func openJournal(ctx context.Context, backend, path, postgresURL, instanceID string) (journal.Store, error) {
-	switch backend {
-	case "", "sqlite":
-		return journal.NewSQLite(path)
-	case "postgres":
-		return journal.NewPostgres(ctx, postgresURL, instanceID)
-	default:
-		return nil, fmt.Errorf("unsupported journal backend %q", backend)
+// openJournal opens the backend config.Load validated.
+func openJournal(ctx context.Context, cfg config.Config) (journal.Store, error) {
+	if cfg.Journal.Backend == "postgres" {
+		return journal.NewPostgres(ctx, cfg.Journal.PostgresURL, cfg.Multica.WorkspaceID+"/"+cfg.Multica.BridgeName)
 	}
+	return journal.NewSQLite(cfg.Journal.Path)
 }
 
 // k8sClientset uses the in-cluster config, else KUBECONFIG or the default
@@ -402,7 +351,7 @@ func drain(errCh <-chan error, pending int, timeout time.Duration, logger *slog.
 // reloadLoop applies the configuration on SIGHUP. Every reload is compared
 // with the startup configuration, which the runtimes and the non-reloadable
 // fields still reflect.
-func reloadLoop(ctx context.Context, ch <-chan os.Signal, path string, running config.Config, orch *orchestrator.Orchestrator, logger *slog.Logger) {
+func reloadLoop(ctx context.Context, ch <-chan os.Signal, path string, running config.Config, reload func(config.Config) error, logger *slog.Logger) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -413,88 +362,20 @@ func reloadLoop(ctx context.Context, ch <-chan os.Signal, path string, running c
 				logger.Error("configuration reload failed; keeping the running configuration", "error", err)
 				continue
 			}
-			applyReload(running, next, orch, logger)
+			applyReload(running, next, reload, logger)
 		}
 	}
 }
 
-type configReloader interface {
-	ReloadConfig(cfg config.Config)
-}
-
-// applyReload hands next to r unless it changes the registered runtimes, and
-// reports whether it did.
-func applyReload(running, next config.Config, r configReloader, logger *slog.Logger) bool {
-	for _, field := range restartRequiredFields(running, next) {
+// applyReload hands next to reload and reports whether reload accepted it.
+func applyReload(running, next config.Config, reload func(config.Config) error, logger *slog.Logger) bool {
+	for _, field := range config.RestartRequiredChanges(running, next) {
 		logger.Warn("restart required for change to " + field)
 	}
-	if changes := runtimeChanges(running, next); len(changes) > 0 {
-		logger.Error("configuration reload refused: runtimes are registered at startup, so a restart is required; keeping the running configuration", "changes", changes)
+	if err := reload(next); err != nil {
+		logger.Error("configuration reload refused; keeping the running configuration", "error", err)
 		return false
 	}
-	r.ReloadConfig(next)
 	logger.Info("configuration reloaded", "profiles", len(next.Profiles))
 	return true
-}
-
-// runtimeChanges lists the changes to the registered runtimes: a removed or
-// added profile, or a profile's harness or runtime name.
-func runtimeChanges(old, next config.Config) []string {
-	var changes []string
-	for _, name := range slices.Sorted(maps.Keys(old.Profiles)) {
-		o := old.Profiles[name]
-		n, ok := next.Profiles[name]
-		if !ok {
-			changes = append(changes, "profile "+name+" removed")
-			continue
-		}
-		if o.Harness != n.Harness {
-			changes = append(changes, "profile "+name+" harness")
-		}
-		if o.NativeRuntimeName(name) != n.NativeRuntimeName(name) {
-			changes = append(changes, "profile "+name+" runtime_name")
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(next.Profiles)) {
-		if _, ok := old.Profiles[name]; !ok {
-			changes = append(changes, "profile "+name+" added")
-		}
-	}
-	return changes
-}
-
-// restartRequiredFields lists, sorted, the non-reloadable fields that differ.
-// Profiles and bindings are reloadable; runtimeChanges covers the runtimes.
-func restartRequiredFields(old, next config.Config) []string {
-	var fields []string
-	add := func(name string, changed bool) {
-		if changed {
-			fields = append(fields, name)
-		}
-	}
-	add("multica.server_url", old.Multica.ServerURL != next.Multica.ServerURL)
-	add("multica.token", old.Multica.Token != next.Multica.Token)
-	add("multica.workspace_id", old.Multica.WorkspaceID != next.Multica.WorkspaceID)
-	add("multica.bridge_name", old.Multica.BridgeName != next.Multica.BridgeName)
-	add("multica.max_concurrency", old.Multica.MaxConcurrency != next.Multica.MaxConcurrency)
-	add("ax.server_endpoint", old.AX.ServerEndpoint != next.AX.ServerEndpoint)
-	add("ax.atespace", old.AX.Atespace != next.AX.Atespace)
-	add("ax.task_ttl", old.AX.TaskTTL != next.AX.TaskTTL)
-	add("ax.run_deadline", old.AX.RunDeadline != next.AX.RunDeadline)
-	add("ax.task_image", old.AX.TaskImage != next.AX.TaskImage)
-	add("ax.task_memory_mb", old.AX.TaskMemoryMB != next.AX.TaskMemoryMB)
-	add("ax.task_cpu_millis", old.AX.TaskCPUMillis != next.AX.TaskCPUMillis)
-	// The router dial settings are read once, when the first tunnel is built.
-	add("atenet.router_endpoint", old.Atenet.RouterEndpoint != next.Atenet.RouterEndpoint)
-	add("atenet.router_ca_file", old.Atenet.RouterCAFile != next.Atenet.RouterCAFile)
-	add("atenet.router_client_cert_file", old.Atenet.RouterClientCertFile != next.Atenet.RouterClientCertFile)
-	add("atenet.router_client_key_file", old.Atenet.RouterClientKeyFile != next.Atenet.RouterClientKeyFile)
-	add("atenet.router_server_name", old.Atenet.RouterServerName != next.Atenet.RouterServerName)
-	add("credentials.namespace", old.Credentials.Namespace != next.Credentials.Namespace)
-	add("env:MULTICA_AGENT_SERVER_PASSWORD", old.AgentServerPassword != next.AgentServerPassword)
-	add("journal.backend", old.Journal.Backend != next.Journal.Backend)
-	add("journal.path", old.Journal.Path != next.Journal.Path)
-	add("journal.postgres_url", old.Journal.PostgresURL != next.Journal.PostgresURL)
-	slices.Sort(fields)
-	return fields
 }

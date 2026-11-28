@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -29,15 +28,16 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/agentserver/fixture"
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/egress"
+	"github.com/fayusohenson/multica-ax/internal/identity"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/fayusohenson/multica-ax/internal/orchestrator"
-	"github.com/fayusohenson/multica-ax/internal/provider"
-	"github.com/fayusohenson/multica-ax/internal/provider/agentclient"
 )
 
 const (
@@ -110,11 +110,6 @@ func (d *directTask) createReady(t *testing.T, img taskImage, rules []*ateapipb.
 		t.Fatalf("create gateway %s: %v", d.name, err)
 	}
 
-	env := map[string]string{"MULTICA_AGENT_SERVER_PASSWORD": fixturePassword}
-	envVars := make([]*v1alpha1.EnvVar, 0, len(env))
-	for _, k := range slices.Sorted(maps.Keys(env)) {
-		envVars = append(envVars, &v1alpha1.EnvVar{Name: k, Value: env[k]})
-	}
 	spec := &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Atespace: atespace, Name: d.name},
 		Spec: &v1alpha1.TaskSpec{
@@ -125,8 +120,8 @@ func (d *directTask) createReady(t *testing.T, img taskImage, rules []*ateapipb.
 					Memory: fmt.Sprintf("%dMi", img.memoryMB),
 				}},
 			},
-			Commands:  []string{"/usr/local/bin/multica-agent-server"},
-			Env:       envVars,
+			Commands:  []string{agentapi.ServerPath},
+			Env:       []*v1alpha1.EnvVar{{Name: agentapi.PasswordEnv, Value: fixturePassword}},
 			SessionId: d.name,
 			Gateway:   &v1alpha1.GatewayRef{Name: d.name},
 		},
@@ -149,21 +144,27 @@ type runFixture struct {
 	ctx           context.Context
 	cfg           config.Config
 	ax            ax.Client
-	store         *journal.SQLiteStore
+	store         *journal.SQLStore
 	multica       multicaclient.Client
 	multicaServer *multicaFixture
 	orch          *orchestrator.Orchestrator
 	task          multicaclient.Task
 	taskName      string
 	cluster       *cluster
-	providerFor   func(profile, taskName string) (provider.Provider, error)
+	agentFor      func(taskName string) (orchestrator.Agent, error)
 }
 
-// fixtureProfile is the profile of the runs on the fixture image. The fixture
-// harness ignores the model; the harness field is moot because the image
-// always serves the fixture harness.
+// testEndpoints' models are ignored by the fixture harness.
+func testEndpoints() map[string]config.ModelEndpoint {
+	return map[string]config.ModelEndpoint{
+		"fixture":   {Type: agentapi.EndpointAnthropic, BaseURL: "https://fixture-model.example.com", Models: []config.EndpointModel{{ID: "fixture-model"}}},
+		"anthropic": {Type: agentapi.EndpointAnthropic, Models: []config.EndpointModel{{ID: "claude-sonnet-4-5"}}},
+	}
+}
+
+// fixtureProfile's harness is moot: the fixture image always serves the fixture harness.
 func fixtureProfile() config.Profile {
-	return config.Profile{Model: "fixture/fixture-model", ModelProvider: "anthropic", Agents: []string{"build"}}
+	return config.Profile{ModelEndpoints: []string{"fixture"}, Harnesses: []string{agentapi.HarnessOpenCode}, Agents: []string{"build"}}
 }
 
 // startRun wires an orchestrator over the real ax-server and a fake Multica
@@ -184,6 +185,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	cfg.AX.TaskImage = img.image
 	cfg.AX.TaskMemoryMB = img.memoryMB
 	cfg.AX.TaskCPUMillis = img.cpuMillis
+	cfg.Endpoints = testEndpoints()
 	cfg.Profiles = map[string]config.Profile{profileName: profile}
 	cfg.AgentServerPassword = fixturePassword
 	for _, fn := range customize {
@@ -198,14 +200,14 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	// Mint the router certificate here: providers are built on run goroutines,
-	// where t.Setenv must not run.
+	// Mint the router certificate here: agents are built on run goroutines,
+	// where t.Fatalf must not run.
 	c.ensureRouterCertificate(t)
-	providerFor := func(profile, taskName string) (provider.Provider, error) {
-		return agentclient.New(profile, c.actorClient(t, taskName, fixturePassword)), nil
+	agentFor := func(taskName string) (orchestrator.Agent, error) {
+		return orchestrator.AgentClient(agentclient.New(c.actorClient(t, taskName, fixturePassword))), nil
 	}
-	multica := multicaclient.New(cfg, nil)
-	if _, err := multicaclient.RegisterRuntimes(ctx, multica, cfg); err != nil {
+	multica, err := multicaclient.New(multicaclient.Settings{ServerURL: cfg.Multica.ServerURL, Token: cfg.Multica.Token, WorkspaceID: cfg.Multica.WorkspaceID}, nil).Register(ctx, cfg.Hosts())
+	if err != nil {
 		t.Fatalf("register runtime: %v", err)
 	}
 	axClient := c.axClient(ctx, t)
@@ -214,11 +216,21 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 		Multica:     multica,
 		AX:          axClient,
 		Credentials: kube.NewK8sCredentials(c.client),
-		ProviderFor: providerFor,
+		AgentFor:    agentFor,
 		Cfg:         cfg,
 	})
 
-	taskName, err := ax.TaskName(ax.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName), "issue", "agent-it-issue-"+suffix)
+	task := multicaclient.Task{
+		TaskID:      "task-" + suffix,
+		RuntimeID:   multicaServer.runtimeID,
+		WorkspaceID: multicaServer.workspaceID,
+		AgentID:     "agent-it",
+		Kind:        multicaclient.KindIssue,
+		IssueID:     "issue-" + suffix,
+		IssueStatus: "todo",
+		AuthToken:   multicaServer.taskToken,
+	}
+	taskName, _, err := orchestrator.TaskNameFor(identity.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName), agentapi.HarnessOpenCode, task)
 	if err != nil {
 		t.Fatalf("derive task name: %v", err)
 	}
@@ -232,20 +244,10 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 		multica:       multica,
 		multicaServer: multicaServer,
 		orch:          orch,
-		task: multicaclient.Task{
-			RunID:       "run-" + suffix,
-			TaskID:      "task-" + suffix,
-			RuntimeID:   multicaServer.runtimeID,
-			WorkspaceID: multicaServer.workspaceID,
-			AgentID:     "agent-it",
-			Kind:        "issue",
-			IssueID:     "issue-" + suffix,
-			IssueStatus: "todo",
-			AuthToken:   multicaServer.taskToken,
-		},
-		taskName:    taskName,
-		cluster:     c,
-		providerFor: providerFor,
+		task:          task,
+		taskName:      taskName,
+		cluster:       c,
+		agentFor:      agentFor,
 	}
 }
 
@@ -260,7 +262,7 @@ func (rf *runFixture) handle(t *testing.T) error {
 
 func (rf *runFixture) run(t *testing.T) journal.Run {
 	t.Helper()
-	run, err := rf.store.Run(rf.ctx, rf.task.RunID)
+	run, err := rf.store.Run(rf.ctx, rf.task.TaskID)
 	if err != nil {
 		t.Fatalf("read run: %v", err)
 	}
@@ -326,7 +328,7 @@ func probeReadyz(t *testing.T, c *cluster, taskName string, timeout time.Duratio
 
 func TestEndToEndRun(t *testing.T) {
 	profile := fixtureProfile()
-	profile.AgentConfig = json.RawMessage(`{"fixture":{"marker":"it"}}`)
+	profile.AgentConfig = map[string]json.RawMessage{agentapi.HarnessOpenCode: json.RawMessage(`{"fixture":{"marker":"it"}}`)}
 	var mcpURL string
 	rf := startRun(t, fixtureTaskImage, "fixture", profile, "it", func(cfg *config.Config) {
 		// An operator MCP server; the run only checks that the RunConfig
@@ -372,11 +374,14 @@ func TestEndToEndRun(t *testing.T) {
 	if mcp, ok := got.MCPServers["it-mcp"]; !ok || mcp.Type != "remote" || mcp.URL != mcpURL {
 		t.Fatalf("recorded MCP servers = %+v, want it-mcp remote %s", got.MCPServers, mcpURL)
 	}
-	if len(got.SkillDirs) != 2 || !strings.HasPrefix(got.SkillDirs[0], "/workspace/.multica-skills-") || got.SkillDirs[1] != "/opt/multica/skills" {
-		t.Fatalf("recorded skill dirs = %v, want [/workspace/.multica-skills-<run> /opt/multica/skills]", got.SkillDirs)
+	if len(got.SkillDirs) != 2 || !strings.HasSuffix(got.SkillDirs[0], "/sessions/"+run.ProviderSessionID+"/skills") || got.SkillDirs[1] != "/opt/multica/skills" {
+		t.Fatalf("recorded skill dirs = %v, want [<state>/sessions/<session>/skills /opt/multica/skills]", got.SkillDirs)
 	}
-	if !jsonEqual(got.Settings, profile.AgentConfig) {
-		t.Fatalf("recorded settings = %s, want the profile's agent_config %s", got.Settings, profile.AgentConfig)
+	if want := profile.AgentConfig[agentapi.HarnessOpenCode]; !jsonEqual(got.Settings, want) {
+		t.Fatalf("recorded settings = %s, want the profile's agent_config %s", got.Settings, want)
+	}
+	if e := got.Endpoint; e == nil || e.Name != "fixture" || e.Model != "fixture-model" || e.BaseURL != "https://fixture-model.example.com" {
+		t.Fatalf("recorded endpoint = %+v, want fixture/fixture-model", e)
 	}
 }
 
@@ -389,7 +394,7 @@ func TestQuickCreateRun(t *testing.T) {
 	rf.task.Kind = multicaclient.KindQuickCreate
 	rf.task.IssueID, rf.task.IssueStatus = "", ""
 	rf.task.QuickCreatePrompt = "the login button is broken"
-	taskName, err := ax.TaskName(ax.RuntimeKey(rf.cfg.Multica.WorkspaceID, rf.cfg.Multica.BridgeName), "quick-create", rf.task.TaskID)
+	taskName, _, err := orchestrator.TaskNameFor(identity.RuntimeKey(rf.cfg.Multica.WorkspaceID, rf.cfg.Multica.BridgeName), agentapi.HarnessOpenCode, rf.task)
 	if err != nil {
 		t.Fatalf("derive task name: %v", err)
 	}
@@ -399,7 +404,7 @@ func TestQuickCreateRun(t *testing.T) {
 	if err := rf.handle(t); err != nil {
 		t.Fatalf("HandleTask: %v (multica calls: %s)", err, m.summary())
 	}
-	if run := rf.run(t); run.Status != "done" || run.Kind != journal.RunKindQuickCreate || run.ActorName != taskName {
+	if run := rf.run(t); run.Status != "done" || run.Kind != multicaclient.KindQuickCreate || run.ActorName != taskName {
 		t.Fatalf("run = %s/%s on %q, want done/quick-create on %q (multica calls: %s)", run.Status, run.Kind, run.ActorName, taskName, m.summary())
 	}
 	if !strings.Contains(m.completeOutput(), fixture.Reply) {
@@ -431,11 +436,11 @@ func TestRecreatedTaskStartsPromptly(t *testing.T) {
 		Multica:     rf.multica,
 		AX:          rf.ax,
 		Credentials: kube.NewK8sCredentials(rf.cluster.client),
-		ProviderFor: rf.providerFor,
+		AgentFor:    rf.agentFor,
 		Cfg:         cfg,
 	})
 	task := rf.task
-	task.RunID, task.TaskID = task.RunID+"-2", task.TaskID+"-2"
+	task.TaskID = task.TaskID + "-2"
 	if err := rf.multica.StartTask(rf.ctx, &task); err != nil {
 		t.Fatalf("StartTask: %v", err)
 	}
@@ -443,7 +448,7 @@ func TestRecreatedTaskStartsPromptly(t *testing.T) {
 	if err := orch.HandleTask(rf.ctx, task); err != nil {
 		t.Fatalf("second HandleTask: %v (multica calls: %s)", err, rf.multicaServer.summary())
 	}
-	if run, err := rf.store.Run(rf.ctx, task.RunID); err != nil || run.Status != "done" {
+	if run, err := rf.store.Run(rf.ctx, task.TaskID); err != nil || run.Status != "done" {
 		t.Fatalf("second run status = %q (err %v), want done", run.Status, err)
 	}
 	if took := time.Since(start); took > 2*time.Minute {
@@ -452,18 +457,18 @@ func TestRecreatedTaskStartsPromptly(t *testing.T) {
 }
 
 // recordedRunConfig resumes the suspended task, reattaches to the run's
-// session and reads the RunConfig the fixture harness recorded. Reattaching
-// also proves the session survived the suspend.
-func recordedRunConfig(t *testing.T, rf *runFixture) agentapi.RunConfig {
+// session and reads what the fixture harness recorded. Reattaching also
+// proves the session survived the suspend.
+func recordedRunConfig(t *testing.T, rf *runFixture) fixture.Record {
 	t.Helper()
 	run := rf.run(t)
 	if _, err := rf.ax.ResumeTask(rf.ctx, rf.cfg.AX.Atespace, rf.taskName); err != nil {
 		t.Fatalf("ResumeTask: %v", err)
 	}
 	waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, "WORKING", 60*time.Second)
-	prov, err := rf.providerFor(run.Profile, rf.taskName)
+	prov, err := rf.agentFor(rf.taskName)
 	if err != nil {
-		t.Fatalf("build provider: %v", err)
+		t.Fatalf("reach the agent server: %v", err)
 	}
 	sess := attachEventually(rf.ctx, t, prov, run.ProviderSessionID)
 	defer func() { _ = sess.Close(rf.ctx) }()
@@ -471,7 +476,7 @@ func recordedRunConfig(t *testing.T, rf *runFixture) agentapi.RunConfig {
 	if err != nil {
 		t.Fatalf("read %s: %v", fixture.ConfigFile, err)
 	}
-	var cfg agentapi.RunConfig
+	var cfg fixture.Record
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("decode %s: %v", fixture.ConfigFile, err)
 	}
@@ -480,14 +485,14 @@ func recordedRunConfig(t *testing.T, rf *runFixture) agentapi.RunConfig {
 
 // attachEventually attaches to sessionID, retrying while the agent server
 // starts after a resume. ErrSessionGone is final.
-func attachEventually(ctx context.Context, t *testing.T, prov provider.Provider, sessionID string) provider.Session {
+func attachEventually(ctx context.Context, t *testing.T, prov orchestrator.Agent, sessionID string) orchestrator.Session {
 	t.Helper()
 	for deadline := time.Now().Add(60 * time.Second); ; time.Sleep(2 * time.Second) {
 		sess, err := prov.Attach(ctx, sessionID)
 		switch {
 		case err == nil:
 			return sess
-		case errors.Is(err, provider.ErrSessionGone), time.Now().After(deadline):
+		case errors.Is(err, agentclient.ErrSessionGone), time.Now().After(deadline):
 			t.Fatalf("attach session %s: %v", sessionID, err)
 		}
 	}
@@ -531,7 +536,7 @@ func TestEgressInjection(t *testing.T) {
 			Effects: &ateapipb.HttpRuleEffects{
 				ReplaceHeaders: []*ateapipb.CredentialHeader{{
 					Header:        header,
-					CredentialUri: ax.CredentialURI(c.credentialNamespace, secretName, "token"),
+					CredentialUri: egress.SecretRef{Namespace: c.credentialNamespace, Secret: secretName, Key: "token"}.URI(),
 				}},
 			},
 		},
@@ -542,16 +547,21 @@ func TestEgressInjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode egress request: %v", err)
 	}
-	prov := agentclient.New("fixture", c.actorClient(t, d.name, fixturePassword))
-	var sess provider.Session
+	prov := orchestrator.AgentClient(agentclient.New(c.actorClient(t, d.name, fixturePassword)))
+	var sess orchestrator.Session
 	deadline := time.Now().Add(60 * time.Second)
 	var last string
 	for ; time.Now().Before(deadline); time.Sleep(time.Second) {
 		if sess == nil {
 			// The agent server binds shortly after the task reports WORKING.
-			if sess, err = prov.Start(d.ctx, provider.SessionOpts{Workdir: "/workspace"}); err != nil {
+			if sess, err = prov.Start(d.ctx, agentapi.CreateSessionRequest{}); err != nil {
 				last = err.Error()
 				continue
+			}
+			// The fixture harness never calls the endpoint; a run config only needs one.
+			endpoint := &agentapi.Endpoint{Name: "fixture", Type: agentapi.EndpointAnthropic, BaseURL: "https://fixture.invalid", AuthHeader: "x-api-key", Model: "fixture-model"}
+			if err = sess.Configure(d.ctx, agentapi.RunConfig{Endpoint: endpoint}); err != nil {
+				t.Fatalf("configure fixture session: %v", err)
 			}
 			t.Cleanup(func() { _ = sess.Close(context.Background()) })
 		}
@@ -585,19 +595,19 @@ func TestEgressInjection(t *testing.T) {
 }
 
 // fixtureTurn runs one prompt to completion and returns the assistant reply.
-func fixtureTurn(ctx context.Context, sess provider.Session, prompt string) (string, error) {
-	if _, err := sess.SendPrompt(ctx, prompt); err != nil {
+func fixtureTurn(ctx context.Context, sess orchestrator.Session, prompt string) (string, error) {
+	if err := sess.SendPrompt(ctx, rand.Text(), prompt); err != nil {
 		return "", err
 	}
 	if err := sess.WaitIdle(ctx); err != nil {
 		return "", err
 	}
-	history, err := sess.History(ctx)
+	info, err := sess.Info(ctx)
 	if err != nil {
 		return "", err
 	}
-	if n := len(history); n > 0 && history[n-1].Role == "assistant" {
-		return history[n-1].Text, nil
+	if end := info.Turn.End; end.Kind == agentapi.EventTurnEnd && end.Text != "" {
+		return end.Text, nil
 	}
 	return "", errors.New("the turn produced no reply")
 }
@@ -610,7 +620,7 @@ func TestActorServerRejectsWrongPassword(t *testing.T) {
 	img := fixtureTaskImage(t, c)
 	d := newDirectTask(t, c, "auth", 3*time.Minute)
 	d.createReady(t, img, nil)
-	// The router certificate's env and file must outlive the subtests.
+	// The router certificate file must outlive the subtests.
 	c.ensureRouterCertificate(t)
 
 	for _, attempt := range []struct {
@@ -850,7 +860,6 @@ func (m *multicaFixture) transcripts() []multicaclient.TranscriptMessage {
 	return slices.Clone(m.transcriptLog)
 }
 
-// transcriptCount counts the transcript messages containing text.
 func (m *multicaFixture) transcriptCount(text string) int {
 	count := 0
 	for _, message := range m.transcripts() {

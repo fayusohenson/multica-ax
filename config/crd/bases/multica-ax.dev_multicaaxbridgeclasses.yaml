@@ -64,6 +64,72 @@ spec:
               MulticaAXBridgeClassSpec is the install settings shared by every
               MulticaAXBridge that names the class.
             properties:
+              allowedBridgeNamespaces:
+                description: |-
+                  AllowedBridgeNamespaces selects the namespaces whose MulticaAXBridges
+                  may use the class; others report BridgeNamespaceNotAllowed and lose
+                  their worker. Default: all namespaces.
+                properties:
+                  from:
+                    default: All
+                    description: From is All, or Selector to match namespace labels
+                      against selector.
+                    enum:
+                    - All
+                    - Selector
+                    type: string
+                  selector:
+                    description: Selector matches the labels of a bridge's Namespace.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                type: object
+                x-kubernetes-validations:
+                - message: selector is required when from is Selector
+                  rule: self.from != 'Selector' || has(self.selector)
+                - message: selector may only be set when from is Selector
+                  rule: self.from == 'Selector' || !has(self.selector)
               atenet:
                 description: |-
                   Atenet configures the atenet router the worker's conversation dial
@@ -74,7 +140,7 @@ spec:
                     description: |-
                       PodIdentity mounts the worker's pod identity certificate and the
                       router CA and defaults routerCAFile and routerClientCertFile to them.
-                      The router must allowlist spiffe://cluster.local/ns/<namespace>/sa/multica-ax-<bridge>.
+                      The router must allowlist the bridge's status.workerSPIFFEID.
                     type: boolean
                   routerCAFile:
                     description: |-
@@ -131,7 +197,7 @@ spec:
                   image:
                     description: |-
                       Image is the worker (bridge) image. When unset the manager's
-                      -bridge-image flag (env MULTICA_AX_BRIDGE_IMAGE) applies. Pin
+                      -bridge-image flag applies. Pin
                       repository@sha256:<digest> in production.
                     minLength: 1
                     type: string
@@ -202,16 +268,16 @@ spec:
                   CredentialNamespace is the namespace the workers' egress credential
                   Secrets live in (CREDENTIAL_NAMESPACE). Default: each MulticaAXBridge's
                   own namespace. Every namespace with a bridge of this class can read
-                  and overwrite every Secret in it. A worker Role and RoleBinding in
-                  another namespace are not owned by the bridge: delete them by hand
-                  after deleting the bridge or changing this field.
+                  and overwrite every Secret in it. Requires a different workerNamespace,
+                  else bridges outside this namespace report InvalidSpec.
                 maxLength: 63
                 minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                 type: string
               journal:
                 description: |-
-                  Journal selects the worker's journal backend. Default: SQLite on an
-                  emptyDir volume.
+                  Journal selects the worker's journal backend. Default: SQLite on a
+                  PersistentVolumeClaim.
                 properties:
                   postgres:
                     description: |-
@@ -221,8 +287,8 @@ spec:
                       urlSecretRef:
                         description: |-
                           URLSecretRef selects the DSN (JOURNAL_POSTGRES_URL); key defaults to
-                          "url". It is read from each MulticaAXBridge's namespace; the operator
-                          does not copy Secrets between namespaces.
+                          "url". It is read from each MulticaAXBridge's namespace and copied to
+                          the workerNamespace.
                         properties:
                           key:
                             description: Key of the Secret to read. The default depends
@@ -245,14 +311,19 @@ spec:
                   sqlite:
                     description: SQLite configures the SQLite journal.
                     properties:
-                      path:
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: Size is the claim's storage request. Default
+                          5Gi.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      storageClassName:
                         description: |-
-                          Path is the journal file (JOURNAL_PATH). Default
-                          /var/lib/multica-ax/journal/journal.db. The volume is mounted at the
-                          parent of the file's directory, so the path needs at least three
-                          components.
+                          StorageClassName is the claim's StorageClass. Default: the cluster's
+                          default StorageClass.
                         minLength: 1
-                        pattern: ^(/[^/]+){3,}$
                         type: string
                     type: object
                   type:
@@ -309,10 +380,22 @@ spec:
                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                     type: string
                 type: object
+              workerNamespace:
+                description: |-
+                  WorkerNamespace is the existing namespace the workers' Deployment,
+                  ServiceAccount and Secret copies run in. Default: each bridge's own.
+                maxLength: 63
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
             required:
             - atenet
             - ax
             type: object
+            x-kubernetes-validations:
+            - message: credentialNamespace must differ from workerNamespace
+              rule: '!has(self.credentialNamespace) || !has(self.workerNamespace)
+                || self.credentialNamespace != self.workerNamespace'
           status:
             description: MulticaAXBridgeClassStatus reports whether the class is usable.
             properties:

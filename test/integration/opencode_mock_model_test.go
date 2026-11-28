@@ -3,34 +3,80 @@
 package integration
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/config"
-	"github.com/fayusohenson/multica-ax/internal/provider"
+	"github.com/fayusohenson/multica-ax/internal/kube"
+	"github.com/fayusohenson/multica-ax/internal/orchestrator"
 )
-
-// deadProviderAgentConfig repoints the image's mock provider at a refused
-// port through the profile's agent_config, so a turn fails promptly and
-// deterministically while the model reference stays valid.
-const deadProviderAgentConfig = `{"provider":{"mock":{"npm":"@opencode/ai/providers/openai-compatible","name":"Mock","options":{"baseURL":"http://127.0.0.1:1/v1","apiKey":"dead-key"},"models":{"mock-model":{"name":"Mock Model"}}}}}`
-
-const mockModel = "mock/mock-model"
 
 // startMockModelRun runs the production OpenCode binary, behind the agent
 // server's OpenCode harness, against a mock model inside the task.
 func startMockModelRun(t *testing.T, dead bool, suffix string) *runFixture {
 	t.Helper()
-	profile := config.Profile{Harness: config.HarnessOpenCode, Model: mockModel, Agents: []string{"build"}}
+	profile := config.Profile{ModelEndpoints: []string{"fixture"}, Harnesses: []string{agentapi.HarnessOpenCode}, Agents: []string{"build"}}
+	rf := startRun(t, mockModelTaskImage, "mock", profile, suffix)
+	endpoint := agentapi.Endpoint{Name: "mock", Type: agentapi.EndpointOpenAIChat, BaseURL: "https://127.0.0.1:8443/v1", AuthHeader: "Authorization", Model: "mock-model"}
 	if dead {
-		// Reaches OpenCode only through the harness layering
-		// RunConfig.Settings into its config.
-		profile.AgentConfig = []byte(deadProviderAgentConfig)
+		// A refused port fails the turn promptly and deterministically.
+		endpoint.BaseURL = "https://127.0.0.1:1/v1"
 	}
-	return startRun(t, mockModelTaskImage, "mock", profile, suffix)
+	inner := rf.agentFor
+	rf.agentFor = func(taskName string) (orchestrator.Agent, error) {
+		p, err := inner(taskName)
+		if err != nil {
+			return nil, err
+		}
+		return mockRouted{p, endpoint}, nil
+	}
+	rf.orch = orchestrator.New(orchestrator.Deps{
+		Store:       rf.store,
+		Multica:     rf.multica,
+		AX:          rf.ax,
+		Credentials: kube.NewK8sCredentials(rf.cluster.client),
+		AgentFor:    rf.agentFor,
+		Cfg:         rf.cfg,
+	})
+	return rf
+}
+
+// mockRouted replaces the run's endpoint with the image's localhost mock model.
+type mockRouted struct {
+	orchestrator.Agent
+	endpoint agentapi.Endpoint
+}
+
+func (p mockRouted) Start(ctx context.Context, opts agentapi.CreateSessionRequest) (orchestrator.Session, error) {
+	sess, err := p.Agent.Start(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return mockSession{sess, p.endpoint}, nil
+}
+
+func (p mockRouted) Attach(ctx context.Context, id string) (orchestrator.Session, error) {
+	sess, err := p.Agent.Attach(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return mockSession{sess, p.endpoint}, nil
+}
+
+type mockSession struct {
+	orchestrator.Session
+	endpoint agentapi.Endpoint
+}
+
+func (s mockSession) Configure(ctx context.Context, cfg agentapi.RunConfig) error {
+	cfg.Endpoint = &s.endpoint
+	return s.Session.Configure(ctx, cfg)
 }
 
 // TestOpenCodeMockModelProviderError checks that a provider error surfaces as an
@@ -117,22 +163,22 @@ func verifyColdResumeSessionAttach(t *testing.T, rf *runFixture, sessionID, preC
 	}
 	waitForState(rf.ctx, t, rf.ax, rf.cfg.AX.Atespace, rf.taskName, "WORKING", 60*time.Second)
 
-	prov, err := rf.providerFor("mock", rf.taskName)
+	prov, err := rf.agentFor(rf.taskName)
 	if err != nil {
-		t.Fatalf("build provider: %v", err)
+		t.Fatalf("reach the agent server: %v", err)
 	}
 	// The agent server takes seconds to bind after a cold resume; retry
 	// transient errors until a definitive answer.
-	var sess provider.Session
+	var sess orchestrator.Session
 	var attachErr error
 	for attachDeadline := time.Now().Add(60 * time.Second); ; time.Sleep(2 * time.Second) {
 		sess, attachErr = prov.Attach(rf.ctx, sessionID)
-		if attachErr == nil || errors.Is(attachErr, provider.ErrSessionGone) || time.Now().After(attachDeadline) {
+		if attachErr == nil || errors.Is(attachErr, agentclient.ErrSessionGone) || time.Now().After(attachDeadline) {
 			break
 		}
 	}
 	switch {
-	case errors.Is(attachErr, provider.ErrSessionGone):
+	case errors.Is(attachErr, agentclient.ErrSessionGone):
 		t.Run("attach falls back to a fresh session", func(t *testing.T) {
 			t.Logf("Attach(%q) = ErrSessionGone; the bridge's fresh-session path applies", sessionID)
 		})
@@ -157,7 +203,7 @@ func verifyColdResumeSessionAttach(t *testing.T, rf *runFixture, sessionID, preC
 	}
 
 	// A follow-up turn must append past the pre-suspend cursor.
-	if _, err := sess.SendPrompt(rf.ctx, "Reply with the single word: resumed"); err != nil {
+	if err := sess.SendPrompt(rf.ctx, "follow-up-after-resume", "Reply with the single word: resumed"); err != nil {
 		t.Fatalf("follow-up prompt after the cold resume: %v", err)
 	}
 	for contDeadline := time.Now().Add(90 * time.Second); ; time.Sleep(time.Second) {

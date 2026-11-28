@@ -2,7 +2,6 @@ package kube
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -29,9 +28,6 @@ func NewK8sDeploymentRestarter(clientset kubernetes.Interface) DeploymentRestart
 // `kubectl rollout restart`. It needs get/patch on the Deployment; errors are
 // returned so callers can ask for a manual restart.
 func (r *k8sDeploymentRestarter) RestartDeployment(ctx context.Context, namespace, name string) error {
-	if name == "" {
-		return errors.New("kube: restart deployment: no deployment name configured")
-	}
 	patch := fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{"multica-ax/restartedAt":%q}}}}}`,
 		time.Now().UTC().Format(time.RFC3339))
 	if _, err := r.clientset.AppsV1().Deployments(namespace).Patch(ctx, name,

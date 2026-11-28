@@ -53,11 +53,8 @@ on the install.
   and the agent server then needs a moment to accept connections. The
   bridge's dial retries cover this.
 - The AX API is pre-stable. `github.com/google/ax` is pinned to a commit and
-  bumped deliberately, together with `AX_REF` in `.mise/tasks/kind-up`.
+  bumped deliberately; `.mise/tasks/kind-up` follows go.mod.
 - Only the latest session of a task resumes: a rerun whose
-  `prior_session_id` names an older one starts a new conversation. Issue
-  tasks from v0.3.0 and earlier were shared by all agents on an issue; they
-  are left idle and reaped by the TTL sweep, and each agent's first run after
-  the upgrade clones a fresh workspace. Those versions never reported
-  sessions, so the first chat turn after the upgrade starts a new
-  conversation.
+  `prior_session_id` names an older one starts a new conversation.
+- The bridge refuses a journal written by an earlier release; start it with
+  an empty journal.

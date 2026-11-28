@@ -334,10 +334,12 @@ func relayTunnel(routerSide net.Conn, routerSideBuf io.Reader, agentSide net.Con
 	go func() { defer closeBoth(); _, _ = io.Copy(routerSide, agentSide) }()
 }
 
-// trustCA trusts the router's CA through ATENET_ROUTER_CA_FILE.
-func trustCA(t *testing.T, fr *fakeRouter) {
+// trustedConfig is testRouterConfig trusting the router's CA.
+func trustedConfig(t *testing.T, fr *fakeRouter) RouterConfig {
 	t.Helper()
-	t.Setenv(routerCAFileEnv, writeFile(t, "ca.pem", fr.ca.pem()))
+	cfg := testRouterConfig()
+	cfg.CAFile = writeFile(t, "ca.pem", fr.ca.pem())
+	return cfg
 }
 
 func testRouterConfig() RouterConfig {
@@ -355,8 +357,7 @@ func newTunnel(t *testing.T) (*fakeAgent, *fakeRouter, *http.Client) {
 	t.Helper()
 	agent := newFakeAgent(t)
 	router := newFakeRouter(t, agent, nil)
-	trustCA(t, router)
-	hc := newTestClient(t, testRouterConfig(), router.ln)
+	hc := newTestClient(t, trustedConfig(t, router), router.ln)
 	return agent, router, hc
 }
 
@@ -380,7 +381,6 @@ func get(ctx context.Context, hc *http.Client, target string) (*http.Response, e
 	return hc.Do(req)
 }
 
-// getBody performs a GET and returns the status code and body.
 func getBody(t *testing.T, hc *http.Client, target string) (int, string) {
 	t.Helper()
 	resp, err := get(t.Context(), hc, target)
@@ -397,7 +397,6 @@ func TestNewActorHTTPClientValidation(t *testing.T) {
 	tests := []struct {
 		name    string
 		cfg     RouterConfig
-		env     map[string]string
 		wantErr string
 	}{
 		{
@@ -422,14 +421,12 @@ func TestNewActorHTTPClientValidation(t *testing.T) {
 		},
 		{
 			name:    "client key without client cert",
-			cfg:     RouterConfig{ConnectEndpoint: "router.example:8444", Atespace: "a", Actor: "t"},
-			env:     map[string]string{routerClientKeyFileEnv: "/tmp/unused.key"},
+			cfg:     RouterConfig{ConnectEndpoint: "router.example:8444", Atespace: "a", Actor: "t", ClientKeyFile: "/tmp/unused.key"},
 			wantErr: "is set without",
 		},
 		{
 			name:    "unparseable CA file",
-			cfg:     RouterConfig{ConnectEndpoint: "router.example:8444", Atespace: "a", Actor: "t"},
-			env:     map[string]string{routerCAFileEnv: garbageCA},
+			cfg:     RouterConfig{ConnectEndpoint: "router.example:8444", Atespace: "a", Actor: "t", CAFile: garbageCA},
 			wantErr: "contains no valid certificates",
 		},
 		{
@@ -440,9 +437,6 @@ func TestNewActorHTTPClientValidation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for k, v := range tt.env {
-				t.Setenv(k, v)
-			}
 			_, err := NewActorHTTPClient(tt.cfg)
 			require.ErrorContains(t, err, tt.wantErr)
 		})
@@ -478,7 +472,7 @@ func TestActorHTTPClientTunnel(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.JSONEq(t, `{"data":{"id":"t1"}}`, body)
 
-	cfg := testRouterConfig()
+	cfg := trustedConfig(t, router)
 	cfg.Password = "wrong"
 	status, _ = getBody(t, newTestClient(t, cfg, router.ln), "/api/session/t1")
 	require.Equal(t, http.StatusUnauthorized, status)
@@ -547,16 +541,16 @@ func TestActorHTTPClientTunnel(t *testing.T) {
 func TestActorHTTPClientServerNameOverride(t *testing.T) {
 	agent := newFakeAgent(t)
 	router := newFakeRouter(t, agent, nil)
-	trustCA(t, router)
+	cfg := trustedConfig(t, router)
 	// Dialed as 127.0.0.1 but verified against the certificate's DNS SAN.
-	t.Setenv(routerServerNameEnv, "example.com")
+	cfg.ServerName = "example.com"
 
-	status, _ := getBody(t, newTestClient(t, testRouterConfig(), router.ln), "/api/session/t1")
+	status, _ := getBody(t, newTestClient(t, cfg, router.ln), "/api/session/t1")
 	require.Equal(t, http.StatusOK, status)
 
 	// A name the certificate does not carry fails verification.
-	t.Setenv(routerServerNameEnv, "other.example")
-	_, err := get(t.Context(), newTestClient(t, testRouterConfig(), router.ln), "/api/session/t1")
+	cfg.ServerName = "other.example"
+	_, err := get(t.Context(), newTestClient(t, cfg, router.ln), "/api/session/t1")
 	require.ErrorContains(t, err, "TLS handshake")
 }
 
@@ -565,9 +559,10 @@ func TestActorHTTPClientServerNameOverride(t *testing.T) {
 func TestActorHTTPClientRefusesUntrustedRouter(t *testing.T) {
 	agent := newFakeAgent(t)
 	router := newFakeRouter(t, agent, nil)
-	t.Setenv(routerCAFileEnv, writeFile(t, "other-ca.pem", newTestCA(t).pem()))
+	cfg := testRouterConfig()
+	cfg.CAFile = writeFile(t, "other-ca.pem", newTestCA(t).pem())
 
-	_, err := get(t.Context(), newTestClient(t, testRouterConfig(), router.ln), "/api/session/t1")
+	_, err := get(t.Context(), newTestClient(t, cfg, router.ln), "/api/session/t1")
 	require.ErrorContains(t, err, "TLS handshake")
 	connects, _ := router.contract()
 	require.Zero(t, connects)
@@ -593,27 +588,28 @@ func TestActorHTTPClientClientCertificate(t *testing.T) {
 
 	agent := newFakeAgent(t)
 	router := newFakeRouter(t, agent, clientCA.pool())
-	trustCA(t, router)
+	trusted := trustedConfig(t, router)
 
 	t.Run("required", func(t *testing.T) {
-		_, err := get(t.Context(), newTestClient(t, testRouterConfig(), router.ln), "/api/session/t1")
+		_, err := get(t.Context(), newTestClient(t, trusted, router.ln), "/api/session/t1")
 		require.Error(t, err)
 		require.Zero(t, agent.hitsFor("/api/session/t1"))
 	})
 
 	t.Run("separate cert and key files", func(t *testing.T) {
-		cfg := testRouterConfig()
+		cfg := trusted
 		cfg.ClientCertFile = writeFile(t, "tls.crt", certPEM)
 		cfg.ClientKeyFile = writeFile(t, "tls.key", keyPEM)
 		status, _ := getBody(t, newTestClient(t, cfg, router.ln), "/api/session/t1")
 		require.Equal(t, http.StatusOK, status)
 	})
 
-	t.Run("podCertificate bundle via env", func(t *testing.T) {
+	t.Run("podCertificate bundle", func(t *testing.T) {
 		// kubelet writes the key first, then the chain.
 		bundle := append(append([]byte{}, keyPEM...), certPEM...)
-		t.Setenv(routerClientCertFileEnv, writeFile(t, "credentialbundle.pem", bundle))
-		status, _ := getBody(t, newTestClient(t, testRouterConfig(), router.ln), "/api/session/t1")
+		cfg := trusted
+		cfg.ClientCertFile = writeFile(t, "credentialbundle.pem", bundle)
+		status, _ := getBody(t, newTestClient(t, cfg, router.ln), "/api/session/t1")
 		require.Equal(t, http.StatusOK, status)
 	})
 }
@@ -662,7 +658,8 @@ func TestActorHTTPClientConnectHonoursContext(t *testing.T) {
 	certPEM, keyPEM := ca.issue(t, x509.ExtKeyUsageServerAuth, nil, []net.IP{net.IPv4(127, 0, 0, 1)})
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	require.NoError(t, err)
-	t.Setenv(routerCAFileEnv, writeFile(t, "ca.pem", ca.pem()))
+	cfg := testRouterConfig()
+	cfg.CAFile = writeFile(t, "ca.pem", ca.pem())
 
 	ln := listenAsync()
 	t.Cleanup(func() { _ = ln.Close() })
@@ -682,7 +679,7 @@ func TestActorHTTPClientConnectHonoursContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err = get(ctx, newTestClient(t, testRouterConfig(), ln), "/api/session/t1")
+	_, err = get(ctx, newTestClient(t, cfg, ln), "/api/session/t1")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(start), 5*time.Second)
 }

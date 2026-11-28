@@ -86,7 +86,7 @@ func TestWakeLoopDispatchesHints(t *testing.T) {
 	require.Equal(t, "runtime_ids=rt-123", query)
 
 	// The first poll is immediate; the next would wait an hour.
-	handled, _ := startClaimLoop(t, c, nil)
+	handled, _ := startClaimLoop(t, c)
 	fx.eventually(t, func() bool { return fx.claimRequests == 1 }, "initial poll")
 	fx.mu.Lock()
 	fx.claimQueue = append(fx.claimQueue, taskClaim("task-1"))
@@ -131,12 +131,6 @@ func TestWakeSocketSubscribesEveryRuntime(t *testing.T) {
 	fx.mu.Lock()
 	defer fx.mu.Unlock()
 	require.Equal(t, "runtime_ids="+url.QueryEscape("rt-123,rt-a,rt-b"), fx.wakeQueries[0])
-}
-
-func TestWakeLoopRequiresRegistration(t *testing.T) {
-	_, c := newTestClient(t)
-	c.runtimes = nil
-	require.Error(t, c.WakeLoop(context.Background(), WakeHooks{}))
 }
 
 func TestWakeSocketRejectedHandshakeOmitsURL(t *testing.T) {

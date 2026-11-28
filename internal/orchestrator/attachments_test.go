@@ -12,8 +12,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
 func encodePNG(t *testing.T, width, height int) []byte {
@@ -53,7 +53,7 @@ func imageAttachment(h *harness, id, filename, contentType string, data []byte) 
 		DownloadURL: "/api/attachments/" + id + "/download",
 	}
 	h.mc.attachmentData[id] = data
-	return multicaclient.AttachmentRef{ID: id, Filename: filename, NeedsMetadata: true}
+	return multicaclient.AttachmentRef{ID: id, Filename: filename}
 }
 
 func TestBuildPromptAttachments(t *testing.T) {
@@ -82,17 +82,17 @@ func TestBuildPromptAttachments(t *testing.T) {
 		SizeBytes: 1234, DownloadURL: "/api/attachments/pdf/download",
 	}
 	task.Attachments = append(task.Attachments,
-		multicaclient.AttachmentRef{ID: "pdf", Filename: "spec.pdf", NeedsMetadata: true})
+		multicaclient.AttachmentRef{ID: "pdf", Filename: "spec.pdf"})
 	// A file over the 5 MB limit is named unavailable.
 	h.mc.attachmentMeta["big"] = multicaclient.AttachmentRef{
 		ID: "big", Filename: "big.pdf", ContentType: "application/pdf",
 		SizeBytes: 6_000_000, DownloadURL: "/api/attachments/big/download",
 	}
 	task.Attachments = append(task.Attachments,
-		multicaclient.AttachmentRef{ID: "big", Filename: "big.pdf", NeedsMetadata: true})
+		multicaclient.AttachmentRef{ID: "big", Filename: "big.pdf"})
 	// A deleted attachment (404 from metadata) is unavailable.
 	task.Attachments = append(task.Attachments,
-		multicaclient.AttachmentRef{ID: "gone", Filename: "gone.pdf", NeedsMetadata: true})
+		multicaclient.AttachmentRef{ID: "gone", Filename: "gone.pdf"})
 
 	blocks := orch.buildPromptAttachments(context.Background(), task)
 
@@ -138,7 +138,7 @@ func TestBuildPromptAttachments_EscapesUntrustedMetadata(t *testing.T) {
 				ID: "pdf", Filename: tc.filename, ContentType: tc.contentType,
 				SizeBytes: 10, DownloadURL: "/api/attachments/pdf/download",
 			}
-			task.Attachments = []multicaclient.AttachmentRef{{ID: "pdf", Filename: tc.filename, NeedsMetadata: true}}
+			task.Attachments = []multicaclient.AttachmentRef{{ID: "pdf", Filename: tc.filename}}
 
 			blocks := orch.buildPromptAttachments(context.Background(), task)
 			require.Contains(t, blocks, tc.want)
@@ -193,7 +193,7 @@ func TestHandleTask_RotatesAndClearsTaskToken(t *testing.T) {
 			write.name == "multica-task-token-"+taskName(task) &&
 			write.value == task.AuthToken
 	}
-	h.prov.sess.events = []provider.Event{msg("1", "hello"), turnEnd("2")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "hello"), turnEnd("2")}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 	require.True(t, rotatedBeforeFetch, "the Secret is written before the attachment fetch")
@@ -207,29 +207,6 @@ func TestHandleTask_RotatesAndClearsTaskToken(t *testing.T) {
 	require.Equal(t, task.AuthToken, writes[0].value)
 	require.Equal(t, "", writes[1].value, "the token is cleared on the success path")
 	require.NoError(t, writes[1].ctxErr)
-
-	r, err := h.store.Run(context.Background(), task.RunID)
-	require.NoError(t, err)
-	require.NotContains(t, string(r.Payload), task.AuthToken)
-	require.NotContains(t, string(r.Payload), "AuthToken")
-}
-
-// AgentMCPConfig header values may hold credentials the payload sanitizer
-// cannot see, so the field is never journaled.
-func TestHandleTask_JournalPayloadOmitsAgentMCPConfig(t *testing.T) {
-	h := newHarness(t, testConfig())
-	orch := h.orchestrator(newRecAX())
-	task := chatTask()
-	task.AgentMCPConfig = []byte(`{"mcpServers":{"x":{"url":"https://mcp.example.com/x","headers":{"Authorization":"Bearer sk-agent-secret-123"}}}}`)
-
-	h.prov.sess.events = []provider.Event{msg("1", "hello"), turnEnd("2")}
-	require.NoError(t, orch.HandleTask(context.Background(), task))
-
-	r, err := h.store.Run(context.Background(), task.RunID)
-	require.NoError(t, err)
-	require.NotContains(t, string(r.Payload), "sk-agent-secret-123")
-	require.NotContains(t, string(r.Payload), "mcpServers")
-	require.NotContains(t, string(r.Payload), "https://mcp.example.com")
 }
 
 func TestHandleTask_ClearsTaskTokenWithDetachedContext(t *testing.T) {
@@ -239,7 +216,7 @@ func TestHandleTask_ClearsTaskTokenWithDetachedContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	h.prov.sess.events = []provider.Event{msg("1", "hello"), turnEnd("2")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "hello"), turnEnd("2")}
 	h.prov.sess.onSend = func(string) { cancel() }
 
 	err := orch.HandleTask(ctx, task)

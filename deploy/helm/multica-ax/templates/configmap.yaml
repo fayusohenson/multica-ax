@@ -9,9 +9,12 @@
 {{- fail "config.multica.token is not allowed: the daemon token belongs in the env Secret (MULTICA_TOKEN)" -}}
 {{- end -}}
 {{- end -}}
-{{- with .Values.config.journal -}}
-{{- if hasKey . "postgres_url" -}}
-{{- fail "config.journal.postgres_url is not allowed: the DSN belongs in the env Secret (JOURNAL_POSTGRES_URL)" -}}
+{{- if hasKey .Values.config "journal" -}}
+{{- fail "config.journal is not allowed: set journal.backend; the Postgres DSN belongs in the env Secret (JOURNAL_POSTGRES_URL)" -}}
+{{- end -}}
+{{- with .Values.config.credentials -}}
+{{- if or (hasKey . "provider_namespace") (hasKey . "provider_deployment") -}}
+{{- fail "config.credentials.provider_namespace/provider_deployment are not allowed: set credentials.providerNamespace and credentials.providerDeployment" -}}
 {{- end -}}
 {{- end -}}
 apiVersion: v1
@@ -23,14 +26,10 @@ metadata:
 data:
   config.json: |
     {{- $cfg := deepCopy .Values.config -}}
-    {{- $_ := set $cfg "journal" (dict "backend" .Values.journal.backend "path" .Values.journal.path) -}}
+    {{- $_ := set $cfg "journal" (dict "backend" .Values.journal.backend) -}}
     {{- $creds := deepCopy (get $cfg "credentials" | default dict) -}}
     {{- $_ := set $creds "namespace" (include "multica-ax.credentialNamespace" .) -}}
-    {{- if .Values.credentials.providerNamespace -}}
-    {{- $_ := set $creds "provider_namespace" .Values.credentials.providerNamespace -}}
-    {{- end -}}
-    {{- if .Values.credentials.providerDeployment -}}
-    {{- $_ := set $creds "provider_deployment" .Values.credentials.providerDeployment -}}
-    {{- end -}}
+    {{- $_ := set $creds "provider_namespace" (include "multica-ax.providerNamespace" .) -}}
+    {{- $_ := set $creds "provider_deployment" (include "multica-ax.providerDeployment" .) -}}
     {{- $_ := set $cfg "credentials" $creds -}}
     {{- toJson $cfg | nindent 4 }}

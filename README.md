@@ -10,7 +10,8 @@ Code or Codex. An optional operator manages runtimes declaratively.
 
 ## How it works
 
-1. The bridge registers one Multica runtime per profile and claims its agents' tasks.
+1. The bridge registers each profile as a Multica host with one runtime per harness and
+   claims its agents' tasks.
 2. Each run executes in a long-lived AX task whose gateway holds the credentials.
 3. `multica-agent-server` in the task drives the harness; events stream back to Multica.
 
@@ -19,7 +20,7 @@ Code or Codex. An optional operator manages runtimes declaratively.
 - Kubernetes 1.37+ and Agent Substrate with a WorkerPool.
 - AX at the pinned commit ([installation](docs/installation.md#ax)).
 - A Multica workspace ID, a user token (PAT) and the `multica` CLI.
-- A digest-pinned actor image per harness ([details](docs/installation.md)).
+- The digest-pinned task image, which carries every harness ([details](docs/installation.md)).
 
 ## Quick start
 
@@ -41,13 +42,12 @@ Code or Codex. An optional operator manages runtimes declaratively.
      --set config.multica.workspace_id=<workspace-id> \
      --set config.ax.server_endpoint=ax-server.ax-system:8080 \
      --set config.ax.atespace=<atespace> \
-     --set config.ax.task_image=ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:<digest> \
+     --set config.ax.task_image=ghcr.io/fayusohenson/multica-ax-actor-task@sha256:<digest> \
      --set config.atenet.router_endpoint=https://atenet-router.ate-system.svc:8444
    ```
 
-3. Provision and register. `setup` creates placeholder credential Secrets, grants the
-   atespace access to the credential namespace, restarts the credential provider and
-   registers one runtime per profile. The example Job runs `setup --check` (read-only); remove
+3. Provision and register: `setup` creates placeholder credential Secrets, grants the
+   atespace the credential namespace and registers each profile's runtimes. The example Job runs `setup --check` (read-only); remove
    `--check` and pin the image digest to provision:
 
    ```sh
@@ -57,9 +57,9 @@ Code or Codex. An optional operator manages runtimes declaratively.
    kubectl -n multica-system delete job multica-ax-setup
    ```
 
-4. Replace the placeholder Secrets (model: `multica-<profile>-model`, key `api-key`;
-   git: `multica-<profile>-git-<host>`, key `token`), bind an agent to the runtime of its
-   profile and assign it an issue:
+4. Replace the placeholder Secrets (model endpoint: `multica-endpoint-<endpoint>`, key
+   `api-key`; git: `multica-<profile>-git-<host>`, key `token`), bind an agent to a
+   runtime of its profile and assign it an issue:
 
    ```sh
    multica agent update <agent-id> --runtime-id <runtime-id-of-profile>
@@ -68,9 +68,8 @@ Code or Codex. An optional operator manages runtimes declaratively.
 
 ## Operator
 
-The operator renders one bridge worker per `MulticaAXBridge`, from a cluster-scoped
-`MulticaAXBridgeClass` and the `MulticaAXProfile`s the bridge lists. Install it with
-its chart ([`docs/operator.md`](docs/operator.md)), then apply a bridge:
+The operator renders one bridge worker per `MulticaAXBridge` and its profiles and
+model endpoints. Install it ([`docs/operator.md`](docs/operator.md)), then apply:
 
 ```yaml
 apiVersion: multica-ax.dev/v1alpha1
@@ -82,13 +81,25 @@ spec:
     serverURL: https://multica.example.com
     tokenSecretRef: { name: workspace-token }
   agentServerPasswordSecretRef: { name: workspace-server-password }
-  profiles: [{ name: anthropic-main }]
+---
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXModelEndpoint
+metadata: { name: anthropic, namespace: multica-system }
+spec: { type: Anthropic }
+---
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXProfile
+metadata: { name: anthropic-main, namespace: multica-system }
+spec:
+  bridgeRef: { name: workspace-ws-demo-1 }
+  modelEndpoints: [{ name: anthropic }]
+  defaultModel: anthropic/claude-sonnet-4-5
 ```
 
 ## Documentation
 
 [Installation](docs/installation.md), [configuration](docs/configuration.md) (env,
-profiles, credentials, egress), [operator](docs/operator.md), [operations](docs/operations.md)
+model endpoints, profiles, credentials, egress), [operator](docs/operator.md), [operations](docs/operations.md)
 (health, metrics, troubleshooting, limitations) and [architecture](docs/architecture.md)
 (design and security model).
 

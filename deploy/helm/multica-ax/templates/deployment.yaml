@@ -2,13 +2,6 @@
 {{- fail "replicaCount > 1 is not supported: the bridge is single-instance (the journal advisory lock is not a sharding mechanism)" -}}
 {{- end -}}
 {{- $sqlite := eq .Values.journal.backend "sqlite" -}}
-{{- $journalMount := "" -}}
-{{- if $sqlite -}}
-{{- $journalMount = dir .Values.journal.path -}}
-{{- if not (and (hasPrefix "/" .Values.journal.path) (ne $journalMount "/")) -}}
-{{- fail "journal.path must be an absolute path in a dedicated directory below the container root (e.g. /var/lib/multica-ax/journal.db)" -}}
-{{- end -}}
-{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -76,7 +69,6 @@ spec:
               port: http
             periodSeconds: 30
             failureThreshold: 3
-            initialDelaySeconds: 30
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
@@ -89,32 +81,13 @@ spec:
               mountPath: /tmp
             {{- if $sqlite }}
             - name: journal
-              mountPath: {{ $journalMount | quote }}
+              mountPath: /var/lib/multica-ax
             {{- end }}
             {{- if .Values.routerTLS.enabled }}
             - name: atenet-router-tls
               mountPath: /var/run/atenet-router
               readOnly: true
             {{- end }}
-      {{- if $sqlite }}
-      # The journal directory must be owned by 65532; fsGroup only sets the group.
-      initContainers:
-        - name: journal-ownership
-          image: busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
-          command: ["chown", "-R", "65532:65532", {{ $journalMount | quote }}]
-          securityContext:
-            runAsUser: 0
-            runAsNonRoot: false
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-              add: ["CHOWN"]
-            seccompProfile:
-              type: RuntimeDefault
-          volumeMounts:
-            - name: journal
-              mountPath: {{ $journalMount | quote }}
-      {{- end }}
       volumes:
         - name: config
           configMap:

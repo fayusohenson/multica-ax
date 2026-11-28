@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -22,7 +23,7 @@ func heartbeatAt(t time.Time) func() time.Time {
 }
 
 func readyDeps() Deps {
-	return Deps{Metrics: metrics.New(), JournalPing: pingOK, LastHeartbeat: heartbeatAt(time.Now())}
+	return Deps{Metrics: metrics.New(), JournalPing: pingOK, LastHeartbeat: heartbeatAt(time.Now()), HeartbeatInterval: 15 * time.Second, Logger: slog.New(slog.DiscardHandler)}
 }
 
 func do(t *testing.T, h http.Handler, method, path string) (int, string) {
@@ -56,12 +57,6 @@ func TestReadyz(t *testing.T) {
 		{
 			name:     "zero heartbeat",
 			mutate:   func(d *Deps) { d.LastHeartbeat = heartbeatAt(time.Time{}) },
-			wantCode: http.StatusServiceUnavailable,
-			wantBody: "heartbeat not recorded",
-		},
-		{
-			name:     "no heartbeat source",
-			mutate:   func(d *Deps) { d.LastHeartbeat = nil },
 			wantCode: http.StatusServiceUnavailable,
 			wantBody: "heartbeat not recorded",
 		},
@@ -108,10 +103,9 @@ func TestServeCancelReturnsNil(t *testing.T) {
 	ln := pipenet.Listen()
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, ln, Deps{Metrics: metrics.New()})
+		done <- serve(ctx, ln, readyDeps())
 	}()
 
-	// The server is up: a request through the listener is answered.
 	hc := &http.Client{Transport: &http.Transport{DialContext: ln.DialContext}}
 	resp, err := hc.Get("http://pipe/healthz")
 	require.NoError(t, err)

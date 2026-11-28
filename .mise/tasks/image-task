@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+#MISE description="Build the base and task images"
+#MISE depends=["image-base"]
+set -o errexit -o nounset -o pipefail
+cd "${MISE_PROJECT_ROOT:-.}"
+
+docker build -f images/task/Dockerfile \
+  --build-arg ACTOR_BASE_IMAGE="${ACTOR_BASE_IMAGE:-ghcr.io/fayusohenson/multica-ax-actor-base:dev}" \
+  -t "${TASK_IMAGE:-ghcr.io/fayusohenson/multica-ax-actor-task:dev}" .

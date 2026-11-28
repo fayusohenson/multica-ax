@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - configmaps
-  - serviceaccounts
   verbs:
   - create
   - get
@@ -18,6 +17,15 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - persistentvolumeclaims
   - secrets
   verbs:
   - create
@@ -25,11 +33,23 @@ rules:
   - get
   - update
 - apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
+  - watch
+- apiGroups:
   - apps
   resources:
   - deployments
   verbs:
   - create
+  - delete
   - get
   - list
   - update
@@ -39,7 +59,7 @@ rules:
   resources:
   - multicaaxagentcredentials
   - multicaaxbridgeclasses
-  - multicaaxbridges
+  - multicaaxmodelendpoints
   - multicaaxprofiles
   verbs:
   - get
@@ -50,10 +70,21 @@ rules:
   resources:
   - multicaaxagentcredentials/status
   - multicaaxbridgeclasses/status
+  - multicaaxbridges/finalizers
   - multicaaxbridges/status
+  - multicaaxmodelendpoints/status
   - multicaaxprofiles/status
   verbs:
   - update
+- apiGroups:
+  - multica-ax.dev
+  resources:
+  - multicaaxbridges
+  verbs:
+  - get
+  - list
+  - update
+  - watch
 - apiGroups:
   - multica-operator.dev
   resources:
@@ -84,5 +115,6 @@ rules:
   - roles
   verbs:
   - create
+  - delete
   - get
   - update

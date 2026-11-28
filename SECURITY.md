@@ -49,7 +49,7 @@ These rules are security controls, not style rules. A change that weakens
 one needs a security review in the pull request.
 
 - No credentials in the repo, logs, or journal. Never commit a real token,
-  key, or password. The journal sanitizes payloads; do not bypass it.
+  key, or password. The journal stores no task content; keep it that way.
 - Never weaken TLS. No `InsecureSkipVerify`, no silent downgrade, and no
   plaintext transport except to ax-server, which serves only plaintext gRPC
   (`internal/ax/dial.go`), and an `http://` Multica server URL on loopback for

@@ -1,0 +1,46 @@
+# Model APIs the profiles in multica-system route runs to, rendered as
+# model_endpoints. Each key lives in a Secret in the credential namespace,
+# default multica-endpoint-<endpoint>, key api-key; the gateway injects it.
+#
+# A static models list is the catalog; without one the worker lists the
+# endpoint's models, which needs egress from the worker to its host.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXModelEndpoint
+metadata:
+  name: anthropic
+  namespace: multica-system
+spec:
+  type: Anthropic
+  models:
+    - id: claude-sonnet-4-5
+      label: Claude Sonnet 4.5
+    - id: claude-opus-4-5
+      label: Claude Opus 4.5
+---
+# Discovered models, filtered by glob.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXModelEndpoint
+metadata:
+  name: openai
+  namespace: multica-system
+spec:
+  type: OpenAIResponses
+  include:
+    - gpt-5*
+---
+# An OpenAI-compatible gateway with a custom auth header and Secret.
+apiVersion: multica-ax.dev/v1alpha1
+kind: MulticaAXModelEndpoint
+metadata:
+  name: gateway
+  namespace: multica-system
+spec:
+  type: OpenAIChat
+  baseURL: https://gw.example.com/v1
+  auth:
+    header: X-Gateway-Key
+    secretRef:
+      name: gateway-key
+      key: key
+  models:
+    - id: llama-4-maverick

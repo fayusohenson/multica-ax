@@ -9,7 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Metrics holds the bridge's collectors and their private registry.
+// Metrics is the bridge's collector set.
 type Metrics struct {
 	registry *prometheus.Registry
 
@@ -31,7 +31,7 @@ var (
 	lagBuckets    = []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60, 300}
 )
 
-// New builds a Metrics with its own registry. Each call is independent.
+// New builds a Metrics on a fresh registry.
 func New() *Metrics {
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
@@ -79,22 +79,22 @@ func (m *Metrics) IncRunState(state string) {
 	m.runs.WithLabelValues(state).Inc()
 }
 
-// IncRunsInFlight adds delta to the in-flight run gauge.
+// IncRunsInFlight moves the in-flight gauge by delta.
 func (m *Metrics) IncRunsInFlight(delta int) {
 	m.inFlight.Add(float64(delta))
 }
 
-// ObserveClaimToActor records the claim→actor latency in seconds.
+// ObserveClaimToActor records seconds from claim to a ready actor.
 func (m *Metrics) ObserveClaimToActor(seconds float64) {
 	m.claimToActor.Observe(seconds)
 }
 
-// ObserveActorResume records an actor resume duration in seconds.
+// ObserveActorResume records seconds spent resuming an actor.
 func (m *Metrics) ObserveActorResume(seconds float64) {
 	m.actorResume.Observe(seconds)
 }
 
-// ObserveSSEEventLag records the processing lag of a provider event in seconds.
+// ObserveSSEEventLag records seconds from a provider event's timestamp to its processing.
 func (m *Metrics) ObserveSSEEventLag(seconds float64) {
 	m.sseEventLag.Observe(seconds)
 }

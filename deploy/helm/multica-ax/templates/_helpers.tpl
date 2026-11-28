@@ -69,3 +69,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- default (default .Release.Namespace (dig "credentials" "namespace" "" .Values.config)) .Values.credentials.namespace -}}
 {{- end -}}
+
+{{- define "multica-ax.providerNamespace" -}}
+{{- required "credentials.providerNamespace is required" .Values.credentials.providerNamespace -}}
+{{- end -}}
+
+{{- define "multica-ax.providerDeployment" -}}
+{{- required "credentials.providerDeployment is required" .Values.credentials.providerDeployment -}}
+{{- end -}}

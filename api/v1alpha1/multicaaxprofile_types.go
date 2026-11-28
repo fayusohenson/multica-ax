@@ -6,59 +6,57 @@ import (
 )
 
 // MulticaAXProfileSpec is a worker provider profile, rendered into the worker
-// config under provider_profiles.<name>. The bridge registers one Multica
-// runtime per profile.
+// config under provider_profiles.<name>. Each profile is one Multica host
+// with a runtime per harness.
 type MulticaAXProfileSpec struct {
-	// Harness selects the agent CLI the profile's tasks run (harness).
-	// Claude Code needs an Anthropic or Anthropic-compatible modelProvider;
-	// Codex needs an OpenAI or OpenAI-compatible one with bearer auth and no
-	// agentConfig.
-	// +kubebuilder:default=OpenCode
-	// +optional
-	Harness Harness `json:"harness,omitempty"`
+	// BridgeRef names the MulticaAXBridge in this namespace that serves the
+	// profile.
+	// +kubebuilder:validation:Required
+	BridgeRef LocalObjectReference `json:"bridgeRef"`
 
-	// RuntimeName is the display name of the profile's Multica runtime
-	// (runtime_name). Default "<harness> (AX, <profile>)".
+	// DisplayName titles the profile's Multica host (display_name). Default
+	// the profile name.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=100
 	// +optional
-	RuntimeName string `json:"runtimeName,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+
+	// ModelEndpoints names the MulticaAXModelEndpoints in this namespace the
+	// profile's runs may use (model_endpoints). Two may share a host only
+	// with the same auth header, prefix and Secret.
+	// +kubebuilder:validation:MinItems=1
+	// +listType=map
+	// +listMapKey=name
+	ModelEndpoints []LocalObjectReference `json:"modelEndpoints"`
+
+	// Harnesses allowlists the harnesses the profile registers a runtime for
+	// (harnesses). Empty means every harness its endpoints support.
+	// +listType=set
+	// +optional
+	Harnesses []Harness `json:"harnesses,omitempty"`
 
 	// TaskImage overrides the class's task image for this profile
-	// (task_image). It must carry the harness's agent server. AX accepts
-	// only digest-pinned references (repository@sha256:<64 lowercase hex>);
-	// the operator reports anything else as InvalidSpec.
+	// (task_image). It must carry the agent servers of the profile's
+	// harnesses and be digest-pinned (repository@sha256:<64 lowercase hex>).
 	// +kubebuilder:validation:MinLength=1
 	// +optional
 	TaskImage string `json:"taskImage,omitempty"`
 
-	// Model is the model reference every run of this profile uses, e.g.
-	// "anthropic/claude-sonnet-4" ("provider/model[#variant]"). Harnesses
-	// other than OpenCode use the part after the slash.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinLength=1
-	Model string `json:"model"`
-
-	// ModelProvider selects the model egress rule (model_provider): a
-	// provider family ("anthropic", "google", "openai", "openrouter",
-	// "mistral", or "<family>-..." variants) or a bare gateway hostname. The
-	// model key lives in Secret multica-<profile>-model, key "api-key".
+	// DefaultModel ("<endpoint>/<model>") is the default model of every
+	// harness that may use the endpoint (default_model).
 	// +kubebuilder:validation:MinLength=1
 	// +optional
-	ModelProvider string `json:"modelProvider,omitempty"`
+	DefaultModel string `json:"defaultModel,omitempty"`
 
-	// ModelAuthHeader overrides the egress credential header for the model
-	// provider (model_auth_header). Empty means the provider default
-	// ("Authorization"; Anthropic "x-api-key", Google "x-goog-api-key").
-	// +kubebuilder:validation:MinLength=1
+	// DefaultModels overrides defaultModel per harness (default_models).
+	// +kubebuilder:validation:XValidation:rule="self.all(k, k in ['OpenCode', 'ClaudeCode', 'Codex'])",message="keys must be OpenCode, ClaudeCode or Codex"
 	// +optional
-	ModelAuthHeader string `json:"modelAuthHeader,omitempty"`
+	DefaultModels map[Harness]string `json:"defaultModels,omitempty"`
 
-	// ModelAuthPrefix overrides the credential value prefix
-	// (model_auth_prefix). Empty means "Bearer " (no prefix for the
-	// dedicated-header providers).
+	// AgentConfig holds a harness-native config fragment per harness, applied
+	// every run (agent_config). Codex supports none.
 	// +optional
-	ModelAuthPrefix string `json:"modelAuthPrefix,omitempty"`
+	AgentConfig *AgentConfig `json:"agentConfig,omitempty"`
 
 	// Agents restricts this profile to the named OpenCode agents (agents).
 	// Empty means every OpenCode agent. OpenCode harness only.
@@ -103,17 +101,10 @@ type MulticaAXProfileSpec struct {
 	// +optional
 	MCPCredentials []HostCredential `json:"mcpCredentials,omitempty"`
 
-	// MCPShareModelHost routes MCP traffic to the model provider's host over
-	// the model provider's egress rule (mcp_share_model_host).
+	// MCPShareModelHost lets MCP traffic to any referenced model endpoint's
+	// host ride that endpoint's egress rule (mcp_share_model_host).
 	// +optional
 	MCPShareModelHost bool `json:"mcpShareModelHost,omitempty"`
-
-	// AgentConfig is a harness-native config fragment applied every run
-	// (agent_config): top-level OpenCode config keys ("mcp" and "skills" are
-	// rejected), or --settings for Claude Code. Codex does not support it.
-	// +kubebuilder:validation:Type=object
-	// +optional
-	AgentConfig *apiextensions.JSON `json:"agentConfig,omitempty"`
 
 	// WebTools is Builtin (the harness's own fetch and, where offered, search
 	// tools) or Off, e.g. when MCP servers provide them (web_tools).
@@ -165,6 +156,20 @@ const (
 	HarnessCodex      Harness = "Codex"
 )
 
+// AgentConfig is a harness-native config fragment per harness.
+type AgentConfig struct {
+	// OpenCode holds top-level OpenCode config keys merged into
+	// opencode.json; "mcp" and "skills" are rejected.
+	// +kubebuilder:validation:Type=object
+	// +optional
+	OpenCode *apiextensions.JSON `json:"openCode,omitempty"`
+
+	// ClaudeCode is passed to Claude Code as --settings.
+	// +kubebuilder:validation:Type=object
+	// +optional
+	ClaudeCode *apiextensions.JSON `json:"claudeCode,omitempty"`
+}
+
 // NetworkProfile is a pass-through egress preset.
 // +kubebuilder:validation:Enum=Developer;Locked
 type NetworkProfile string
@@ -194,42 +199,55 @@ type MCPServerSpec struct {
 	URL string `json:"url"`
 }
 
-// MulticaAXProfileStatus reports whether the profile is usable and who uses it.
+// MulticaAXProfileStatus reports whether the bridge accepts the profile and
+// its runtimes.
 type MulticaAXProfileStatus struct {
 	// ObservedGeneration is the metadata.generation the status reflects.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Conditions holds the Ready condition: False with InvalidSpec when the
-	// worker's config loader rejects the profile on its own. Checks that
-	// depend on a bridge (e.g. host collisions with its Multica server) are
-	// reported on the MulticaAXBridge.
+	// Conditions holds the Accepted condition. Checks that depend on the
+	// bridge's other profiles are reported on the MulticaAXBridge.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// Bridges are the MulticaAXBridges that list this profile in
-	// spec.profiles.
+	// Bridge is the MulticaAXBridge spec.bridgeRef names.
 	// +optional
-	// +listType=set
-	Bridges []string `json:"bridges,omitempty"`
+	Bridge string `json:"bridge,omitempty"`
+
+	// Runtimes are the profile's registered runtimes, one per harness.
+	// +optional
+	// +listType=map
+	// +listMapKey=harness
+	Runtimes []ProfileRuntime `json:"runtimes,omitempty"`
+}
+
+// ProfileRuntime is a Multica runtime of a profile.
+type ProfileRuntime struct {
+	// Harness is the runtime's harness.
+	Harness Harness `json:"harness"`
+
+	// RuntimeID is the Multica runtime ID.
+	RuntimeID string `json:"runtimeID"`
+
+	// Provider is the runtime's Multica provider type.
+	Provider string `json:"provider"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:categories=multica,shortName=maxp
-// +kubebuilder:printcolumn:name="Harness",type="string",JSONPath=".spec.harness"
-// +kubebuilder:printcolumn:name="Model",type="string",JSONPath=".spec.model"
-// +kubebuilder:printcolumn:name="Provider",type="string",JSONPath=".spec.modelProvider"
-// +kubebuilder:printcolumn:name="Bridges",type="string",JSONPath=".status.bridges",priority=1
-// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
-// +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].reason"
+// +kubebuilder:printcolumn:name="Bridge",type="string",JSONPath=".spec.bridgeRef.name"
+// +kubebuilder:printcolumn:name="Harnesses",type="string",JSONPath=".spec.harnesses",priority=1
+// +kubebuilder:printcolumn:name="Accepted",type="string",JSONPath=".status.conditions[?(@.type=='Accepted')].status"
+// +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Accepted')].reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
 
-// MulticaAXProfile is a reusable model, toolchain and egress configuration
-// that MulticaAXBridges list in spec.profiles. It holds no secrets;
-// credentials live in Secrets referenced by name.
+// MulticaAXProfile is one Multica host of a MulticaAXBridge: the models,
+// toolchain and egress its runs get, with a runtime per harness. It holds no
+// secrets; credentials live in Secrets referenced by name.
 type MulticaAXProfile struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

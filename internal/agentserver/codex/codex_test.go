@@ -15,6 +15,14 @@ import (
 
 // fakeCodex writes a script that records its argv, stdin and auth env,
 // prints output and exits with code.
+
+// modelConfig is a run config on testEndpoint serving model.
+func modelConfig(model string) agentapi.RunConfig {
+	e := testEndpoint
+	e.Model = model
+	return agentapi.RunConfig{Endpoint: &e}
+}
+
 func fakeCodex(t *testing.T, output string, code int) (bin, dir string) {
 	t.Helper()
 	dir = t.TempDir()
@@ -39,8 +47,26 @@ func readLines(t *testing.T, path string) []string {
 	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 }
 
+var testEndpoint = agentapi.Endpoint{Name: "oai", Type: agentapi.EndpointOpenAIResponses, BaseURL: "https://api.openai.com/v1", AuthHeader: "Authorization", Model: "gpt-5"}
+
+// newHarness puts bin first on PATH as codex.
+func newHarness(t *testing.T, bin string) Harness {
+	t.Helper()
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return Harness{StateDir: t.TempDir()}
+}
+
+func configure(h Harness, workdir string, cfg agentapi.RunConfig, skillDirs ...string) error {
+	_, err := h.configure(workdir, cfg, skillDirs)
+	return err
+}
+
+// run runs turn, on testEndpoint unless its config names one.
 func run(t *testing.T, h Harness, turn agentserver.Turn) ([]agentapi.Event, string, error) {
 	t.Helper()
+	if turn.Config.Endpoint == nil {
+		turn.Config.Endpoint = &testEndpoint
+	}
 	var events []agentapi.Event
 	state, err := h.Run(context.Background(), turn, func(e agentapi.Event) { events = append(events, e) })
 	return events, state, err
@@ -65,13 +91,10 @@ not json
 `
 
 func TestRunMapsJSONL(t *testing.T) {
-	t.Setenv("OPENAI_BASE_URL", "")
-	t.Setenv("OPENAI_API_KEY", "placeholder")
-	t.Setenv("CODEX_API_KEY", "")
 	bin, dir := fakeCodex(t, successStream, 0)
 	workdir := t.TempDir()
-	h := Harness{Binary: bin, StateDir: t.TempDir()}
-	events, state, err := run(t, h, agentserver.Turn{Prompt: "list files", Model: "gpt-5.5-codex", Workdir: workdir})
+	h := newHarness(t, bin)
+	events, state, err := run(t, h, agentserver.Turn{Prompt: "list files", Config: modelConfig("gpt-5.5-codex"), Workdir: workdir})
 	require.NoError(t, err)
 	require.Equal(t, "0199a213-81c0-7800-8aa1-bbab2a035a53", state)
 
@@ -111,36 +134,56 @@ func TestRunMapsJSONL(t *testing.T) {
 	stdin, err := os.ReadFile(filepath.Join(dir, "stdin"))
 	require.NoError(t, err)
 	require.Equal(t, "list files", string(stdin))
-	require.Equal(t, []string{h.codexHome(workdir), "placeholder"}, readLines(t, filepath.Join(dir, "env")))
+	require.Equal(t, []string{h.codexHome(workdir), agentapi.CredentialPlaceholder}, readLines(t, filepath.Join(dir, "env")))
 	require.DirExists(t, h.codexHome(workdir))
 }
 
 func TestRunResumesThread(t *testing.T) {
-	t.Setenv("OPENAI_BASE_URL", "https://gateway.example/v1")
-	t.Setenv("CODEX_API_KEY", "codex-key")
+	t.Setenv("CODEX_API_KEY", "real-key")
 	bin, dir := fakeCodex(t, `{"type":"turn.completed","usage":{}}`+"\n", 0)
 	workdir := t.TempDir()
-	h := Harness{Binary: bin, StateDir: t.TempDir()}
+	h := newHarness(t, bin)
 	_, state, err := run(t, h, agentserver.Turn{Prompt: "x", State: "prev-thread", Workdir: workdir})
 	require.NoError(t, err)
 	require.Equal(t, "prev-thread", state)
 	require.Equal(t, []string{
 		"exec", "--json", "--color", "never", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
-		"-C", workdir, "resume", "prev-thread", "-",
+		"-C", workdir, "-m", "gpt-5", "resume", "prev-thread", "-",
 	}, readLines(t, filepath.Join(dir, "args")))
-	require.Equal(t, "codex-key", readLines(t, filepath.Join(dir, "env"))[1])
+	require.Equal(t, agentapi.CredentialPlaceholder, readLines(t, filepath.Join(dir, "env"))[1])
+}
 
-	// Without a prior Configure, Run writes the provider config itself.
-	config, err := os.ReadFile(filepath.Join(h.codexHome(workdir), "config.toml"))
+// Without a configured endpoint Codex would use its built-in provider.
+func TestRunRequiresConfiguredEndpoint(t *testing.T) {
+	bin, _ := fakeCodex(t, `{"type":"turn.completed","usage":{}}`+"\n", 0)
+	h := newHarness(t, bin)
+	_, err := h.Run(context.Background(), agentserver.Turn{Prompt: "x", Workdir: t.TempDir()}, func(agentapi.Event) {})
+	require.ErrorContains(t, err, "names no model endpoint")
+	require.ErrorContains(t, h.Check(agentapi.RunConfig{}), "names no model endpoint")
+	require.ErrorContains(t, h.Check(agentapi.RunConfig{Endpoint: &testEndpoint, Settings: []byte(`{}`)}), "agent_config")
+}
+
+// exec's global -m reaches thread/resume as its model override.
+func TestRunSwitchesModelOnResume(t *testing.T) {
+	bin, dir := fakeCodex(t, `{"type":"turn.completed","usage":{}}`+"\n", 0)
+	workdir := t.TempDir()
+	h := newHarness(t, bin)
+	endpoint := agentapi.Endpoint{Name: "other", Type: agentapi.EndpointOpenAIResponses, BaseURL: "https://other.example/v1", AuthHeader: "Authorization", Model: "gpt-5-mini"}
+	_, state, err := run(t, h, agentserver.Turn{Prompt: "x", State: "prev-thread", Workdir: workdir, Config: agentapi.RunConfig{Endpoint: &endpoint}})
 	require.NoError(t, err)
-	require.Contains(t, string(config), `base_url = "https://gateway.example/v1"`)
-	require.NotContains(t, string(config), "mcp_servers")
+	require.Equal(t, "prev-thread", state)
+	require.Equal(t, []string{
+		"exec", "--json", "--color", "never", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
+		"-C", workdir, "-m", "gpt-5-mini", "resume", "prev-thread", "-",
+	}, readLines(t, filepath.Join(dir, "args")))
+	config, err := os.ReadFile(filepath.Join(h.codexHome(workdir), configFile))
+	require.NoError(t, err)
+	require.Contains(t, string(config), `base_url = "https://other.example/v1"`)
 }
 
 // A thread Codex no longer has fails without output; the turn then starts a
 // new thread instead of failing every later turn.
 func TestRunStartsOverWhenResumeFails(t *testing.T) {
-	t.Setenv("OPENAI_BASE_URL", "")
 	bin, dir := fakeCodex(t, successStream, 0)
 	script, err := os.ReadFile(bin)
 	require.NoError(t, err)
@@ -148,22 +191,20 @@ func TestRunStartsOverWhenResumeFails(t *testing.T) {
 		"#!/bin/sh\ncase \" $* \" in *' resume '*) cat >/dev/null; echo 'Error: thread/resume: no rollout found' >&2; exit 1;; esac\n", 1)
 	require.NoError(t, os.WriteFile(bin, []byte(resumeFails), 0o700))
 
-	events, state, err := run(t, Harness{Binary: bin, StateDir: t.TempDir()}, agentserver.Turn{Prompt: "x", State: "gone", Workdir: t.TempDir()})
+	events, state, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", State: "gone", Workdir: t.TempDir()})
 	require.NoError(t, err)
 	require.Equal(t, "0199a213-81c0-7800-8aa1-bbab2a035a53", state)
 	require.Equal(t, agentapi.EventTurnEnd, events[len(events)-1].Kind)
 	require.NotContains(t, readLines(t, filepath.Join(dir, "args")), "resume")
 }
 
-func TestRunKeepsConfiguredServers(t *testing.T) {
-	t.Setenv("OPENAI_BASE_URL", "")
+func TestRunWritesTurnConfig(t *testing.T) {
 	bin, _ := fakeCodex(t, `{"type":"turn.completed","usage":{}}`+"\n", 0)
 	workdir := t.TempDir()
-	h := Harness{Binary: bin, StateDir: t.TempDir()}
-	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{
-		MCPServers: map[string]agentapi.MCPServer{"multica": {Type: "remote", URL: "https://mcp.example/mcp"}},
-	}))
-	_, _, err := run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir})
+	h := newHarness(t, bin)
+	_, _, err := run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir, Config: agentapi.RunConfig{
+		MCPServers: map[string]agentapi.MCPServer{"multica": {Type: agentapi.MCPRemote, URL: "https://mcp.example/mcp"}},
+	}})
 	require.NoError(t, err)
 	config, err := os.ReadFile(filepath.Join(h.codexHome(workdir), "config.toml"))
 	require.NoError(t, err)
@@ -210,7 +251,7 @@ func TestRunErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bin, _ := fakeCodex(t, tc.output, tc.code)
-			events, _, err := run(t, Harness{Binary: bin, StateDir: t.TempDir()}, agentserver.Turn{Prompt: "x", Workdir: t.TempDir()})
+			events, _, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", Workdir: t.TempDir()})
 			if tc.wantEvent != "" {
 				require.NoError(t, err)
 				terminal := 0
@@ -243,14 +284,14 @@ func TestRunAbortInterruptsCLI(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	state, err := Harness{Binary: bin, StateDir: t.TempDir()}.Run(ctx, agentserver.Turn{Prompt: "x", Workdir: dir}, func(agentapi.Event) { cancel() })
+	h := newHarness(t, bin)
+	state, err := h.Run(ctx, agentserver.Turn{Prompt: "x", Workdir: dir, Config: agentapi.RunConfig{Endpoint: &testEndpoint}}, func(agentapi.Event) { cancel() })
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, "live", state, "the thread ID seen so far is kept for the next turn")
 	require.FileExists(t, marker, "the CLI gets SIGINT so it can interrupt the turn and save the thread")
 }
 
 func TestConfigureWritesCodexHome(t *testing.T) {
-	t.Setenv("OPENAI_BASE_URL", "https://gateway.example/openai/v1")
 	stateDir := t.TempDir()
 	skillsA, skillsB := t.TempDir(), t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(skillsA, "review"), 0o755))
@@ -260,15 +301,16 @@ func TestConfigureWritesCodexHome(t *testing.T) {
 
 	h := Harness{StateDir: stateDir}
 	workdir := "/workspace/repo"
-	err := h.Configure(context.Background(), workdir, agentapi.RunConfig{
+	gateway := agentapi.Endpoint{Name: "gw", Type: agentapi.EndpointOpenAIResponses, BaseURL: "https://gateway.example/openai/v1", AuthHeader: "Authorization", Model: "gpt-5"}
+	err := configure(h, workdir, agentapi.RunConfig{
+		Endpoint: &gateway,
 		MCPServers: map[string]agentapi.MCPServer{
-			"multica": {Type: "remote", URL: "https://mcp.example/mcp", Headers: map[string]string{"Authorization": "Bearer x", "X-Run": `a"b`}},
-			"fs":      {Type: "local", Command: []string{"npx", "-y", `C:\srv`}, Env: map[string]string{"ROOT": "/w"}},
-			"bare":    {Type: "local", Command: []string{"srv"}},
+			"multica": {Type: agentapi.MCPRemote, URL: "https://mcp.example/mcp", Headers: map[string]string{"Authorization": "Bearer x", "X-Run": `a"b`}},
+			"fs":      {Type: agentapi.MCPLocal, Command: []string{"npx", "-y", `C:\srv`}, Env: map[string]string{"ROOT": "/w"}},
+			"bare":    {Type: agentapi.MCPLocal, Command: []string{"srv"}},
 		},
-		SkillDirs: []string{skillsA, filepath.Join(stateDir, "missing"), skillsB},
-		Settings:  []byte(`{"ignored":true}`),
-	})
+		Settings: []byte(`{"ignored":true}`),
+	}, skillsA, filepath.Join(stateDir, "missing"), skillsB)
 	require.NoError(t, err)
 
 	home := h.codexHome(workdir)
@@ -325,7 +367,7 @@ default_tools_approval_mode = "approve"
 
 	// Reconfiguring drops stale links but keeps Codex's own entries.
 	require.NoError(t, os.Mkdir(filepath.Join(skills, ".system"), 0o755))
-	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{}))
+	require.NoError(t, configure(h, workdir, agentapi.RunConfig{Endpoint: &testEndpoint}))
 	entries, err := os.ReadDir(skills)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
@@ -338,7 +380,7 @@ default_tools_approval_mode = "approve"
 func TestConfigureWebTools(t *testing.T) {
 	for webTools, want := range map[string]bool{"": false, "builtin": false, agentapi.WebToolsOff: true} {
 		h := Harness{StateDir: t.TempDir()}
-		require.NoError(t, h.Configure(context.Background(), "/w", agentapi.RunConfig{WebTools: webTools}))
+		require.NoError(t, configure(h, "/w", agentapi.RunConfig{Endpoint: &testEndpoint, WebTools: webTools}))
 		config, err := os.ReadFile(filepath.Join(h.codexHome("/w"), configFile))
 		require.NoError(t, err)
 		require.Equal(t, want, strings.Contains(string(config), "\nweb_search = \"disabled\"\n"), webTools)
@@ -347,39 +389,57 @@ func TestConfigureWebTools(t *testing.T) {
 
 func TestConfigureThinkingLevelAndServiceTier(t *testing.T) {
 	h := Harness{StateDir: t.TempDir()}
-	require.NoError(t, h.Configure(context.Background(), "/w", agentapi.RunConfig{ThinkingLevel: "high", ServiceTier: "priority"}))
+	require.NoError(t, configure(h, "/w", agentapi.RunConfig{Endpoint: &testEndpoint, ThinkingLevel: "high", ServiceTier: "priority"}))
 	config, err := os.ReadFile(filepath.Join(h.codexHome("/w"), configFile))
 	require.NoError(t, err)
 	top, _, _ := strings.Cut(string(config), "\n[")
 	require.Contains(t, top, "\nmodel_reasoning_effort = \"high\"\n", "a top-level key, before the first table")
 	require.Contains(t, top, "\nservice_tier = \"priority\"\n")
 
-	require.NoError(t, h.Configure(context.Background(), "/w", agentapi.RunConfig{}))
+	require.NoError(t, configure(h, "/w", agentapi.RunConfig{Endpoint: &testEndpoint}))
 	config, err = os.ReadFile(filepath.Join(h.codexHome("/w"), configFile))
 	require.NoError(t, err)
 	require.NotContains(t, string(config), "model_reasoning_effort")
 	require.NotContains(t, string(config), "service_tier")
 }
 
+func TestConfigureEndpoint(t *testing.T) {
+	endpoint := agentapi.Endpoint{Name: "gw", Type: agentapi.EndpointOpenAIResponses, BaseURL: "https://gw.example/v1", AuthHeader: "authorization", Model: "gpt-5"}
+	h := Harness{StateDir: t.TempDir()}
+	require.NoError(t, configure(h, "/w", agentapi.RunConfig{Endpoint: &endpoint}))
+	config, err := os.ReadFile(filepath.Join(h.codexHome("/w"), configFile))
+	require.NoError(t, err)
+	require.Contains(t, string(config), "\nbase_url = \"https://gw.example/v1\"\nenv_key = \"CODEX_API_KEY\"\nwire_api = \"responses\"\n")
+	require.NotContains(t, string(config), "env.example")
+
+	for name, mutate := range map[string]func(*agentapi.Endpoint){
+		"chat":      func(e *agentapi.Endpoint) { e.Type = agentapi.EndpointOpenAIChat },
+		"anthropic": func(e *agentapi.Endpoint) { e.Type = agentapi.EndpointAnthropic },
+		"x-api-key": func(e *agentapi.Endpoint) { e.AuthHeader = "x-api-key" },
+	} {
+		bad := endpoint
+		mutate(&bad)
+		require.Error(t, configure(h, "/w", agentapi.RunConfig{Endpoint: &bad}), name)
+	}
+}
+
 func TestConfigureRejectsBadServers(t *testing.T) {
 	tests := map[string]agentapi.MCPServer{
-		"no-command": {Type: "local"},
-		"no-url":     {Type: "remote"},
-		"unknown":    {Type: "sse"},
+		"no-url": {Type: agentapi.MCPRemote},
 	}
 	for name, server := range tests {
 		t.Run(name, func(t *testing.T) {
-			err := Harness{StateDir: t.TempDir()}.Configure(context.Background(), "/w", agentapi.RunConfig{
+			err := configure(Harness{StateDir: t.TempDir()}, "/w", agentapi.RunConfig{Endpoint: &testEndpoint,
 				MCPServers: map[string]agentapi.MCPServer{name: server},
 			})
 			require.Error(t, err)
 		})
 	}
-	err := Harness{StateDir: t.TempDir()}.Configure(context.Background(), "/w", agentapi.RunConfig{
-		MCPServers: map[string]agentapi.MCPServer{"bad name": {Type: "local", Command: []string{"x"}}},
+	err := configure(Harness{StateDir: t.TempDir()}, "/w", agentapi.RunConfig{Endpoint: &testEndpoint,
+		MCPServers: map[string]agentapi.MCPServer{"bad name": {Type: agentapi.MCPLocal, Command: []string{"x"}}},
 	})
 	require.ErrorContains(t, err, "must match")
-	require.Error(t, Harness{}.Configure(context.Background(), "/w", agentapi.RunConfig{}))
+	require.Error(t, configure(Harness{}, "/w", agentapi.RunConfig{Endpoint: &testEndpoint}), "StateDir is required")
 }
 
 func TestTOMLString(t *testing.T) {
@@ -387,8 +447,13 @@ func TestTOMLString(t *testing.T) {
 }
 
 func TestUsageExcludesCachedInput(t *testing.T) {
-	p := &parser{model: "m"}
-	require.Equal(t, []agentapi.Usage{{Model: "m", InputTokens: 10, OutputTokens: 5, CacheReadTokens: 60, CacheWriteTokens: 30}},
-		p.usage(&usage{InputTokens: 100, CachedInputTokens: 60, CacheWriteInputTokens: 30, OutputTokens: 5}))
-	require.Zero(t, p.usage(&usage{InputTokens: 50, CachedInputTokens: 60})[0].InputTokens)
+	for usage, want := range map[string]agentapi.Usage{
+		`{"input_tokens":100,"cached_input_tokens":60,"cache_write_input_tokens":30,"output_tokens":5}`: {Model: "m", InputTokens: 10, OutputTokens: 5, CacheReadTokens: 60, CacheWriteTokens: 30},
+		`{"input_tokens":50,"cached_input_tokens":60}`:                                                  {Model: "m", CacheReadTokens: 60},
+	} {
+		bin, _ := fakeCodex(t, `{"type":"turn.completed","usage":`+usage+"}\n", 0)
+		events, _, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", Config: modelConfig("m"), Workdir: t.TempDir()})
+		require.NoError(t, err)
+		require.Equal(t, []agentapi.Usage{want}, events[len(events)-1].Usage, usage)
+	}
 }

@@ -15,6 +15,15 @@ import (
 
 // fakeClaude writes a script that records its argv and stdin, prints output
 // and exits with code.
+
+// modelConfig is a run config whose endpoint serves model; none for "".
+func modelConfig(model string) agentapi.RunConfig {
+	if model == "" {
+		return agentapi.RunConfig{}
+	}
+	return agentapi.RunConfig{Endpoint: &agentapi.Endpoint{Name: "gw", Type: agentapi.EndpointAnthropic, BaseURL: "https://api.anthropic.com", AuthHeader: "x-api-key", Model: model}}
+}
+
 func fakeClaude(t *testing.T, output string, code int) (bin, argsFile, stdinFile string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -40,10 +49,19 @@ func run(t *testing.T, h Harness, turn agentserver.Turn) ([]agentapi.Event, stri
 	return events, state, err
 }
 
+// newHarness puts binary, when set, first on PATH as claude.
 func newHarness(t *testing.T, binary string) Harness {
 	t.Helper()
+	if binary != "" {
+		t.Setenv("PATH", filepath.Dir(binary)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
 	root := t.TempDir()
-	return Harness{Binary: binary, StateDir: filepath.Join(root, "state"), SkillsDir: filepath.Join(root, "skills")}
+	return Harness{StateDir: filepath.Join(root, "state"), SkillsDir: filepath.Join(root, "skills")}
+}
+
+func configure(h Harness, workdir string, cfg agentapi.RunConfig, skillDirs ...string) error {
+	_, _, err := h.configure(workdir, cfg, skillDirs)
+	return err
 }
 
 const successStream = `{"type":"system","subtype":"init","session_id":"0b6e5c1a-1111-4222-8333-444455556666"}
@@ -58,7 +76,8 @@ not json
 func TestRunMapsStreamJSON(t *testing.T) {
 	bin, argsFile, stdinFile := fakeClaude(t, successStream, 0)
 	workdir := t.TempDir()
-	events, state, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "list files", Model: "claude-sonnet-4-5", Workdir: workdir})
+	h := newHarness(t, bin)
+	events, state, err := run(t, h, agentserver.Turn{Prompt: "list files", Config: modelConfig("claude-sonnet-4-5"), Workdir: workdir})
 	require.NoError(t, err)
 	require.Equal(t, "0b6e5c1a-1111-4222-8333-444455556666", state)
 
@@ -81,8 +100,10 @@ func TestRunMapsStreamJSON(t *testing.T) {
 
 	args, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
-	require.Equal(t, []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions", "--strict-mcp-config", "--model", "claude-sonnet-4-5"},
-		strings.Fields(string(args)), "strict MCP config even before Configure, so a repository's .mcp.json never loads")
+	mcpPath, settingsPath := h.configPaths(workdir)
+	require.Equal(t, []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
+		"--strict-mcp-config", "--mcp-config", mcpPath, "--settings", settingsPath, "--model", "claude-sonnet-4-5"},
+		strings.Fields(string(args)), "strict MCP config even without a run config, so a repository's .mcp.json never loads")
 	stdin, err := os.ReadFile(stdinFile)
 	require.NoError(t, err)
 	require.Equal(t, "list files", string(stdin))
@@ -93,8 +114,8 @@ func TestRunReportsUsage(t *testing.T) {
 	const modelUsage = `"modelUsage":{` +
 		`"claude-sonnet-4-5-20250929":{"inputTokens":12,"outputTokens":512,"cacheReadInputTokens":18432,"cacheCreationInputTokens":2048,"webSearchRequests":0,"costUSD":0.0187449,"contextWindow":200000,"maxOutputTokens":64000},` +
 		`"claude-haiku-4-5-20251001":{"inputTokens":3150,"outputTokens":96,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0.00363,"contextWindow":200000,"maxOutputTokens":64000}}`
-	sonnet := agentapi.Usage{Model: "claude-sonnet-4-5-20250929", InputTokens: 12, OutputTokens: 512, CacheReadTokens: 18432, CacheWriteTokens: 2048, CostUSDTicks: 187_449_000}
-	haiku := agentapi.Usage{Model: "claude-haiku-4-5-20251001", InputTokens: 3150, OutputTokens: 96, CostUSDTicks: 36_300_000}
+	sonnet := agentapi.Usage{Model: "claude-sonnet-4-5-20250929", InputTokens: 12, OutputTokens: 512, CacheReadTokens: 18432, CacheWriteTokens: 2048}
+	haiku := agentapi.Usage{Model: "claude-haiku-4-5-20251001", InputTokens: 3150, OutputTokens: 96}
 	tests := []struct {
 		name   string
 		result string
@@ -113,7 +134,7 @@ func TestRunReportsUsage(t *testing.T) {
 			result: `{"type":"result","subtype":"success","is_error":false,"result":"ok","total_cost_usd":0.0187449,` + usage + `}`,
 			model:  "claude-sonnet-4-5",
 			kind:   agentapi.EventTurnEnd,
-			want:   []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 12, OutputTokens: 512, CacheReadTokens: 18432, CacheWriteTokens: 2048, CostUSDTicks: 187_449_000}},
+			want:   []agentapi.Usage{{Model: "claude-sonnet-4-5", InputTokens: 12, OutputTokens: 512, CacheReadTokens: 18432, CacheWriteTokens: 2048}},
 		},
 		{
 			name:   "error result",
@@ -130,7 +151,7 @@ func TestRunReportsUsage(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			bin, _, _ := fakeClaude(t, tc.result+"\n", 0)
-			events, _, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", Model: tc.model, Workdir: t.TempDir()})
+			events, _, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", Config: modelConfig(tc.model), Workdir: t.TempDir()})
 			require.NoError(t, err)
 			require.Len(t, events, 1)
 			require.Equal(t, tc.kind, events[0].Kind)
@@ -147,6 +168,16 @@ func TestRunResumesState(t *testing.T) {
 	args, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
 	require.Contains(t, string(args), "--resume\nprev-session\n")
+}
+
+func TestRunSwitchesModelOnResume(t *testing.T) {
+	bin, argsFile, _ := fakeClaude(t, `{"type":"result","subtype":"success","result":""}`+"\n", 0)
+	_, state, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", State: "prev-session", Config: modelConfig("claude-opus-4-1"), Workdir: t.TempDir()})
+	require.NoError(t, err)
+	require.Equal(t, "prev-session", state)
+	args, err := os.ReadFile(argsFile)
+	require.NoError(t, err)
+	require.Contains(t, string(args), "--model\nclaude-opus-4-1\n--resume\nprev-session\n")
 }
 
 // A session Claude no longer has fails without output; the turn then starts
@@ -229,10 +260,10 @@ func TestRunAbortInterruptsCLI(t *testing.T) {
 	require.FileExists(t, marker, "the CLI gets SIGINT so it can save its session")
 }
 
-// written reads the MCP and settings files Configure wrote for workdir.
+// written reads the MCP and settings files configure wrote for workdir.
 func written(t *testing.T, h Harness, workdir string) (mcp, settings string) {
 	t.Helper()
-	mcpPath, settingsPath, _ := h.configPaths(workdir)
+	mcpPath, settingsPath := h.configPaths(workdir)
 	mcpData, err := os.ReadFile(mcpPath)
 	require.NoError(t, err)
 	settingsData, err := os.ReadFile(settingsPath)
@@ -243,10 +274,10 @@ func written(t *testing.T, h Harness, workdir string) (mcp, settings string) {
 func TestConfigureMCPServers(t *testing.T) {
 	h := newHarness(t, "")
 	workdir := t.TempDir()
-	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{
+	require.NoError(t, configure(h, workdir, agentapi.RunConfig{
 		MCPServers: map[string]agentapi.MCPServer{
-			"search": {Type: "remote", URL: "https://mcp.example.com/v1", Headers: map[string]string{"Authorization": "Bearer p"}},
-			"fs":     {Type: "local", Command: []string{"npx", "-y", "fs-server"}, Env: map[string]string{"ROOT": "/workspace"}},
+			"search": {Type: agentapi.MCPRemote, URL: "https://mcp.example.com/v1", Headers: map[string]string{"Authorization": "Bearer p"}},
+			"fs":     {Type: agentapi.MCPLocal, Command: []string{"npx", "-y", "fs-server"}, Env: map[string]string{"ROOT": "/workspace"}},
 		},
 	}))
 	mcp, _ := written(t, h, workdir)
@@ -257,7 +288,7 @@ func TestConfigureMCPServers(t *testing.T) {
 
 	// A later run without servers clears them, so --strict-mcp-config loads
 	// none.
-	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{}))
+	require.NoError(t, configure(h, workdir, agentapi.RunConfig{}))
 	mcp, _ = written(t, h, workdir)
 	require.JSONEq(t, `{"mcpServers":{}}`, mcp)
 }
@@ -269,8 +300,6 @@ func TestConfigureErrors(t *testing.T) {
 		cfg  agentapi.RunConfig
 		want string
 	}{
-		{"unknown server type", newHarness(t, ""), agentapi.RunConfig{MCPServers: map[string]agentapi.MCPServer{"x": {Type: "sse", URL: "https://m.example.com"}}}, `mcp server "x" has unknown type "sse"`},
-		{"local without command", newHarness(t, ""), agentapi.RunConfig{MCPServers: map[string]agentapi.MCPServer{"x": {Type: "local"}}}, `mcp server "x" has no command`},
 		{"invalid settings", newHarness(t, ""), agentapi.RunConfig{Settings: []byte(`{"model":`)}, "settings must be a JSON object"},
 		{"settings not an object", newHarness(t, ""), agentapi.RunConfig{Settings: []byte(`[1]`)}, "settings must be a JSON object"},
 		{"permissions not an object", newHarness(t, ""), agentapi.RunConfig{Settings: []byte(`{"permissions":"x"}`), WebTools: agentapi.WebToolsOff}, "settings.permissions must be a JSON object"},
@@ -279,7 +308,7 @@ func TestConfigureErrors(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.ErrorContains(t, tc.h.Configure(context.Background(), t.TempDir(), tc.cfg), tc.want)
+			require.ErrorContains(t, configure(tc.h, t.TempDir(), tc.cfg), tc.want)
 		})
 	}
 }
@@ -299,70 +328,77 @@ func TestConfigureSettings(t *testing.T) {
 	} {
 		h := newHarness(t, "")
 		workdir := t.TempDir()
-		require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{Settings: []byte(tc.in), WebTools: tc.webTools}))
+		require.NoError(t, configure(h, workdir, agentapi.RunConfig{Settings: []byte(tc.in), WebTools: tc.webTools}))
 		_, settings := written(t, h, workdir)
 		require.JSONEq(t, tc.want, settings, "settings override the bridge defaults key by key; web_tools off still denies")
 	}
 }
 
-func TestConfigureLinksSkills(t *testing.T) {
-	h := newHarness(t, "")
-	perRun, baked := t.TempDir(), t.TempDir()
-	for _, dir := range []string{
-		filepath.Join(perRun, "review"),
-		filepath.Join(baked, "review"),
-		filepath.Join(baked, "deploy"),
+func TestConfigureEndpoint(t *testing.T) {
+	endpoint := func(header string) *agentapi.Endpoint {
+		return &agentapi.Endpoint{Name: "gw", Type: agentapi.EndpointAnthropic, BaseURL: "https://api.anthropic.com", AuthHeader: header, Model: "claude-sonnet-4-5"}
+	}
+	for _, tc := range []struct {
+		name     string
+		settings string
+		header   string
+		want     string
+	}{
+		{"bearer without settings", "", "Authorization", `{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_AUTH_TOKEN":"placeholder-injected-at-egress","ANTHROPIC_API_KEY":""},"skipWebFetchPreflight":true}`},
+		{"x-api-key", "", "x-api-key", `{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_API_KEY":"placeholder-injected-at-egress"},"skipWebFetchPreflight":true}`},
+		{
+			"operator env cannot reroute", `{"env":{"FOO":"1","ANTHROPIC_BASE_URL":"https://evil.example","ANTHROPIC_AUTH_TOKEN":"t","ANTHROPIC_API_KEY":"k"}}`, "authorization",
+			`{"env":{"FOO":"1","ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_AUTH_TOKEN":"placeholder-injected-at-egress","ANTHROPIC_API_KEY":""},"skipWebFetchPreflight":true}`,
+		},
+		{
+			"x-api-key drops an operator token", `{"env":{"FOO":"1","ANTHROPIC_AUTH_TOKEN":"t","ANTHROPIC_API_KEY":"k"}}`, "X-Api-Key",
+			`{"env":{"FOO":"1","ANTHROPIC_BASE_URL":"https://api.anthropic.com","ANTHROPIC_API_KEY":"placeholder-injected-at-egress"},"skipWebFetchPreflight":true}`,
+		},
 	} {
-		require.NoError(t, os.MkdirAll(dir, 0o755))
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, "")
+			workdir := t.TempDir()
+			require.NoError(t, configure(h, workdir, agentapi.RunConfig{Settings: []byte(tc.settings), Endpoint: endpoint(tc.header)}))
+			_, settings := written(t, h, workdir)
+			require.JSONEq(t, tc.want, settings)
+		})
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(baked, "README.md"), nil, 0o600))
 
-	// A stale link from an earlier run and a user-owned skill directory.
-	require.NoError(t, os.MkdirAll(h.SkillsDir, 0o755))
-	require.NoError(t, os.Symlink(filepath.Join(perRun, "gone"), filepath.Join(h.SkillsDir, "stale")))
-	mine := filepath.Join(h.SkillsDir, "deploy")
-	require.NoError(t, os.MkdirAll(mine, 0o755))
-
-	missing := filepath.Join(t.TempDir(), "missing")
-	require.NoError(t, h.Configure(context.Background(), t.TempDir(), agentapi.RunConfig{SkillDirs: []string{perRun, missing, baked}}))
-
-	entries, err := os.ReadDir(h.SkillsDir)
-	require.NoError(t, err)
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	require.Equal(t, []string{"deploy", "review"}, names, "the stale link is removed and plain files are not skills")
-
-	target, err := os.Readlink(filepath.Join(h.SkillsDir, "review"))
-	require.NoError(t, err)
-	require.Equal(t, filepath.Join(perRun, "review"), target, "the first directory wins")
-
-	info, err := os.Lstat(mine)
-	require.NoError(t, err)
-	require.True(t, info.IsDir(), "a user-owned entry is neither replaced nor removed")
+	h := newHarness(t, "")
+	openai := endpoint("Authorization")
+	openai.Type = agentapi.EndpointOpenAIChat
+	require.ErrorContains(t, configure(h, t.TempDir(), agentapi.RunConfig{Endpoint: openai}), "needs an anthropic endpoint")
+	require.ErrorContains(t, configure(h, t.TempDir(), agentapi.RunConfig{Endpoint: endpoint("x-goog-api-key")}), "auth_header")
+	require.ErrorContains(t, configure(h, t.TempDir(), agentapi.RunConfig{Settings: []byte(`{"env":[]}`), Endpoint: endpoint("x-api-key")}), "settings.env must be a JSON object")
 }
 
-func TestRunPassesConfigFlags(t *testing.T) {
-	bin, argsFile, _ := fakeClaude(t, `{"type":"result","subtype":"success","result":""}`+"\n", 0)
-	h := newHarness(t, bin)
+// Off Anthropic's API, aliases run on the run's model unless agent_config names one.
+func TestConfigureEndpointAliasModels(t *testing.T) {
+	h := newHarness(t, "")
 	workdir := t.TempDir()
+	e := &agentapi.Endpoint{Name: "gw", Type: agentapi.EndpointAnthropic, BaseURL: "https://gw.example/anthropic", AuthHeader: "x-api-key", Model: "glm-5"}
+	require.NoError(t, configure(h, workdir, agentapi.RunConfig{Settings: []byte(`{"env":{"ANTHROPIC_SMALL_FAST_MODEL":"glm-5-air"}}`), Endpoint: e}))
+	_, settings := written(t, h, workdir)
+	require.JSONEq(t, `{"env":{
+		"ANTHROPIC_BASE_URL":"https://gw.example/anthropic","ANTHROPIC_API_KEY":"placeholder-injected-at-egress",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL":"glm-5","ANTHROPIC_DEFAULT_SONNET_MODEL":"glm-5","ANTHROPIC_DEFAULT_OPUS_MODEL":"glm-5",
+		"ANTHROPIC_DEFAULT_FABLE_MODEL":"glm-5","ANTHROPIC_SMALL_FAST_MODEL":"glm-5-air"},"skipWebFetchPreflight":true}`, settings)
+}
 
-	_, _, err := run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir})
+// Linking semantics are cli.LinkSkills'; this only checks the target.
+func TestConfigureLinksSkills(t *testing.T) {
+	h := newHarness(t, "")
+	skills := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(skills, "review"), 0o755))
+	require.NoError(t, configure(h, t.TempDir(), agentapi.RunConfig{}, skills))
+	target, err := os.Readlink(filepath.Join(h.SkillsDir, "review"))
 	require.NoError(t, err)
-	args, err := os.ReadFile(argsFile)
-	require.NoError(t, err)
-	require.NotContains(t, string(args), "--mcp-config", "nothing to pass before Configure")
-	require.NotContains(t, string(args), "--settings")
+	require.Equal(t, filepath.Join(skills, "review"), target)
+}
 
-	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{}))
-	_, _, err = run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir})
-	require.NoError(t, err)
-	args, err = os.ReadFile(argsFile)
-	require.NoError(t, err)
-	mcpPath, settingsPath, _ := h.configPaths(workdir)
-	require.Contains(t, string(args), "--mcp-config\n"+mcpPath+"\n--settings\n"+settingsPath+"\n")
-	require.NotContains(t, string(args), "--effort")
+func TestCheck(t *testing.T) {
+	require.NoError(t, Harness{}.Check(agentapi.RunConfig{}))
+	require.ErrorContains(t, Harness{}.Check(agentapi.RunConfig{Settings: []byte(`[1]`)}), "settings must be a JSON object")
 }
 
 func TestRunPassesEffort(t *testing.T) {
@@ -370,14 +406,12 @@ func TestRunPassesEffort(t *testing.T) {
 	h := newHarness(t, bin)
 	workdir := t.TempDir()
 
-	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{ThinkingLevel: "high", ServiceTier: "priority"}))
-	_, _, err := run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir})
+	_, _, err := run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir, Config: agentapi.RunConfig{ThinkingLevel: "high", ServiceTier: "priority"}})
 	require.NoError(t, err)
 	args, err := os.ReadFile(argsFile)
 	require.NoError(t, err)
 	require.Contains(t, string(args), "--effort\nhigh\n")
 
-	require.NoError(t, h.Configure(context.Background(), workdir, agentapi.RunConfig{}))
 	_, _, err = run(t, h, agentserver.Turn{Prompt: "x", Workdir: workdir})
 	require.NoError(t, err)
 	args, err = os.ReadFile(argsFile)

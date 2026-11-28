@@ -13,14 +13,14 @@ spec:
   tasks:
     # Unset falls back to the manager's --default-task-image. AX accepts only
     # digest-pinned images. A profile's taskImage overrides it.
-    image: ghcr.io/fayusohenson/multica-ax-actor-opencode@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: ghcr.io/fayusohenson/multica-ax-actor-task@sha256:0000000000000000000000000000000000000000000000000000000000000000
     resources:
       limits:
         cpu: "2"
         memory: 4Gi
     runDeadline: 2h
-  # Omit for SQLite on an emptyDir. For Postgres, every bridge namespace
-  # holds the DSN Secret (key "url"):
+  # Omit for SQLite on a 5Gi PersistentVolumeClaim. For Postgres, every
+  # bridge namespace holds the DSN Secret (key "url"):
   #   journal:
   #     type: Postgres
   #     postgres:
@@ -28,3 +28,5 @@ spec:
   #         name: journal-dsn
   journal:
     type: SQLite
+    sqlite:
+      size: 5Gi

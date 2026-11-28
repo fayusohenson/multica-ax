@@ -15,6 +15,7 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/ax/axtest"
 	"github.com/fayusohenson/multica-ax/internal/journal"
+	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 )
 
 // shutdownAX records suspensions and injects per-task suspend failures.
@@ -73,13 +74,11 @@ func seedSuspendTasks(t *testing.T, h *harness, sub *shutdownAX) {
 
 	require.NoError(t, h.store.CreateRun(ctx, journal.Run{
 		ID:          "run-busy",
-		TaskID:      "task-busy",
-		Kind:        "chat",
+		Kind:        multicaclient.KindChat,
 		WorkspaceID: "ws-1",
 		AgentID:     "agent-1",
 		Profile:     "default",
 		ActorName:   "busy-task",
-		Payload:     []byte("{}"),
 		Deadline:    now.Add(time.Hour),
 		Status:      statusStreaming,
 	}))

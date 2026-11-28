@@ -1,12 +1,18 @@
-# The Anthropic toolchain, rendered as provider_profiles["anthropic-main"].
+# One Multica host of the workspace-ws-demo-1 bridge, rendered as
+# provider_profiles["anthropic-main"]. Without spec.harnesses it registers a
+# runtime for every harness its endpoints support: OpenCode and Claude Code.
 apiVersion: multica-ax.dev/v1alpha1
 kind: MulticaAXProfile
 metadata:
   name: anthropic-main
   namespace: multica-system
 spec:
-  model: anthropic/claude-sonnet-4
-  modelProvider: anthropic
+  bridgeRef:
+    name: workspace-ws-demo-1
+  displayName: Anthropic
+  modelEndpoints:
+    - name: anthropic
+  defaultModel: anthropic/claude-sonnet-4-5
   # gitCredentials defaults to github.com + api.github.com when unset; each
   # host's Secret defaults to multica-<profile>-git-<host>, key token.
   networkProfile: Developer

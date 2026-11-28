@@ -9,12 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"slices"
 
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/egress"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -25,46 +25,52 @@ type AX interface {
 	ListTasks(ctx context.Context, atespace string, pageSize int32, pageToken string) (*v1alpha1.ListTasksResponse, error)
 }
 
-// Multica is the Multica surface setup needs.
-type Multica interface {
-	multicaclient.Registrar
-	WorkspaceReadable(ctx context.Context) error
-}
-
-// Deps are setup's collaborators. Deployments and Logger are optional.
+// Deps are setup's collaborators; all are required.
 type Deps struct {
 	AX          AX
 	Credentials kube.Credentials
 	Policy      kube.NamespacePolicy
-	// Deployments restarts the credential provider after a policy grant; when
-	// nil the operator is told to restart it manually.
+	// Deployments restarts the credential provider after a policy grant.
 	Deployments kube.DeploymentRestarter
-	Multica     Multica
+	Multica     multicaclient.API
 	Logger      *slog.Logger
 }
+
+// SecretAction is what setup found or did for one credential Secret key.
+type SecretAction string
+
+// Secret actions; SecretCreated is the only write.
+const (
+	SecretVerified SecretAction = "verified"
+	SecretCreated  SecretAction = "created"
+	SecretMissing  SecretAction = "missing"
+	// SecretPlaceholder is a key still holding an earlier run's placeholder.
+	SecretPlaceholder SecretAction = "placeholder"
+)
 
 // SecretStatus is the state of one credential Secret key.
 type SecretStatus struct {
 	Namespace   string
 	Name        string
 	Key         string
-	Present     bool
 	Placeholder bool
-	// Action is "verified", "created", "missing", or "placeholder".
-	Action string
+	Action      SecretAction
 }
 
-// NamespacePolicyStatus reports the credential provider's namespace grant.
-type NamespacePolicyStatus struct {
-	Granted bool
-	// Action is "granted", "granted-by-setup", or "missing".
-	Action string
-}
+// PolicyAction is the state of the credential provider's namespace grant.
+type PolicyAction string
+
+// Policy actions.
+const (
+	PolicyGranted        PolicyAction = "granted"
+	PolicyGrantedBySetup PolicyAction = "granted-by-setup"
+	PolicyMissing        PolicyAction = "missing"
+)
 
 // Report is the printable result of Provision, populated even on error.
 type Report struct {
 	Secrets          []SecretStatus
-	NamespacePolicy  NamespacePolicyStatus
+	NamespacePolicy  PolicyAction
 	WorkspaceOK      bool
 	AXOK             bool
 	Runtimes         []multicaclient.RegisteredRuntime
@@ -75,7 +81,7 @@ type Report struct {
 // credentialRef is a Secret key setup checks; required ones get a
 // placeholder when absent.
 type credentialRef struct {
-	kube.CredentialRef
+	egress.SecretRef
 	required bool
 }
 
@@ -85,20 +91,7 @@ type credentialRef struct {
 // returned as one joined error.
 func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (Report, error) {
 	var report Report
-	switch {
-	case deps.AX == nil:
-		return report, errors.New("setup: ax client is required")
-	case deps.Credentials == nil:
-		return report, errors.New("setup: credentials are required")
-	case deps.Policy == nil:
-		return report, errors.New("setup: namespace policy is required")
-	case deps.Multica == nil:
-		return report, errors.New("setup: multica client is required")
-	}
 	logger := deps.Logger
-	if logger == nil {
-		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}
 
 	var hard []error
 	addErr := func(format string, args ...any) {
@@ -108,28 +101,20 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 		report.Warnings = append(report.Warnings, fmt.Sprintf(format, args...))
 	}
 
-	if cfg.AgentServerPassword == "" {
-		addErr("MULTICA_AGENT_SERVER_PASSWORD must be set: the agent server would run without authentication")
-	}
-
 	if _, err := deps.AX.ListTasks(ctx, cfg.AX.Atespace, 1, ""); err != nil {
 		addErr("ax ListTasks in atespace %q: %v", cfg.AX.Atespace, err)
 	} else {
 		report.AXOK = true
 	}
 
-	refs, err := credentialRefs(cfg)
-	if err != nil {
-		hard = append(hard, err)
-	}
-	for _, ref := range refs {
+	for _, ref := range credentialRefs(cfg) {
 		status, err := provisionSecret(ctx, deps.Credentials, ref, dryRun)
 		if err != nil {
 			addErr("secret %s/%s key %q: %w", ref.Namespace, ref.Secret, ref.Key, err)
 		}
 		report.Secrets = append(report.Secrets, status)
 		switch {
-		case status.Action == "created":
+		case status.Action == SecretCreated:
 			addWarning("created placeholder secret %s/%s key %q; rotate it before the first run", ref.Namespace, ref.Secret, ref.Key)
 			logger.Info("placeholder secret created", "namespace", ref.Namespace, "secret", ref.Secret, "key", ref.Key)
 		case status.Placeholder:
@@ -141,20 +126,20 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 	granted := allowedErr == nil && slices.Contains(namespaces, cfg.Credentials.Namespace)
 	switch {
 	case granted:
-		report.NamespacePolicy = NamespacePolicyStatus{Granted: true, Action: "granted"}
+		report.NamespacePolicy = PolicyGranted
 	case dryRun && allowedErr != nil:
-		report.NamespacePolicy.Action = "missing"
+		report.NamespacePolicy = PolicyMissing
 		addErr("namespace policy for atespace %q: %v", cfg.AX.Atespace, allowedErr)
 	case dryRun:
-		report.NamespacePolicy.Action = "missing"
+		report.NamespacePolicy = PolicyMissing
 		addErr("namespace policy does not allow atespace %q to read namespace %q", cfg.AX.Atespace, cfg.Credentials.Namespace)
 	default:
 		if err := deps.Policy.EnsureAllowed(ctx, cfg.AX.Atespace, cfg.Credentials.Namespace); err != nil {
-			report.NamespacePolicy.Action = "missing"
+			report.NamespacePolicy = PolicyMissing
 			addErr("grant namespace policy for atespace %q: %v", cfg.AX.Atespace, err)
 			break
 		}
-		report.NamespacePolicy = NamespacePolicyStatus{Granted: true, Action: "granted-by-setup"}
+		report.NamespacePolicy = PolicyGrantedBySetup
 		reloadCredentialProvider(ctx, cfg, deps, addWarning, logger)
 		logger.Info("namespace policy granted", "atespace", cfg.AX.Atespace, "namespace", cfg.Credentials.Namespace)
 	}
@@ -169,16 +154,17 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 	case len(hard) > 0:
 		addWarning("runtime registration skipped because setup checks failed")
 	default:
-		runtimes, err := multicaclient.RegisterRuntimes(ctx, deps.Multica, cfg)
+		registered, err := deps.Multica.Register(ctx, cfg.Hosts())
 		if err != nil {
 			addErr("register runtime: %v", err)
 			break
 		}
+		runtimes := registered.Runtimes()
 		report.Runtimes = runtimes
 		report.WorkspaceOK = true
 		report.AgentUpdateLines = agentUpdateLines(runtimes)
 		for _, rt := range runtimes {
-			logger.Info("runtime registered", "runtime_id", rt.ID, "provider", rt.Provider, "profile", rt.Profile)
+			logger.Info("runtime registered", "runtime_id", rt.ID, "provider", rt.Provider, "profile", rt.Profile, "harness", rt.Harness)
 		}
 	}
 
@@ -186,49 +172,35 @@ func Provision(ctx context.Context, deps Deps, cfg config.Config, dryRun bool) (
 }
 
 // credentialRefs returns the deduplicated, sorted Secret keys the config's
-// egress rules reference. Git credentials are optional (public repositories
-// clone anonymously); model, agent and MCP credentials are required. Task
-// tokens are created by the runtime, not setup.
-func credentialRefs(cfg config.Config) ([]credentialRef, error) {
-	ns := cfg.Credentials.Namespace
-	seen := map[kube.CredentialRef]bool{}
+// profiles and agent bindings inject. Git credentials are optional (public
+// repositories clone anonymously); model endpoint, agent and MCP credentials
+// are required, also when a git host shares their Secret. Extra rules name
+// operator-managed Secrets, and the runtime writes task tokens.
+func credentialRefs(cfg config.Config) []credentialRef {
+	index := map[egress.SecretRef]int{}
 	var refs []credentialRef
-	add := func(ref kube.CredentialRef, required bool) {
-		if !seen[ref] {
-			seen[ref] = true
-			refs = append(refs, credentialRef{CredentialRef: ref, required: required})
+	add := func(s config.CredentialSecret) {
+		if s.Kind == config.CredentialExtraRule {
+			return
 		}
+		i, ok := index[s.Secret]
+		if !ok {
+			i = len(refs)
+			index[s.Secret] = i
+			refs = append(refs, credentialRef{SecretRef: s.Secret})
+		}
+		refs[i].required = refs[i].required || !s.Optional
 	}
-
-	var errs []error
 	for _, name := range slices.Sorted(maps.Keys(cfg.Profiles)) {
-		p := cfg.Profiles[name]
-		for _, host := range p.GitHosts {
-			if host != "" {
-				auth := p.GitAuth[host]
-				add(kube.GitCredentialRef(ns, name, host).Override(auth.SecretName, auth.SecretKey), false)
-			}
-		}
-		switch {
-		case p.ModelProvider == "":
-		case p.ModelHost() == "":
-			errs = append(errs, fmt.Errorf("profile %q: model provider %q has no known host; cannot build the model egress rule", name, p.ModelProvider))
-		default:
-			add(kube.ModelCredentialRef(ns, name), true)
+		for _, s := range cfg.ProfileSecrets(name) {
+			add(s)
 		}
 	}
 	for _, agentID := range slices.Sorted(maps.Keys(cfg.Bindings)) {
-		for _, cred := range cfg.Bindings[agentID].Credentials {
-			add(kube.AgentCredentialRef(ns, agentID, config.NormalizeHost(cred.Host)).Override(cred.SecretName, cred.SecretKey), true)
+		for _, s := range config.BindingSecrets(cfg.Credentials.Namespace, agentID, cfg.Bindings[agentID]) {
+			add(s)
 		}
 	}
-	// Credentials may name an operator-managed Secret.
-	for _, name := range slices.Sorted(maps.Keys(cfg.Profiles)) {
-		for host, cred := range cfg.Profiles[name].MCPAuth {
-			add(kube.MCPCredentialRef(ns, name, host).Override(cred.SecretName, cred.SecretKey), true)
-		}
-	}
-
 	slices.SortFunc(refs, func(a, b credentialRef) int {
 		return cmp.Or(
 			cmp.Compare(a.Namespace, b.Namespace),
@@ -236,7 +208,7 @@ func credentialRefs(cfg config.Config) ([]credentialRef, error) {
 			cmp.Compare(a.Key, b.Key),
 		)
 	})
-	return refs, errors.Join(errs...)
+	return refs
 }
 
 // reloadCredentialProvider restarts the credential provider Deployment, which
@@ -244,10 +216,6 @@ func credentialRefs(cfg config.Config) ([]credentialRef, error) {
 // which case the warning asks the operator to do it.
 func reloadCredentialProvider(ctx context.Context, cfg config.Config, deps Deps, addWarning func(string, ...any), logger *slog.Logger) {
 	ns, name := cfg.Credentials.ProviderNamespace, cfg.Credentials.ProviderDeployment
-	if deps.Deployments == nil || name == "" {
-		addWarning("the credential provider loads the namespace policy once at startup; restart deployment %s/%s after this change", ns, name)
-		return
-	}
 	if err := deps.Deployments.RestartDeployment(ctx, ns, name); err != nil {
 		addWarning("credential-provider restart failed (%v); restart deployment %s/%s manually", err, ns, name)
 		return
@@ -259,11 +227,10 @@ func reloadCredentialProvider(ctx context.Context, cfg config.Config, deps Deps,
 // dry run, writes a placeholder if it is absent. Existing values are never
 // overwritten, including one written concurrently after the initial read.
 func provisionSecret(ctx context.Context, creds kube.Credentials, ref credentialRef, dryRun bool) (SecretStatus, error) {
-	status := SecretStatus{Namespace: ref.Namespace, Name: ref.Secret, Key: ref.Key, Action: "missing"}
-	present := func(value, placeholderAction string) (SecretStatus, error) {
-		status.Present = true
+	status := SecretStatus{Namespace: ref.Namespace, Name: ref.Secret, Key: ref.Key, Action: SecretMissing}
+	present := func(value string, placeholderAction SecretAction) (SecretStatus, error) {
 		status.Placeholder = value == kube.PlaceholderSecretValue
-		status.Action = "verified"
+		status.Action = SecretVerified
 		if status.Placeholder {
 			status.Action = placeholderAction
 		}
@@ -273,13 +240,13 @@ func provisionSecret(ctx context.Context, creds kube.Credentials, ref credential
 	value, err := creds.GetSecret(ctx, ref.Namespace, ref.Secret, ref.Key)
 	switch {
 	case err == nil:
-		return present(value, "placeholder")
+		return present(value, SecretPlaceholder)
 	case !errors.Is(err, kube.ErrNotFound) && !errors.Is(err, kube.ErrSecretKeyMissing):
 		return status, err
 	case !ref.required:
 		return status, nil
 	case dryRun:
-		return status, fmt.Errorf("secret %s/%s key %q: %w", ref.Namespace, ref.Secret, ref.Key, kube.ErrNotFound)
+		return status, kube.ErrNotFound
 	}
 
 	existing, found, err := creds.EnsureSecretIfKeyAbsent(ctx, ref.Namespace, ref.Secret, ref.Key, kube.PlaceholderSecretValue)
@@ -287,18 +254,17 @@ func provisionSecret(ctx context.Context, creds kube.Credentials, ref credential
 	case err != nil:
 		return status, err
 	case found:
-		return present(existing, "created")
+		return present(existing, SecretCreated)
 	default:
-		return present(kube.PlaceholderSecretValue, "created")
+		return present(kube.PlaceholderSecretValue, SecretCreated)
 	}
 }
 
-// agentUpdateLines tells the operator to bind each agent to the runtime of
-// its profile, with the command per runtime.
+// agentUpdateLines tells the operator how to bind agents to each runtime.
 func agentUpdateLines(runtimes []multicaclient.RegisteredRuntime) []string {
-	lines := []string{"bind agents in Multica to the runtime of their profile:"}
+	lines := []string{"bind agents in Multica to the runtime of their profile and harness:"}
 	for _, rt := range runtimes {
-		lines = append(lines, fmt.Sprintf("  profile %s: multica agent update <agent-id> --runtime-id %s", rt.Profile, rt.ID))
+		lines = append(lines, fmt.Sprintf("  profile %s, %s: multica agent update <agent-id> --runtime-id %s", rt.Profile, config.HarnessLabel(rt.Harness), rt.ID))
 	}
 	return lines
 }

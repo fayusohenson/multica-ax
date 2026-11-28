@@ -84,13 +84,12 @@ jobs:
             go-${{ runner.os }}-
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build images
-        # Every actor image (image-opencode-mock-model covers base and opencode), the
+        # The actor images (image-opencode-mock-model covers base and task), the
         # integration test images, and the bridge and operator. The test
         # images matter here: kind-up builds them only on main, and a test
         # Dockerfile broke main once precisely because no PR-gate job built it.
         run: >-
-          mise run image-opencode-mock-model ::: image-claude-code ::: image-codex
-          ::: image-fixture ::: image-bridge ::: image-operator
+          mise run image-opencode-mock-model ::: image-fixture ::: image-bridge ::: image-operator
 
   deploy:
     name: helm, manifest, shell, and workflow checks
@@ -172,9 +171,6 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-latest
     env:
-      # Pull the published Substrate images for kind-up's SUBSTRATE_REF
-      # instead of building them.
-      INTEGRATION_SUBSTRATE_IMAGE_TAG: v1.0.0
       # One worker replica: the kind cluster is single-node, so replicas only
       # duplicate load on the runner. Locally the default (2) still applies.
       INTEGRATION_WORKER_REPLICAS: "1"
@@ -195,7 +191,7 @@ jobs:
             go-${{ runner.os }}-
       - name: free runner disk
         # The kind suite loads the actor images (a ~1.6 GB shared base plus
-        # each harness), the fixture and the Substrate router/worker images on
+        # the harnesses), the fixture and the Substrate router/worker images on
         # a ~14 GB runner root. The preinstalled
         # toolchains and images crowd it out; reclaim them first.
         run: |
@@ -206,7 +202,10 @@ jobs:
           docker image prune -af
           df -h /
       - name: create cluster and install substrate
-        run: mise run kind-up
+        # Pull the published Substrate images of the go.mod release instead
+        # of building them.
+        run: |
+          INTEGRATION_SUBSTRATE_IMAGE_TAG="$(go list -m -f '{{.Version}}' go.ate.dev/substrate)" mise run kind-up
       - name: run integration suite
         run: |
           KUBECONFIG="$PWD/.state/.kubeconfig" go test -race -tags=integration \

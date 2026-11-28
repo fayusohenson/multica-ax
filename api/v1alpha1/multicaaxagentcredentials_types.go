@@ -61,8 +61,9 @@ type MulticaAXAgentCredentialsStatus struct {
 	// +optional
 	AgentID string `json:"agentID,omitempty"`
 
-	// Bridges are the MulticaAXBridges that apply the credentials: every
-	// bridge in the namespace, once the agent resolves without a conflict.
+	// Bridges are the MulticaAXBridges that apply the credentials: once the
+	// agent resolves without a conflict, every bridge in the namespace that
+	// its class lets run a worker and whose credential Secrets allow it.
 	// +optional
 	// +listType=set
 	Bridges []string `json:"bridges,omitempty"`

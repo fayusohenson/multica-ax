@@ -3,4 +3,4 @@
 set -o errexit -o nounset -o pipefail
 cd "${MISE_PROJECT_ROOT:-.}"
 
-docker build -t ghcr.io/fayusohenson/multica-ax-actor-base:dev images/base
+docker build -t "${ACTOR_BASE_IMAGE:-ghcr.io/fayusohenson/multica-ax-actor-base:dev}" images/base

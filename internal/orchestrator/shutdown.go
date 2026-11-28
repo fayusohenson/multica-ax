@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/fayusohenson/multica-ax/internal/ax"
 )
@@ -18,9 +17,7 @@ func (o *Orchestrator) SuspendIdleTasks(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("orchestrator: suspend idle tasks: in-flight runs: %w", err)
 	}
-	// The journal has no list-all query; a future cutoff returns every task
-	// with an activity row.
-	tasks, err := o.store.StaleActors(ctx, time.Now().UTC().Add(time.Hour))
+	tasks, err := o.store.Actors(ctx)
 	if err != nil {
 		return fmt.Errorf("orchestrator: suspend idle tasks: list tasks: %w", err)
 	}
@@ -37,9 +34,8 @@ func (o *Orchestrator) SuspendIdleTasks(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// activeTasks returns the names of tasks that have an in-flight run.
 func (o *Orchestrator) activeTasks(ctx context.Context) (map[string]bool, error) {
-	runs, err := o.store.RunsByStatus(ctx, statusClaimed, statusSubmitting, statusStreaming, statusFinalizing)
+	runs, err := o.store.RunsByStatus(ctx, inFlightStatuses...)
 	if err != nil {
 		return nil, err
 	}

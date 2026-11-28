@@ -93,8 +93,8 @@ RUN mise install \
  && mise --version \
  && node --version && python3 --version && go version
 
-# The bridge lists this directory after the run's own skills on every run;
-# the harness writes both into its native config.
+# The agent server lists this directory after the session's own skills, which
+# win a name collision; the harness writes both into its native config.
 COPY skills/ /opt/multica/skills/
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 

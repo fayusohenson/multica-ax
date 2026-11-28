@@ -25,12 +25,12 @@ type fixture struct {
 	srv *http.Server
 	mu  sync.Mutex
 
-	registerBody         map[string]any
-	registerBodies       []map[string]any
-	registerExtraRuntime bool
-	// registerIDs maps a daemon ID to the runtime ID it registers; others get
-	// rt-123.
-	registerIDs map[string]string
+	registerBodies []map[string]any
+	// registerIDs maps "daemonID/provider" to the runtime ID it registers;
+	// others get "rt-<provider>". The response lists runtimes in reverse
+	// request order and omits registerDrop's provider.
+	registerIDs  map[string]string
+	registerDrop string
 
 	claimQueue    []map[string]any
 	claimRequests int
@@ -172,16 +172,19 @@ func (f *fixture) handle(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
 	case path == "/api/daemon/register":
-		f.registerBody = decode[map[string]any](r)
-		f.registerBodies = append(f.registerBodies, f.registerBody)
-		provider, _ := f.registerBody["runtimes"].([]any)[0].(map[string]any)["type"].(string)
-		id, ok := f.registerIDs[f.registerBody["daemon_id"].(string)]
-		if !ok {
-			id = "rt-123"
-		}
-		runtimes := []map[string]any{{"id": id, "provider": provider}}
-		if f.registerExtraRuntime {
-			runtimes = append(runtimes, map[string]any{"id": "rt-456", "provider": provider})
+		body := decode[map[string]any](r)
+		f.registerBodies = append(f.registerBodies, body)
+		var runtimes []map[string]any
+		for _, rt := range body["runtimes"].([]any) {
+			provider, _ := rt.(map[string]any)["type"].(string)
+			if provider == f.registerDrop {
+				continue
+			}
+			id, ok := f.registerIDs[body["daemon_id"].(string)+"/"+provider]
+			if !ok {
+				id = "rt-" + provider
+			}
+			runtimes = append([]map[string]any{{"id": id, "provider": provider}}, runtimes...)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"runtimes": runtimes})
 	case path == "/api/working-agents":

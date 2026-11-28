@@ -1,7 +1,6 @@
 package multicaclient
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -28,17 +27,11 @@ type skillFileWire struct {
 
 // skillRefWire mirrors the server's AgentSkillRefData.
 type skillRefWire struct {
-	ID        string             `json:"id"`
-	Source    string             `json:"source"`
-	Name      string             `json:"name"`
-	Hash      string             `json:"hash"`
-	SizeBytes int64              `json:"size_bytes"`
-	Files     []skillFileRefWire `json:"files"`
-}
-
-type skillFileRefWire struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
+	ID        string `json:"id"`
+	Source    string `json:"source"`
+	Name      string `json:"name"`
+	Hash      string `json:"hash"`
+	SizeBytes int64  `json:"size_bytes"`
 }
 
 func decodeSkills(wires []skillWire) []Skill {
@@ -70,17 +63,7 @@ func decodeSkillRefs(wires []skillRefWire) []SkillRef {
 	}
 	out := make([]SkillRef, 0, len(wires))
 	for _, w := range wires {
-		ref := SkillRef{
-			ID:        w.ID,
-			Source:    w.Source,
-			Name:      w.Name,
-			Hash:      w.Hash,
-			SizeBytes: w.SizeBytes,
-		}
-		for _, f := range w.Files {
-			ref.Files = append(ref.Files, SkillFileRef(f))
-		}
-		out = append(out, ref)
+		out = append(out, SkillRef(w))
 	}
 	return out
 }
@@ -101,7 +84,7 @@ func (c *client) ResolveSkillBundle(ctx context.Context, task Task, ref SkillRef
 		Skills []skillWire `json:"skills"`
 	}
 	path := fmt.Sprintf("/api/daemon/runtimes/%s/tasks/%s/skill-bundles/resolve",
-		url.PathEscape(cmp.Or(task.RuntimeID, c.RuntimeID())), url.PathEscape(task.TaskID))
+		url.PathEscape(task.RuntimeID), url.PathEscape(task.TaskID))
 	if err := c.do(ctx, http.MethodPost, path, "", body, &out); err != nil {
 		return Skill{}, fmt.Errorf("multica: resolve skill bundle: %w", err)
 	}
@@ -114,8 +97,10 @@ func (c *client) ResolveSkillBundle(ctx context.Context, task Task, ref SkillRef
 // ModelEntry is one model in the runtime's catalog; ID is the "provider/model"
 // reference a claim may carry.
 type ModelEntry struct {
-	ID       string           `json:"id"`
-	Label    string           `json:"label"`
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	// Provider groups the entry in Multica's model picker.
+	Provider string           `json:"provider,omitempty"`
 	Default  bool             `json:"default,omitempty"`
 	Thinking *ThinkingCatalog `json:"thinking,omitempty"`
 	// ServiceTiers are offered only by the codex provider.
@@ -142,8 +127,8 @@ type ServiceTier struct {
 	Description string `json:"description,omitempty"`
 }
 
-func (c *client) ReportModelList(ctx context.Context, runtimeID, requestID string, models []ModelEntry, supported bool, errMsg string) error {
-	payload := map[string]any{"status": "completed", "supported": supported}
+func (c *client) ReportModelList(ctx context.Context, runtimeID, requestID string, models []ModelEntry, errMsg string) error {
+	payload := map[string]any{"status": "completed", "supported": errMsg == ""}
 	switch {
 	case errMsg != "":
 		payload["status"] = "failed"

@@ -3,12 +3,9 @@ package orchestrator
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -23,13 +20,15 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/ax/axtest"
 	"github.com/fayusohenson/multica-ax/internal/config"
+	"github.com/fayusohenson/multica-ax/internal/identity"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/kube"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 	v1 "github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 )
@@ -38,12 +37,11 @@ import (
 // failOn.
 type recAX struct {
 	ax.Client
-	mu       sync.Mutex
-	calls    []string
-	failOn   map[string]error
-	created  []createdTask
-	gateways []gatewayWrite
-	// suspendCtxErrs records ctx.Err() at each SuspendTask call.
+	mu             sync.Mutex
+	calls          []string
+	failOn         map[string]error
+	created        []createdTask
+	gateways       []gatewayWrite
 	suspendCtxErrs []error
 }
 
@@ -196,22 +194,26 @@ func (t *traceLog) snapshot() []string {
 }
 
 type fakeSession struct {
-	mu         sync.Mutex
-	id         string
-	prompts    []string
-	sendErrs   []error // indexed by call; beyond the slice, sends succeed
-	history    []provider.Message
-	historyErr error
-	closed     bool
-	aborts     int
-	abortErr   error
-	onSend     func(text string)
+	mu        sync.Mutex
+	id        string
+	prompts   []string
+	promptIDs []string
+	sendErrs  []error // indexed by call; beyond the slice, sends succeed
+	// turn is the session's latest turn; a successful send replaces it. end,
+	// when set, is reported as the turn's terminal event.
+	turn     *agentapi.Turn
+	end      *agentapi.Event
+	infoErr  error
+	closed   bool
+	aborts   int
+	abortErr error
+	onSend   func(text string)
 
 	// events is served by Events when no per-call script applies. With no
 	// script at all, Events delivers one turn_end so runs reach finalization.
-	events []provider.Event
+	events []agentapi.Event
 	// eventScripts[n] scripts the (n+1)th Events call.
-	eventScripts [][]provider.Event
+	eventScripts [][]agentapi.Event
 	eventCalls   int
 	// sinceIDs records the cursor each Events call resumed from.
 	sinceIDs []string
@@ -225,8 +227,8 @@ type fakeSession struct {
 	latestCalls int
 	// eventsCh is returned verbatim by the first unscripted Events call; later
 	// calls get the next extraCh entry (a re-opened stream), then eventsCh.
-	eventsCh    chan provider.Event
-	extraCh     []<-chan provider.Event
+	eventsCh    chan agentapi.Event
+	extraCh     []<-chan agentapi.Event
 	extraServed int
 	eventsGate  <-chan struct{}
 	// waitIdle makes WaitIdle report an idle agent loop and waitErr a probe
@@ -245,27 +247,126 @@ type fakeSession struct {
 	// writeErr fails every WriteFile when set.
 	writeErr error
 	// configs records every Configure call; configureErr fails them.
-	configs      []provider.RunConfig
+	configs      []agentapi.RunConfig
 	configureErr error
+	// skills holds the written skill files by "name/path"; ClearSkills
+	// empties it. writeErr fails skill writes too.
+	skills      map[string][]byte
+	skillClears int
+	// workspaces records every PrepareWorkspace call; workspace is its
+	// outcome (ready when nil) and workspaceErr its error. workspaceHang
+	// keeps the preparation running until Abort. prepared is the outcome
+	// the session reports, kept across handles.
+	workspaces    [][]agentapi.Repo
+	workspace     *agentapi.Workspace
+	workspaceErr  error
+	workspaceHang bool
+	preparing     bool
+	prepDone      chan struct{}
+	prepared      *agentapi.Workspace
+	waitCalls     int
+	// preparedUnwaited makes the next WaitIdle return at once after a
+	// preparation ended.
+	preparedUnwaited bool
 }
 
 func (s *fakeSession) SessionID() string { return s.id }
 
-func (s *fakeSession) SendPrompt(_ context.Context, text string) (string, error) {
+func (s *fakeSession) Workdir() string { return "/workspace" }
+
+func (s *fakeSession) PrepareWorkspace(_ context.Context, repos []agentapi.Repo) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return agentclient.ErrSessionClosed
+	}
+	s.workspaces = append(s.workspaces, slices.Clone(repos))
+	if s.workspaceErr != nil {
+		return s.workspaceErr
+	}
+	s.preparing, s.prepDone = true, make(chan struct{})
+	s.prepared = &agentapi.Workspace{State: agentapi.WorkspacePreparing}
+	if !s.workspaceHang {
+		s.finishPreparing()
+	}
+	return nil
+}
+
+// finishPreparing records the scripted outcome. s.mu must be held.
+func (s *fakeSession) finishPreparing() {
+	s.preparing, s.preparedUnwaited = false, true
+	close(s.prepDone)
+	ws := agentapi.Workspace{State: agentapi.WorkspaceReady}
+	if s.workspace != nil {
+		ws = *s.workspace
+	}
+	s.prepared = &ws
+}
+
+func (s *fakeSession) Opened() agentapi.Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.infoLocked()
+}
+
+func (s *fakeSession) workspaceSnapshot() [][]agentapi.Repo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.workspaces)
+}
+
+func (s *fakeSession) ClearSkills(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return agentclient.ErrSessionClosed
+	}
+	s.skillClears++
+	clear(s.skills)
+	return nil
+}
+
+func (s *fakeSession) WriteSkillFile(_ context.Context, name, path string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return agentclient.ErrSessionClosed
+	}
+	if s.writeErr != nil {
+		return s.writeErr
+	}
+	if s.skills == nil {
+		s.skills = map[string][]byte{}
+	}
+	s.skills[name+"/"+path] = slices.Clone(data)
+	return nil
+}
+
+func (s *fakeSession) skillFile(path string) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, ok := s.skills[path]
+	return data, ok
+}
+
+func (s *fakeSession) SendPrompt(_ context.Context, id, text string) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return "", provider.ErrSessionClosed
+		return agentclient.ErrSessionClosed
 	}
 	s.prompts = append(s.prompts, text)
+	s.promptIDs = append(s.promptIDs, id)
 	n := len(s.prompts)
 	var sendErr error
 	if n-1 < len(s.sendErrs) {
 		sendErr = s.sendErrs[n-1]
 	}
+	if sendErr == nil {
+		s.turn = &agentapi.Turn{PromptID: id, Running: true}
+	}
 	hook := s.onSend
 	trace, traceName := s.trace, s.traceName
-	id := fmt.Sprintf("%s-msg-%d", s.id, n)
 	s.mu.Unlock()
 
 	if trace != nil {
@@ -274,17 +375,14 @@ func (s *fakeSession) SendPrompt(_ context.Context, text string) (string, error)
 	if hook != nil {
 		hook(text)
 	}
-	if sendErr != nil {
-		return "", sendErr
-	}
-	return id, nil
+	return sendErr
 }
 
-func (s *fakeSession) Events(ctx context.Context, sinceID string) (<-chan provider.Event, error) {
+func (s *fakeSession) Events(ctx context.Context, sinceID string) (<-chan agentapi.Event, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, provider.ErrSessionClosed
+		return nil, agentclient.ErrSessionClosed
 	}
 	s.lastSince = sinceID
 	s.eventCalls++
@@ -294,17 +392,17 @@ func (s *fakeSession) Events(ctx context.Context, sinceID string) (<-chan provid
 		s.mu.Unlock()
 		return nil, s.eventsErrs[call-1]
 	}
-	var evs []provider.Event
+	var evs []agentapi.Event
 	switch {
 	case call <= len(s.eventScripts):
-		evs = append([]provider.Event(nil), s.eventScripts[call-1]...)
+		evs = append([]agentapi.Event(nil), s.eventScripts[call-1]...)
 	case s.events != nil:
-		evs = append([]provider.Event(nil), s.events...)
+		evs = append([]agentapi.Event(nil), s.events...)
 	}
 	if s.eventsCh != nil && call > len(s.eventScripts) {
 		// eventsCh serves the first such call; each later call gets the next
 		// extraCh entry (scripting a re-opened stream) until exhausted.
-		var ch <-chan provider.Event = s.eventsCh
+		var ch <-chan agentapi.Event = s.eventsCh
 		if call > 1 && s.extraServed < len(s.extraCh) {
 			ch = s.extraCh[s.extraServed]
 			s.extraServed++
@@ -317,13 +415,13 @@ func (s *fakeSession) Events(ctx context.Context, sinceID string) (<-chan provid
 			s.defaultSeq = time.Now().UnixNano()
 		}
 		s.defaultSeq++
-		evs = []provider.Event{{ID: strconv.FormatInt(s.defaultSeq, 10), Kind: provider.EventTurnEnd}}
+		evs = []agentapi.Event{{ID: strconv.FormatInt(s.defaultSeq, 10), Kind: agentapi.EventTurnEnd}}
 	}
 	gate := s.eventsGate
 	trace, traceName := s.trace, s.traceName
 	s.mu.Unlock()
 
-	ch := make(chan provider.Event)
+	ch := make(chan agentapi.Event)
 	go func() {
 		defer close(ch)
 		if gate != nil {
@@ -335,7 +433,7 @@ func (s *fakeSession) Events(ctx context.Context, sinceID string) (<-chan provid
 		}
 		for _, ev := range evs {
 			// Trace turn_end before delivery so the order is deterministic.
-			if trace != nil && ev.Kind == provider.EventTurnEnd {
+			if trace != nil && ev.Kind == agentapi.EventTurnEnd {
 				trace.add("end:" + traceName)
 			}
 			select {
@@ -358,7 +456,7 @@ func (s *fakeSession) LatestEventID(_ context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return "", provider.ErrSessionClosed
+		return "", agentclient.ErrSessionClosed
 	}
 	s.latestCalls++
 	if s.latestErr != nil {
@@ -367,21 +465,46 @@ func (s *fakeSession) LatestEventID(_ context.Context) (string, error) {
 	return s.latestID, nil
 }
 
-func (s *fakeSession) History(_ context.Context) ([]provider.Message, error) {
+func (s *fakeSession) Info(_ context.Context) (agentapi.Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, provider.ErrSessionClosed
+		return agentapi.Session{}, agentclient.ErrSessionClosed
 	}
-	if s.historyErr != nil {
-		return nil, s.historyErr
+	if s.infoErr != nil {
+		return agentapi.Session{}, s.infoErr
 	}
-	return append([]provider.Message(nil), s.history...), nil
+	return s.infoLocked(), nil
+}
+
+func (s *fakeSession) infoLocked() agentapi.Session {
+	info := agentapi.Session{ID: s.id, Busy: s.preparing}
+	if s.prepared != nil {
+		ws := *s.prepared
+		info.Workspace = &ws
+	}
+	if s.turn != nil {
+		turn := *s.turn
+		info.Turn = &turn
+	}
+	if s.end != nil {
+		if info.Turn == nil {
+			info.Turn = &agentapi.Turn{}
+		}
+		end := *s.end
+		info.Turn.Running, info.Turn.End = false, &end
+	}
+	return info
 }
 
 func (s *fakeSession) Abort(_ context.Context) error {
 	s.mu.Lock()
 	s.aborts++
+	if s.preparing {
+		s.preparing, s.preparedUnwaited = false, true
+		close(s.prepDone)
+		s.prepared = &agentapi.Workspace{State: agentapi.WorkspaceFailed, Error: "the workspace preparation was aborted"}
+	}
 	closed := s.closed
 	err := s.abortErr
 	s.mu.Unlock()
@@ -389,7 +512,7 @@ func (s *fakeSession) Abort(_ context.Context) error {
 		return err
 	}
 	if closed {
-		return provider.ErrSessionClosed
+		return agentclient.ErrSessionClosed
 	}
 	return nil
 }
@@ -404,7 +527,7 @@ func (s *fakeSession) FileContent(_ context.Context, path string) ([]byte, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, provider.ErrSessionClosed
+		return nil, agentclient.ErrSessionClosed
 	}
 	if s.fileCalls == nil {
 		s.fileCalls = map[string]int{}
@@ -424,7 +547,7 @@ func (s *fakeSession) FileContent(_ context.Context, path string) ([]byte, error
 		if w, ok := s.writes[path]; ok {
 			return w, nil
 		}
-		return nil, fmt.Errorf("fakeSession: no scripted file content for %q: %w", path, provider.ErrFileUnavailable)
+		return nil, fmt.Errorf("fakeSession: no scripted file content for %q: %w", path, agentclient.ErrFileUnavailable)
 	}
 	return data, nil
 }
@@ -439,7 +562,7 @@ func (s *fakeSession) WriteFile(_ context.Context, path string, data []byte) err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return provider.ErrSessionClosed
+		return agentclient.ErrSessionClosed
 	}
 	if s.writeErr != nil {
 		return s.writeErr
@@ -451,11 +574,11 @@ func (s *fakeSession) WriteFile(_ context.Context, path string, data []byte) err
 	return nil
 }
 
-func (s *fakeSession) Configure(_ context.Context, cfg provider.RunConfig) error {
+func (s *fakeSession) Configure(_ context.Context, cfg agentapi.RunConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return provider.ErrSessionClosed
+		return agentclient.ErrSessionClosed
 	}
 	if s.configureErr != nil {
 		return s.configureErr
@@ -465,19 +588,12 @@ func (s *fakeSession) Configure(_ context.Context, cfg provider.RunConfig) error
 }
 
 // lastConfig is the RunConfig of the most recent Configure call.
-func (s *fakeSession) lastConfig(t *testing.T) provider.RunConfig {
+func (s *fakeSession) lastConfig(t *testing.T) agentapi.RunConfig {
 	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	require.NotEmpty(t, s.configs, "Configure must be called")
 	return s.configs[len(s.configs)-1]
-}
-
-func (s *fakeSession) writtenFile(path string) ([]byte, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, ok := s.writes[path]
-	return data, ok
 }
 
 func (s *fakeSession) totalFileCalls() int {
@@ -495,11 +611,25 @@ func (s *fakeSession) WaitIdle(ctx context.Context) error {
 	closed := s.closed
 	waitIdle := s.waitIdle
 	waitErr := s.waitErr
+	preparing, prepDone, prepared := s.preparing, s.prepDone, s.preparedUnwaited
+	s.preparedUnwaited = false
+	s.waitCalls++
 	s.mu.Unlock()
 	if closed {
-		return provider.ErrSessionClosed
+		return agentclient.ErrSessionClosed
 	}
-	if waitIdle {
+	if preparing {
+		select {
+		case <-prepDone:
+			s.mu.Lock()
+			s.preparedUnwaited = false
+			s.mu.Unlock()
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if waitIdle || prepared {
 		return nil
 	}
 	if waitErr != nil {
@@ -528,6 +658,12 @@ func (s *fakeSession) promptSnapshot() []string {
 	return append([]string(nil), s.prompts...)
 }
 
+func (s *fakeSession) promptIDSnapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.promptIDs)
+}
+
 func (s *fakeSession) promptCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -538,9 +674,10 @@ func (s *fakeSession) resetPrompts() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prompts = nil
+	s.promptIDs = nil
 }
 
-type fakeProvider struct {
+type fakeAgent struct {
 	mu          sync.Mutex
 	sess        *fakeSession
 	startCalls  int
@@ -551,15 +688,13 @@ type fakeProvider struct {
 	startErrs  []error
 	attachErr  error
 	attachErrs []error
-	startOpts  []provider.SessionOpts
+	startOpts  []agentapi.CreateSessionRequest
 	attachIDs  []string
 }
 
-func (p *fakeProvider) Name() string { return "fake" }
-
 // liveSession replaces a closed session with a fresh handle that keeps the
 // same session ID.
-func (p *fakeProvider) liveSession() *fakeSession {
+func (p *fakeAgent) liveSession() *fakeSession {
 	if p.sess == nil {
 		p.sess = &fakeSession{id: "sess-1"}
 	}
@@ -568,12 +703,15 @@ func (p *fakeProvider) liveSession() *fakeSession {
 		if id == "" {
 			id = "sess-1"
 		}
-		p.sess = &fakeSession{id: id}
+		p.sess.mu.Lock()
+		prepared := p.sess.prepared
+		p.sess.mu.Unlock()
+		p.sess = &fakeSession{id: id, prepared: prepared}
 	}
 	return p.sess
 }
 
-func (p *fakeProvider) Start(_ context.Context, opts provider.SessionOpts) (provider.Session, error) {
+func (p *fakeAgent) Start(_ context.Context, opts agentapi.CreateSessionRequest) (Session, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.startCalls++
@@ -587,7 +725,7 @@ func (p *fakeProvider) Start(_ context.Context, opts provider.SessionOpts) (prov
 	return p.liveSession(), nil
 }
 
-func (p *fakeProvider) Attach(_ context.Context, sessionID string) (provider.Session, error) {
+func (p *fakeAgent) Attach(_ context.Context, sessionID string) (Session, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.attachCalls++
@@ -601,7 +739,13 @@ func (p *fakeProvider) Attach(_ context.Context, sessionID string) (provider.Ses
 	return p.liveSession(), nil
 }
 
-func (p *fakeProvider) counts() (start, attach int) {
+func (s *fakeSession) configSnapshot() []agentapi.RunConfig {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.configs)
+}
+
+func (p *fakeAgent) counts() (start, attach int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.startCalls, p.attachCalls
@@ -621,12 +765,11 @@ type fakeMultica struct {
 	heartbeats  int
 	heartbeatCh chan struct{}
 
-	failed     []multicaclient.Task
-	pinned     []string
-	canceled   []multicaclient.Task
-	claimQueue []multicaclient.Task
-	claimCh    chan struct{}
-	// failCtxErrs records ctx.Err() at each FailTask call.
+	failed      []multicaclient.Task
+	pinned      []string
+	canceled    []multicaclient.Task
+	claimQueue  []multicaclient.Task
+	claimCh     chan struct{}
 	failCtxErrs []error
 
 	// An empty taskStatus reads as "running".
@@ -653,7 +796,6 @@ type fakeMultica struct {
 	hydrateRevision     string
 	hydrateStatus       string
 
-	// Attachment and artifact surfaces.
 	attachmentMeta     map[string]multicaclient.AttachmentRef
 	attachmentData     map[string][]byte
 	attachmentGetErr   map[string]error
@@ -740,7 +882,7 @@ func (f *fakeMultica) transcriptPosts() int {
 	return f.postCalls
 }
 
-func (f *fakeMultica) Heartbeat(_ context.Context) ([]multicaclient.RuntimeHeartbeat, error) {
+func (f *fakeMultica) Heartbeat(_ context.Context) []multicaclient.RuntimeHeartbeat {
 	f.mu.Lock()
 	f.heartbeats++
 	var beats []multicaclient.RuntimeHeartbeat
@@ -755,10 +897,8 @@ func (f *fakeMultica) Heartbeat(_ context.Context) ([]multicaclient.RuntimeHeart
 		default:
 		}
 	}
-	return beats, nil
+	return beats
 }
-
-func (f *fakeMultica) RuntimeID() string { return "rt-test" }
 
 func (f *fakeMultica) Runtimes() []multicaclient.RegisteredRuntime {
 	f.mu.Lock()
@@ -768,28 +908,27 @@ func (f *fakeMultica) Runtimes() []multicaclient.RegisteredRuntime {
 
 func (f *fakeMultica) runtimeList() []multicaclient.RegisteredRuntime {
 	if f.runtimes == nil {
-		return []multicaclient.RegisteredRuntime{{ID: "rt-test", Profile: "default", Provider: "opencode"}}
+		return []multicaclient.RegisteredRuntime{{ID: "rt-test", Profile: "default", Harness: agentapi.HarnessOpenCode, Provider: "opencode"}}
 	}
 	return slices.Clone(f.runtimes)
 }
 
-func (f *fakeMultica) ReportModelList(_ context.Context, runtimeID, requestID string, models []multicaclient.ModelEntry, supported bool, errMsg string) error {
+func (f *fakeMultica) ReportModelList(_ context.Context, runtimeID, requestID string, models []multicaclient.ModelEntry, errMsg string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.modelReports = append(f.modelReports, modelReport{runtimeID: runtimeID, requestID: requestID, models: models, supported: supported, errMsg: errMsg})
+	f.modelReports = append(f.modelReports, modelReport{runtimeID: runtimeID, requestID: requestID, models: models, errMsg: errMsg})
 	return nil
 }
 
 type usageReport struct {
-	task     multicaclient.Task
-	entries  []multicaclient.UsageEntry
-	snapshot bool
+	task    multicaclient.Task
+	entries []multicaclient.UsageEntry
 }
 
-func (f *fakeMultica) ReportUsage(_ context.Context, task multicaclient.Task, usage []multicaclient.UsageEntry, snapshot bool) error {
+func (f *fakeMultica) ReportUsage(_ context.Context, task multicaclient.Task, usage []multicaclient.UsageEntry) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.usageReports = append(f.usageReports, usageReport{task: task, entries: usage, snapshot: snapshot})
+	f.usageReports = append(f.usageReports, usageReport{task: task, entries: usage})
 	return f.usageErr
 }
 
@@ -797,7 +936,6 @@ type modelReport struct {
 	runtimeID string
 	requestID string
 	models    []multicaclient.ModelEntry
-	supported bool
 	errMsg    string
 }
 
@@ -1059,9 +1197,6 @@ func (f *fakeMultica) UploadAttachment(_ context.Context, task multicaclient.Tas
 	if n := f.uploadCalls - 1; n < len(f.uploadErrs) && f.uploadErrs[n] != nil {
 		return "", f.uploadErrs[n]
 	}
-	if f.uploadID == "" {
-		return "", nil
-	}
 	return f.uploadID, nil
 }
 
@@ -1078,7 +1213,7 @@ func (f *fakeMultica) uploadAttempts() int {
 }
 
 // ClaimLoop hands the queued tasks to the handler one by one.
-func (f *fakeMultica) ClaimLoop(ctx context.Context, handle func(context.Context, multicaclient.Task) error) error {
+func (f *fakeMultica) ClaimLoop(ctx context.Context, handle func(context.Context, multicaclient.Task)) error {
 	f.mu.Lock()
 	tasks := append([]multicaclient.Task(nil), f.claimQueue...)
 	f.mu.Unlock()
@@ -1089,16 +1224,14 @@ func (f *fakeMultica) ClaimLoop(ctx context.Context, handle func(context.Context
 		if f.claimCh != nil {
 			f.claimCh <- struct{}{}
 		}
-		if err := handle(ctx, task); err != nil {
-			return err
-		}
+		handle(ctx, task)
 	}
 	return nil
 }
 
 type harness struct {
-	store *journal.SQLiteStore
-	prov  *fakeProvider
+	store *journal.SQLStore
+	prov  *fakeAgent
 	mc    *fakeMultica
 	creds *fakeCredentials
 	cfg   config.Config
@@ -1125,7 +1258,8 @@ type fakeCredentials struct {
 	err     error
 	delErr  error
 	// getErr fails every GetSecret.
-	getErr error
+	getErr      error
+	annotations map[string]map[string]string
 }
 
 func (f *fakeCredentials) EnsureSecret(ctx context.Context, ns, name, key, value string) error {
@@ -1136,6 +1270,13 @@ func (f *fakeCredentials) EnsureSecret(ctx context.Context, ns, name, key, value
 	}
 	f.writes = append(f.writes, secretWrite{namespace: ns, name: name, key: key, value: value, ctxErr: ctx.Err()})
 	return nil
+}
+
+func (f *fakeCredentials) GetSecretWithAnnotations(ctx context.Context, ns, name, key string) (string, map[string]string, error) {
+	v, err := f.GetSecret(ctx, ns, name, key)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return v, f.annotations[name], err
 }
 
 func (f *fakeCredentials) GetSecret(_ context.Context, ns, name, key string) (string, error) {
@@ -1198,21 +1339,25 @@ func (f *fakeCredentials) lastWrite() (secretWrite, bool) {
 	return f.writes[len(f.writes)-1], true
 }
 
-// expectedTaskPrompt is the task-turn prompt HandleTask submits for task.
-func expectedTaskPrompt(cfg config.Config, task multicaclient.Task) string {
-	prompt := multicaclient.ComposePrompt(task)
-	if notes := envNotes(cfg.Profiles["default"], task.Kind); notes != "" {
-		prompt += "\n\n" + notes
-	}
-	return prompt
+// requireTaskTurn asserts p is a task-turn prompt naming want, with no
+// runtime notices.
+func requireTaskTurn(t *testing.T, p, want string) {
+	t.Helper()
+	require.NotContains(t, p, "Multica runtime notices")
+	require.Contains(t, p, want)
 }
 
 func testConfig() config.Config {
 	cfg := config.Config{
+		// An openai-chat endpoint serves only OpenCode.
+		Endpoints: map[string]config.ModelEndpoint{
+			"ep-a": {Type: agentapi.EndpointOpenAIChat, BaseURL: "https://models.example.com/v1", Models: []config.EndpointModel{{ID: "model-a"}, {ID: "model-b"}}},
+		},
 		Profiles: map[string]config.Profile{
 			"default": {
-				Model:  "model-a",
-				Agents: []string{"build"},
+				ModelEndpoints: []string{"ep-a"},
+				DefaultModel:   "ep-a/model-a",
+				Agents:         []string{"build"},
 				// Locked keeps the derived rules to the credential rules.
 				NetworkProfile: config.NetworkProfileLocked,
 			},
@@ -1220,6 +1365,7 @@ func testConfig() config.Config {
 	}
 	// The Multica host rule keeps the derived rule set non-empty.
 	cfg.Multica.ServerURL = "https://multica.example.com"
+	cfg.Multica.MaxConcurrency = 3
 	cfg.AX.RunDeadline = time.Hour
 	cfg.Credentials.Namespace = "creds"
 	cfg.AX.TaskMemoryMB = 2048
@@ -1238,7 +1384,7 @@ func newHarness(t *testing.T, cfg config.Config) *harness {
 
 	return &harness{
 		store: store,
-		prov:  &fakeProvider{sess: &fakeSession{id: "sess-1"}},
+		prov:  &fakeAgent{sess: &fakeSession{id: "sess-1"}},
 		mc: &fakeMultica{
 			attachmentMeta:     map[string]multicaclient.AttachmentRef{},
 			attachmentData:     map[string][]byte{},
@@ -1257,7 +1403,7 @@ func (h *harness) orchestrator(sub ax.Client) *Orchestrator {
 		Multica:     h.mc,
 		AX:          sub,
 		Credentials: h.creds,
-		ProviderFor: func(string, string) (provider.Provider, error) { return h.prov, nil },
+		AgentFor:    func(string) (Agent, error) { return h.prov, nil },
 		Cfg:         h.cfg,
 	})
 	// The fake WaitIdle blocks until the probe expires when the loop is busy.
@@ -1266,19 +1412,13 @@ func (h *harness) orchestrator(sub ax.Client) *Orchestrator {
 	return o
 }
 
-// runFingerprintFor computes the fingerprint, rules and task shape HandleTask
-// derives for task.
-func (h *harness) runFingerprintFor(t *testing.T, orch *Orchestrator, profileName string, task multicaclient.Task) (string, []*ateapipb.EgressRule, taskShape) {
+// runFingerprintFor seeds a journaled fingerprint that matches the task's
+// current shape.
+func (h *harness) runFingerprintFor(t *testing.T, orch *Orchestrator, task multicaclient.Task) string {
 	t.Helper()
-	profile := h.cfg.Profiles[profileName]
-	_, _, binding, live, err := orch.resolveProfile(task.AgentID, task.RuntimeID)
+	_, spec, _, _, err := orch.planRun(context.Background(), &task)
 	require.NoError(t, err)
-	rules, err := orch.deriveGatewayRules(context.Background(), taskName(task), profileName, profile, binding, task.AgentID)
-	require.NoError(t, err)
-	shape, _, err := taskShapeFor(live, profileName, rules)
-	require.NoError(t, err)
-	fp := runFingerprint(profileName, profile, live, shape, rules, task.Repos)
-	return fp, rules, shape
+	return spec.fingerprint
 }
 
 func newRecAX() *recAX {
@@ -1308,12 +1448,11 @@ func taskState(t *testing.T, sub ax.Client, cfg config.Config, name string) v1.T
 
 func issueTask() multicaclient.Task {
 	return multicaclient.Task{
-		RunID:       "run-1",
 		TaskID:      "task-1",
 		RuntimeID:   "rt-test",
 		WorkspaceID: "ws-1",
 		AgentID:     "agent-1",
-		Kind:        "issue",
+		Kind:        multicaclient.KindIssue,
 		IssueID:     "issue-1",
 		IssueTitle:  "Fix the thing",
 		Repos:       []multicaclient.Repo{{URL: "https://github.com/acme/repo.git", Name: "repo"}},
@@ -1322,30 +1461,39 @@ func issueTask() multicaclient.Task {
 }
 
 // taskName is the task name HandleTask derives for task under testConfig's
-// runtime identity.
+// runtime identity and the default runtime's harness.
 func taskName(task multicaclient.Task) string {
-	name, _, err := taskNameFor(testRuntimeKey, task)
+	return taskNameOn(task, agentapi.HarnessOpenCode)
+}
+
+// taskNameOn is taskName for a runtime of harness.
+func taskNameOn(task multicaclient.Task, harness string) string {
+	name, _, err := TaskNameFor(testRuntimeKey, harness, task)
 	if err != nil {
 		panic(err)
 	}
 	return name
 }
 
-var testRuntimeKey = ax.RuntimeKey("", "")
+var testRuntimeKey = identity.RuntimeKey("", "")
 
+// seedRun journals a run of task on the default profile's default model.
 func seedRun(t *testing.T, h *harness, task multicaclient.Task, fingerprint, providerSessionID string) journal.Run {
 	t.Helper()
+	model, ok := config.ParseModelRef(h.cfg.Profiles["default"].DefaultModel)
+	require.True(t, ok)
 	r := journal.Run{
-		ID:                task.RunID,
-		TaskID:            task.TaskID,
-		Kind:              journal.RunKind(task.Kind),
+		Endpoint:          model.Endpoint,
+		Model:             model.Model,
+		Vendor:            endpointVendor(h.cfg.Endpoints[model.Endpoint]),
+		ID:                task.TaskID,
+		Kind:              task.Kind,
 		WorkspaceID:       task.WorkspaceID,
 		AgentID:           task.AgentID,
 		Profile:           "default",
 		Fingerprint:       fingerprint,
 		ActorName:         taskName(task),
 		ProviderSessionID: providerSessionID,
-		Payload:           json.RawMessage(`{}`),
 		Deadline:          time.Now().UTC().Add(time.Hour),
 		Status:            statusClaimed,
 	}
@@ -1361,15 +1509,13 @@ func TestHandleTask_FreshTaskFlow(t *testing.T) {
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, r.Status)
 	require.Nil(t, r.PendingSubmit)
 	require.Equal(t, taskName(task), r.ActorName)
 	require.Equal(t, "sess-1", r.ProviderSessionID)
-	fp, _, _ := h.runFingerprintFor(t, orch, "default", task)
-	require.Equal(t, fp, r.Fingerprint)
-	require.True(t, r.BootstrapDone)
+	require.NotEmpty(t, r.Fingerprint)
 
 	calls := strings.Join(sub.callSnapshot(), ",")
 	for _, want := range []string{"GetGateway", "CreateGateway", "CreateTask", "ResumeTask", "SuspendTask"} {
@@ -1379,12 +1525,9 @@ func TestHandleTask_FreshTaskFlow(t *testing.T) {
 	require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, taskName(task)))
 
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
-	require.Equal(t, expectedTaskPrompt(h.cfg, task), prompts[1])
-
-	require.NotContains(t, string(r.Payload), task.AuthToken)
-	require.NotContains(t, string(r.Payload), "AuthToken")
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
+	requireTaskTurn(t, prompts[0], "Issue ID: "+task.IssueID)
 }
 
 // sameChatRuns builds an orchestrator whose first session blocks its stream on
@@ -1395,25 +1538,25 @@ func sameChatRuns(t *testing.T, h *harness) (*Orchestrator, *traceLog, chan stru
 	gate := make(chan struct{})
 	first := &fakeSession{
 		id: "sess-1", trace: trace, traceName: "first", eventsGate: gate,
-		events: []provider.Event{turnEnd("1")},
+		events: []agentapi.Event{turnEnd("1")},
 	}
 	second := &fakeSession{
 		id: "sess-2", trace: trace, traceName: "second",
-		events: []provider.Event{turnEnd("1")},
+		events: []agentapi.Event{turnEnd("1")},
 	}
-	prov := &scriptedProvider{sessions: []provider.Session{first, second}}
+	prov := &scriptedAgent{sessions: []Session{first, second}}
 	orch := New(Deps{
 		Store:       h.store,
 		Multica:     h.mc,
 		AX:          newRecAX(),
 		Credentials: h.creds,
-		ProviderFor: func(string, string) (provider.Provider, error) { return prov, nil },
+		AgentFor:    func(string) (Agent, error) { return prov, nil },
 		Cfg:         h.cfg,
 	})
 	newRun := func(id string) multicaclient.Task {
 		return multicaclient.Task{
-			RunID: "run-" + id, TaskID: "task-" + id, WorkspaceID: "ws-1",
-			AgentID: "agent-1", RuntimeID: "rt-test", Kind: "chat", ChatSessionID: "chat-1",
+			TaskID: "task-" + id, WorkspaceID: "ws-1",
+			AgentID: "agent-1", RuntimeID: "rt-test", Kind: multicaclient.KindChat, ChatSessionID: "chat-1",
 			AuthToken: "mat_supersecret",
 		}
 	}
@@ -1448,7 +1591,7 @@ func TestHandleTask_SameActorTasksAreSerialized(t *testing.T) {
 	require.Never(t, func() bool { return len(trace.snapshot()) > 1 },
 		100*time.Millisecond, 10*time.Millisecond,
 		"the second run must not start while the first holds the task lock")
-	_, err := h.store.Run(context.Background(), taskB.RunID)
+	_, err := h.store.Run(context.Background(), taskB.TaskID)
 	require.Error(t, err, "the second run must not be journaled before the first completes")
 
 	close(gate)
@@ -1485,22 +1628,16 @@ func TestHandleTask_ActorLockWaitHonorsDeadline(t *testing.T) {
 
 	close(gate)
 	require.NoError(t, awaitRun(t, doneA))
-	_, err := h.store.Run(context.Background(), taskB.RunID)
+	_, err := h.store.Run(context.Background(), taskB.TaskID)
 	require.Error(t, err, "the waiter expired before the run was journaled")
 }
 
-// ensureForTest drives ensureTask with the task shape, rules and fingerprint
-// HandleTask would derive.
-func (o *Orchestrator) ensureForTest(ctx context.Context, t *testing.T, r *journal.Run, task multicaclient.Task) (provider.Session, bool, error) {
+// ensureForTest drives ensureTask with the specs HandleTask would derive.
+func (o *Orchestrator) ensureForTest(ctx context.Context, t *testing.T, r *journal.Run, task multicaclient.Task) (Session, bool, error) {
 	t.Helper()
-	profileName, profile, binding, live, err := o.resolveProfile(task.AgentID, task.RuntimeID)
+	_, spec, rs, _, err := o.planRun(ctx, &task)
 	require.NoError(t, err)
-	rules, err := o.deriveGatewayRules(ctx, r.ActorName, profileName, profile, binding, task.AgentID)
-	require.NoError(t, err)
-	shape, _, err := taskShapeFor(live, profileName, rules)
-	require.NoError(t, err)
-	fp := runFingerprint(profileName, profile, live, shape, rules, task.Repos)
-	return o.ensureTask(ctx, r, task, profile, shape, rules, fp)
+	return o.ensureTask(ctx, r, task, rs, spec)
 }
 
 // existingTask seeds a journaled run and a suspended AX task for issueTask().
@@ -1510,7 +1647,7 @@ func existingTask(t *testing.T, h *harness, sub ax.Client, orch *Orchestrator, m
 	task := issueTask()
 	fp := "stale-fingerprint"
 	if matchingFP {
-		fp, _, _ = h.runFingerprintFor(t, orch, "default", task)
+		fp = h.runFingerprintFor(t, orch, task)
 	}
 	r := seedRun(t, h, task, fp, sessionID)
 	seedTask(t, sub, h.cfg, taskName(task))
@@ -1591,7 +1728,7 @@ func TestEnsureTask_AttachFallsBackToStart(t *testing.T) {
 	orch := h.orchestrator(sub)
 	task, r := existingTask(t, h, sub, orch, true, "sess-gone")
 	// A definitively gone session is not retried.
-	h.prov.attachErrs = []error{fmt.Errorf("session expired: %w", provider.ErrSessionGone)}
+	h.prov.attachErrs = []error{fmt.Errorf("session expired: %w", agentclient.ErrSessionGone)}
 
 	sess, fresh, err := orch.ensureForTest(context.Background(), t, &r, task)
 	require.NoError(t, err)
@@ -1648,7 +1785,7 @@ func TestEnsureTask_TransientSessionErrorsRetried(t *testing.T) {
 	cases := []struct {
 		name       string
 		sessionID  string
-		script     func(p *fakeProvider, errs []error)
+		script     func(p *fakeAgent, errs []error)
 		wantStart  int
 		wantAttach int
 		// wantFresh: a run that had to start a new session owns an unknown
@@ -1657,12 +1794,12 @@ func TestEnsureTask_TransientSessionErrorsRetried(t *testing.T) {
 	}{
 		{
 			name: "attach", sessionID: "sess-1",
-			script:    func(p *fakeProvider, errs []error) { p.attachErrs = errs },
+			script:    func(p *fakeAgent, errs []error) { p.attachErrs = errs },
 			wantStart: 0, wantAttach: 3,
 		},
 		{
 			name:      "start of a booting agent server",
-			script:    func(p *fakeProvider, errs []error) { p.startErrs = errs },
+			script:    func(p *fakeAgent, errs []error) { p.startErrs = errs },
 			wantStart: 3, wantAttach: 0, wantFresh: true,
 		},
 	}
@@ -1800,20 +1937,6 @@ func (r *resumeFailing) ResumeTask(ctx context.Context, atespace, name string) (
 	return r.Client.ResumeTask(ctx, atespace, name)
 }
 
-// resumeOnceFailing fails the first ResumeTask with code.
-type resumeOnceFailing struct {
-	ax.Client
-	code  codes.Code
-	fired atomic.Bool
-}
-
-func (r *resumeOnceFailing) ResumeTask(ctx context.Context, atespace, name string) (*v1.Task, error) {
-	if !r.fired.Swap(true) {
-		return nil, status.Error(r.code, "resume failed transiently")
-	}
-	return r.Client.ResumeTask(ctx, atespace, name)
-}
-
 func TestEnsureTask_UnsettledTransitionalStateTimesOut(t *testing.T) {
 	h := newHarness(t, testConfig())
 	base := axtest.New()
@@ -1846,68 +1969,54 @@ func submitFixture(t *testing.T) (*harness, *recAX, *Orchestrator, journal.Run) 
 	orch := h.orchestrator(sub)
 	orch.submitInterval = time.Millisecond
 	orch.submitAttempts = 3
-	orch.submitWindow = time.Second
 	task := issueTask()
 	r := seedRun(t, h, task, "fp", "")
 	seedTask(t, sub, h.cfg, r.ActorName)
 	return h, sub, orch, r
 }
 
-func TestSubmitTurn_AmbiguousRecovered(t *testing.T) {
+// An ambiguous send is resent with the same prompt ID, which the agent
+// server admits once.
+func TestSubmitTurn_AmbiguousResentWithSameID(t *testing.T) {
 	h, _, orch, r := submitFixture(t)
-	prompt := "do the work"
 	h.prov.sess.sendErrs = []error{errors.New("router returned HTTP 503")}
-	h.prov.sess.history = []provider.Message{{ID: "m1", Role: "user", Text: prompt, Timestamp: time.Now()}}
 
-	require.NoError(t, orch.submitTurn(context.Background(), &r, h.prov.sess, prompt))
+	require.NoError(t, orch.submit(context.Background(), &r, h.prov.sess, "do the work"))
 
 	got, err := h.store.Run(context.Background(), r.ID)
 	require.NoError(t, err)
 	require.Equal(t, statusStreaming, got.Status)
 	require.Nil(t, got.PendingSubmit)
-	require.Equal(t, 1, h.prov.sess.promptCount(), "an ambiguous submission is never resent")
-}
-
-// An identical prompt from an earlier turn, or an assistant message with the
-// same text, never confirms an ambiguous submission.
-func TestSubmitTurn_StalePromptDoesNotConfirm(t *testing.T) {
-	h, _, orch, r := submitFixture(t)
-	prompt := "do the work"
-	h.prov.sess.sendErrs = []error{errors.New("router returned HTTP 503")}
-	h.prov.sess.history = []provider.Message{
-		{ID: "m1", Role: "user", Text: prompt, Timestamp: time.Now().Add(-time.Hour)},
-		{ID: "m2", Role: "assistant", Text: prompt, Timestamp: time.Now()},
-	}
-
-	require.ErrorContains(t, orch.submitTurn(context.Background(), &r, h.prov.sess, prompt), "submission unconfirmed")
-	require.Equal(t, 1, h.prov.sess.promptCount(), "an ambiguous submission is never resent")
+	ids := h.prov.sess.promptIDSnapshot()
+	require.Len(t, ids, 2)
+	require.Equal(t, ids[0], ids[1])
 }
 
 // A send error with a live caller context is ambiguous, even when it wraps a
-// deadline from the provider's own HTTP client; unconfirmed, it expires.
+// deadline from the provider's own HTTP client; unconfirmed, it fails the run.
 func TestSubmitTurn_AmbiguousNotFoundExpires(t *testing.T) {
 	for name, sendErr := range map[string]error{
 		"transport":        errors.New("transport failed"),
 		"wrapped deadline": fmt.Errorf("http: %w", context.DeadlineExceeded),
 	} {
 		t.Run(name, func(t *testing.T) {
-			h, sub, orch, r := submitFixture(t)
-			h.prov.sess.sendErrs = []error{sendErr}
+			h := newHarness(t, testConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			orch.submitInterval = time.Millisecond
+			orch.submitAttempts = 2
+			task := repoless(issueTask())
+			h.prov.sess.sendErrs = []error{sendErr, sendErr}
 
-			require.Error(t, orch.submitTurn(context.Background(), &r, h.prov.sess, "do the work"))
+			require.ErrorIs(t, orch.HandleTask(context.Background(), task), errSubmitUnconfirmed)
 
-			got, err := h.store.Run(context.Background(), r.ID)
+			got, err := h.store.Run(context.Background(), task.TaskID)
 			require.NoError(t, err)
 			require.Equal(t, statusFailed, got.Status)
 			require.Nil(t, got.PendingSubmit)
-			require.Equal(t, 1, h.prov.sess.promptCount())
-
-			posts := h.mc.transcriptSnapshot()
-			require.Len(t, posts, 1)
-			require.Equal(t, "error", posts[0].msg.Type)
-			require.Equal(t, "submission unconfirmed", posts[0].msg.Content)
-			require.Equal(t, r.TaskID+":submission-unconfirmed", posts[0].msg.IdempotencyKey)
-			require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, r.ActorName))
+			require.Equal(t, 2, h.prov.sess.promptCount())
+			require.Equal(t, []string{"submission unconfirmed"}, supplementNotices(h, task, "submission-unconfirmed"))
+			require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, got.ActorName))
 		})
 	}
 }
@@ -1918,13 +2027,12 @@ func TestSubmitTurn_CommitsPendingBeforeSend(t *testing.T) {
 	task := issueTask()
 	task.Repos = nil // one prompt only: the task turn
 
-	wantPrompt := expectedTaskPrompt(h.cfg, task)
 	var seen *journal.Run
-	h.prov.sess.onSend = func(text string) {
-		if text != wantPrompt {
+	h.prov.sess.onSend = func(string) {
+		if seen != nil {
 			return
 		}
-		if r, err := h.store.Run(context.Background(), task.RunID); err == nil {
+		if r, err := h.store.Run(context.Background(), task.TaskID); err == nil {
 			seen = &r
 		}
 	}
@@ -1934,32 +2042,12 @@ func TestSubmitTurn_CommitsPendingBeforeSend(t *testing.T) {
 	require.NotNil(t, seen, "SendPrompt must observe the committed journal")
 	require.Equal(t, statusSubmitting, seen.Status)
 	require.NotNil(t, seen.PendingSubmit)
-	require.Len(t, seen.PendingSubmit.PendingID, 26, "pending id is an encoded ULID")
-	require.Equal(t, wantPrompt, seen.PendingSubmit.Text)
+	require.Equal(t, h.prov.sess.promptIDSnapshot()[0], seen.PendingSubmit.PromptID)
 
-	got, err := h.store.Run(context.Background(), task.RunID)
+	got, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, got.Status)
 	require.Nil(t, got.PendingSubmit)
-}
-
-func TestSubmitTurn_ULIDFailureHasNoSubmissionSideEffect(t *testing.T) {
-	h := newHarness(t, testConfig())
-	orch := h.orchestrator(newRecAX())
-	task := issueTask()
-	task.Repos = nil
-
-	orig := newPendingID
-	newPendingID = func() (string, error) { return "", errors.New("entropy unavailable") }
-	t.Cleanup(func() { newPendingID = orig })
-
-	err := orch.HandleTask(context.Background(), task)
-	require.ErrorContains(t, err, "generate pending id")
-	require.Zero(t, h.prov.sess.promptCount())
-
-	r, err := h.store.Run(context.Background(), task.RunID)
-	require.NoError(t, err)
-	require.Equal(t, statusFailed, r.Status)
 }
 
 // handleTwice runs issueTask() to completion, then resets the recorders so
@@ -1970,13 +2058,32 @@ func handleTwice(t *testing.T, h *harness, sub *recAX, orch *Orchestrator, mutat
 	sub.resetCalls()
 	h.prov.sess.resetPrompts()
 	second := issueTask()
-	second.RunID = "run-2"
+	second.TaskID = "run-2"
 	second.TaskID = "task-2"
 	second.PriorSessionID = "sess-1"
 	if mutate != nil {
 		mutate(&second)
 	}
 	return second
+}
+
+// A failed clone leaves the session pinned; the next run on it clones again
+// instead of working in an empty workspace.
+func TestHandleTask_FailedCloneRebootstrapsResumedSession(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	h.prov.sess.workspace = &agentapi.Workspace{State: agentapi.WorkspaceFailed, Error: "repository x: git clone failed"}
+	require.ErrorContains(t, orch.HandleTask(context.Background(), issueTask()), "git clone failed")
+
+	second := issueTask()
+	second.TaskID, second.PriorSessionID = "task-2", "sess-1"
+	require.NoError(t, orch.HandleTask(context.Background(), second))
+
+	_, attach := h.prov.counts()
+	require.Equal(t, 1, attach, "the run resumes the pinned session")
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped again")
+	require.Equal(t, 1, h.prov.sess.promptCount())
 }
 
 func TestHandleTask_SecondRunAttachesToPriorSession(t *testing.T) {
@@ -1994,14 +2101,58 @@ func TestHandleTask_SecondRunAttachesToPriorSession(t *testing.T) {
 	require.Equal(t, []string{"sess-1"}, h.prov.attachIDs)
 	require.NotContains(t, sub.callSnapshot(), "CreateTask")
 	require.Contains(t, sub.callSnapshot(), "SuspendTask")
-	require.Equal(t, []string{expectedTaskPrompt(h.cfg, second)}, h.prov.sess.promptSnapshot(),
-		"a resumed task is not bootstrapped")
+	prompts := h.prov.sess.promptSnapshot()
+	require.Len(t, prompts, 1)
+	require.Empty(t, h.prov.sess.workspaceSnapshot(), "a resumed task is not bootstrapped")
+	requireTaskTurn(t, prompts[0], "Issue ID: "+second.IssueID)
 
-	r, err := h.store.Run(context.Background(), second.RunID)
+	r, err := h.store.Run(context.Background(), second.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, "sess-1", r.ProviderSessionID)
-	require.False(t, r.BootstrapDone)
 	require.Equal(t, statusDone, r.Status)
+}
+
+// Switching endpoints starts a new conversation in the same task, with a notice.
+func TestHandleTask_EndpointChangeStartsNewConversation(t *testing.T) {
+	cfg := testConfig()
+	cfg.Endpoints["ep-c"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat, BaseURL: "https://other.example.com/v1", Models: []config.EndpointModel{{ID: "model-c"}}}
+	p := cfg.Profiles["default"]
+	p.ModelEndpoints = []string{"ep-a", "ep-c"}
+	cfg.Profiles["default"] = p
+	h := newHarness(t, cfg)
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	run := func(id, model string) {
+		t.Helper()
+		task := issueTask()
+		task.TaskID, task.PriorSessionID, task.AgentModel = id, "sess-1", model
+		h.prov.sess.resetPrompts()
+		require.NoError(t, orch.HandleTask(context.Background(), task))
+	}
+	first := issueTask()
+	first.AgentModel = "ep-a/model-a"
+	require.NoError(t, orch.HandleTask(context.Background(), first))
+
+	startBefore, attachBefore := h.prov.counts()
+	run("run-2", "ep-a/model-b")
+	start, attach := h.prov.counts()
+	require.Equal(t, [2]int{startBefore, attachBefore + 1}, [2]int{start, attach}, "same endpoint: the session is kept")
+	for _, prompt := range h.prov.sess.promptSnapshot() {
+		require.NotContains(t, prompt, "starting a new conversation")
+	}
+
+	run("run-3", "ep-c/model-c")
+	start2, attach2 := h.prov.counts()
+	require.Equal(t, [2]int{start + 1, attach}, [2]int{start2, attach2}, "another endpoint: a new session")
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask", "the task and its workspace are kept")
+	prompts := h.prov.sess.promptSnapshot()
+	require.Contains(t, prompts[len(prompts)-1], `The model moved to endpoint "ep-c"; starting a new conversation.`)
+
+	run("run-4", "model-a")
+	start3, attach3 := h.prov.counts()
+	require.Equal(t, [2]int{start2 + 1, attach2}, [2]int{start3, attach3}, "a bare id resolved on another endpoint: a new session")
+	prompts = h.prov.sess.promptSnapshot()
+	require.Contains(t, prompts[len(prompts)-1], `The model moved to endpoint "ep-a"; starting a new conversation.`)
 }
 
 // A doc is a long-lived entity per (agent, doc): a later claim naming the
@@ -2014,18 +2165,19 @@ func TestHandleTask_DocRunResumesPriorSession(t *testing.T) {
 	sub.resetCalls()
 	h.prov.sess.resetPrompts()
 	second := docTask()
-	second.RunID, second.TaskID, second.PriorSessionID = "run-doc-2", "task-doc-2", "sess-1"
+	second.TaskID, second.PriorSessionID = "task-doc-2", "sess-1"
 	second.DocCommentContent = "and the intro"
 
 	require.NoError(t, orch.HandleTask(context.Background(), second))
 
 	require.Equal(t, []string{"sess-1"}, h.prov.attachIDs)
 	require.NotContains(t, sub.callSnapshot(), "CreateTask")
-	require.Equal(t, []string{expectedTaskPrompt(h.cfg, second)}, h.prov.sess.promptSnapshot(),
-		"a resumed task is not bootstrapped")
+	prompts := h.prov.sess.promptSnapshot()
+	require.Len(t, prompts, 1, "a resumed task is not bootstrapped")
+	requireTaskTurn(t, prompts[0], second.DocCommentContent)
 	require.Zero(t, h.mc.hydrateCount())
 	require.Empty(t, h.mc.statusSnapshot())
-	r, err := h.store.Run(context.Background(), second.RunID)
+	r, err := h.store.Run(context.Background(), second.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, taskName(docTask()), r.ActorName)
 	require.Equal(t, statusDone, r.Status)
@@ -2043,14 +2195,15 @@ func TestHandleTask_SecondRunFingerprintMismatch(t *testing.T) {
 
 	require.Equal(t, append(slices.Clone(recreateCalls), "SuspendTask"), sub.callSnapshot())
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
 
-	r, err := h.store.Run(context.Background(), second.RunID)
+	r, err := h.store.Run(context.Background(), second.TaskID)
 	require.NoError(t, err)
-	require.True(t, r.BootstrapDone)
-	fp, _, _ := h.runFingerprintFor(t, orch, "default", second)
-	require.Equal(t, fp, r.Fingerprint)
+	first, err := h.store.Run(context.Background(), issueTask().TaskID)
+	require.NoError(t, err)
+	require.NotEmpty(t, r.Fingerprint)
+	require.NotEqual(t, first.Fingerprint, r.Fingerprint)
 }
 
 func TestHandleTask_SecondRunAttachFailureFallsBackToStart(t *testing.T) {
@@ -2059,7 +2212,7 @@ func TestHandleTask_SecondRunAttachFailureFallsBackToStart(t *testing.T) {
 	orch := h.orchestrator(sub)
 	second := handleTwice(t, h, sub, orch, nil)
 	startBefore, attachBefore := h.prov.counts()
-	h.prov.attachErrs = []error{fmt.Errorf("provider session expired: %w", provider.ErrSessionGone)}
+	h.prov.attachErrs = []error{fmt.Errorf("provider session expired: %w", agentclient.ErrSessionGone)}
 
 	require.NoError(t, orch.HandleTask(context.Background(), second))
 
@@ -2068,13 +2221,12 @@ func TestHandleTask_SecondRunAttachFailureFallsBackToStart(t *testing.T) {
 	require.Equal(t, startBefore+1, start)
 	require.NotContains(t, sub.callSnapshot(), "CreateTask", "the task itself only needed a resume")
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
 
-	r, err := h.store.Run(context.Background(), second.RunID)
+	r, err := h.store.Run(context.Background(), second.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, "sess-1", r.ProviderSessionID)
-	require.True(t, r.BootstrapDone)
 }
 
 // A run that failed before its task was ready journaled nothing to inherit, so
@@ -2085,9 +2237,9 @@ func TestHandleTask_UnreadyRunDoesNotRecreateTask(t *testing.T) {
 	orch := h.orchestrator(sub)
 	second := handleTwice(t, h, sub, orch, nil)
 	failed := issueTask()
-	failed.RunID, failed.TaskID = "run-failed", "task-failed"
+	failed.TaskID = "task-failed"
 	seedRun(t, h, failed, "", "")
-	require.NoError(t, h.store.UpdateRun(context.Background(), failed.RunID, func(r *journal.Run) error {
+	require.NoError(t, h.store.UpdateRun(context.Background(), failed.TaskID, func(r *journal.Run) error {
 		r.Status = statusFailed
 		return nil
 	}))
@@ -2110,7 +2262,7 @@ func TestHandleTask_RecreatedByFailedRunIsBootstrapped(t *testing.T) {
 	require.NoError(t, sub.DeleteTask(context.Background(), h.cfg.AX.Atespace, taskName(second)))
 	seedTask(t, sub, h.cfg, taskName(second))
 	failed := issueTask()
-	failed.RunID, failed.TaskID = "run-failed", "task-failed"
+	failed.TaskID = "task-failed"
 	seedRun(t, h, failed, "", "")
 	sub.resetCalls()
 
@@ -2118,11 +2270,8 @@ func TestHandleTask_RecreatedByFailedRunIsBootstrapped(t *testing.T) {
 
 	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
-	r, err := h.store.Run(context.Background(), second.RunID)
-	require.NoError(t, err)
-	require.True(t, r.BootstrapDone)
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
 }
 
 // Multica decides resumption: a claim that names no session, or one this task
@@ -2146,11 +2295,10 @@ func TestHandleTask_ResumesOnlyTheClaimedSession(t *testing.T) {
 			require.NotContains(t, calls, "CreateTask")
 			require.NotContains(t, calls, "DeleteTask")
 			prompts := h.prov.sess.promptSnapshot()
-			require.Len(t, prompts, 2)
-			require.Contains(t, prompts[0], "git fetch")
-			r, err := h.store.Run(context.Background(), second.RunID)
+			require.Len(t, prompts, 1)
+			require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
+			r, err := h.store.Run(context.Background(), second.TaskID)
 			require.NoError(t, err)
-			require.True(t, r.BootstrapDone)
 			require.Equal(t, statusDone, r.Status)
 		})
 	}
@@ -2161,16 +2309,16 @@ func TestHandleTask_ResumesOnlyTheClaimedSession(t *testing.T) {
 // profile shapes.
 func TestHandleTask_AgentsOnOneIssueGetSeparateTasks(t *testing.T) {
 	cfg := testConfig()
-	cfg.Profiles["fast"] = config.Profile{Model: "model-b", NetworkProfile: config.NetworkProfileLocked}
+	cfg.Profiles["fast"] = config.Profile{ModelEndpoints: []string{"ep-a"}, DefaultModel: "ep-a/model-b", NetworkProfile: config.NetworkProfileLocked}
 	h := newHarness(t, cfg)
-	h.mc.runtimes = []multicaclient.RegisteredRuntime{{ID: "rt-test", Profile: "default"}, {ID: "rt-fast", Profile: "fast"}}
+	h.mc.runtimes = []multicaclient.RegisteredRuntime{{ID: "rt-test", Profile: "default", Harness: agentapi.HarnessOpenCode}, {ID: "rt-fast", Profile: "fast", Harness: agentapi.HarnessOpenCode}}
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	a := issueTask()
 	require.NoError(t, orch.HandleTask(context.Background(), a))
 
 	b := issueTask()
-	b.RunID, b.TaskID, b.AgentID, b.RuntimeID = "run-b", "task-b", "agent-2", "rt-fast"
+	b.TaskID, b.AgentID, b.RuntimeID = "task-b", "agent-2", "rt-fast"
 	b.PriorSessionID = "sess-1" // agent A's session
 	sub.resetCalls()
 	require.NoError(t, orch.HandleTask(context.Background(), b))
@@ -2180,17 +2328,19 @@ func TestHandleTask_AgentsOnOneIssueGetSeparateTasks(t *testing.T) {
 	require.Empty(t, h.prov.attachIDs, "agent B never attaches agent A's session")
 
 	a2 := issueTask()
-	a2.RunID, a2.TaskID, a2.PriorSessionID = "run-a2", "task-a2", "sess-1"
+	a2.TaskID, a2.PriorSessionID = "task-a2", "sess-1"
 	sub.resetCalls()
 	h.prov.sess.resetPrompts()
 	require.NoError(t, orch.HandleTask(context.Background(), a2))
 	require.NotContains(t, sub.callSnapshot(), "CreateTask")
 	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
 	require.Equal(t, []string{"sess-1"}, h.prov.attachIDs)
-	require.Equal(t, []string{expectedTaskPrompt(h.cfg, a2)}, h.prov.sess.promptSnapshot())
+	prompts := h.prov.sess.promptSnapshot()
+	require.Len(t, prompts, 1)
+	requireTaskTurn(t, prompts[0], "Issue ID: "+a2.IssueID)
 
 	for _, task := range []multicaclient.Task{a, b, a2} {
-		r, err := h.store.Run(context.Background(), task.RunID)
+		r, err := h.store.Run(context.Background(), task.TaskID)
 		require.NoError(t, err)
 		require.Equal(t, taskName(task), r.ActorName)
 		require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, r.ActorName))
@@ -2212,9 +2362,7 @@ func TestHandleTask_ReportsSessionToMultica(t *testing.T) {
 	require.Equal(t, "sess-1", h.mc.completions[0].task.SessionID)
 }
 
-// The claim's agent.model reaches the provider only when a profile offers it:
-// the gateway authorizes by host, so any other model string would run on the
-// operator's credentials.
+// An agent.model the runtime does not offer falls back to the default.
 func TestHandleTask_AgentModel(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -2222,16 +2370,22 @@ func TestHandleTask_AgentModel(t *testing.T) {
 		wantModel  string
 		wantNotice bool
 	}{
-		{name: "listed", agentModel: "model-b", wantModel: "model-b"},
-		{name: "unlisted falls back to the profile", agentModel: "litellm/not-offered", wantModel: "model-a", wantNotice: true},
+		{name: "listed", agentModel: "ep-a/model-b", wantModel: "ep-a/model-b"},
+		{name: "cold catalog accepts any model", agentModel: "ep-cold/model-z", wantModel: "ep-cold/model-z"},
+		{name: "unlisted falls back to the default", agentModel: "ep-a/not-offered", wantModel: "ep-a/model-a", wantNotice: true},
+		{name: "unknown endpoint", agentModel: "litellm/model-a", wantModel: "ep-a/model-a", wantNotice: true},
+		{name: "bare id on a listing endpoint", agentModel: "model-b", wantModel: "ep-a/model-b"},
+		{name: "bare id nowhere listed", agentModel: "model-z", wantModel: "ep-a/model-a", wantNotice: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t, testConfig())
-			orch := h.orchestrator(newRecAX())
 			cfg := testConfig()
-			cfg.Profiles["fast"] = config.Profile{Model: "model-b"}
-			orch.ReloadConfig(cfg)
+			cfg.Endpoints["ep-cold"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat, BaseURL: "https://cold.example.com/v1"}
+			p := cfg.Profiles["default"]
+			p.ModelEndpoints = []string{"ep-a", "ep-cold"}
+			cfg.Profiles["default"] = p
+			h := newHarness(t, cfg)
+			orch := h.orchestrator(newRecAX())
 			task := issueTask()
 			task.Repos = nil
 			task.AgentModel = tc.agentModel
@@ -2239,10 +2393,134 @@ func TestHandleTask_AgentModel(t *testing.T) {
 			require.NoError(t, orch.HandleTask(context.Background(), task))
 
 			require.NotEmpty(t, h.prov.startOpts)
-			require.Equal(t, tc.wantModel, h.prov.startOpts[0].Model)
 			require.Equal(t, tc.wantNotice, strings.Contains(h.prov.sess.promptSnapshot()[0], "not offered by this runtime"))
+			cfgs := h.prov.sess.configSnapshot()
+			require.Len(t, cfgs, 1)
+			ep, id, _ := strings.Cut(tc.wantModel, "/")
+			require.Equal(t, ep, cfgs[0].Endpoint.Name)
+			require.Equal(t, id, cfgs[0].Endpoint.Model)
+			r, err := h.store.Run(context.Background(), task.TaskID)
+			require.NoError(t, err)
+			require.Equal(t, []string{ep, id, endpointVendor(cfg.Endpoints[ep])}, []string{r.Endpoint, r.Model, r.Vendor},
+				"the journal records the model the run uses")
 		})
 	}
+}
+
+// Without a default the first static model runs.
+func TestHandleTask_DefaultModel(t *testing.T) {
+	cfg := testConfig()
+	p := cfg.Profiles["default"]
+	p.DefaultModel = ""
+	cfg.Profiles["default"] = p
+	h := newHarness(t, cfg)
+	orch := h.orchestrator(newRecAX())
+	task := repoless(issueTask())
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+	e := h.prov.sess.lastConfig(t).Endpoint
+	require.Equal(t, "ep-a/model-a", e.Name+"/"+e.Model)
+}
+
+// The gateway carries every endpoint's credential, so switching endpoints
+// reuses the task.
+func TestHandleTask_ModelSwitchReusesTask(t *testing.T) {
+	cfg := testConfig()
+	cfg.Endpoints["ep-b"] = config.ModelEndpoint{Type: agentapi.EndpointAnthropic, BaseURL: "https://claude.example.com", Models: []config.EndpointModel{{ID: "claude-x"}}}
+	p := cfg.Profiles["default"]
+	p.ModelEndpoints = []string{"ep-a", "ep-b"}
+	cfg.Profiles["default"] = p
+	h := newHarness(t, cfg)
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+
+	first := issueTask()
+	first.AgentModel = "ep-a/model-a"
+	require.NoError(t, orch.HandleTask(context.Background(), first))
+	e := h.prov.sess.lastConfig(t).Endpoint
+	require.Equal(t, "ep-a/model-a", e.Name+"/"+e.Model)
+
+	second := issueTask()
+	second.TaskID, second.PriorSessionID = "task-2", "sess-1"
+	second.AgentModel = "ep-b/claude-x"
+	sub.resetCalls()
+	require.NoError(t, orch.HandleTask(context.Background(), second))
+	require.NotContains(t, sub.callSnapshot(), "CreateTask")
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
+	require.Empty(t, h.prov.attachIDs)
+	require.Len(t, h.prov.startOpts, 2, "another endpoint gets a new session")
+	cfgs := h.prov.sess.configSnapshot()
+	require.Equal(t, "ep-b", cfgs[len(cfgs)-1].Endpoint.Name)
+	require.Equal(t, "claude-x", cfgs[len(cfgs)-1].Endpoint.Model)
+	require.Equal(t, "https://claude.example.com", cfgs[len(cfgs)-1].Endpoint.BaseURL)
+	require.Equal(t, "x-api-key", cfgs[len(cfgs)-1].Endpoint.AuthHeader)
+
+	r1, err := h.store.Run(context.Background(), first.TaskID)
+	require.NoError(t, err)
+	r2, err := h.store.Run(context.Background(), second.TaskID)
+	require.NoError(t, err)
+	require.Equal(t, r1.Fingerprint, r2.Fingerprint)
+	require.Equal(t, taskNameOn(second, agentapi.HarnessOpenCode), r2.ActorName)
+
+	// A new endpoint adds a credential rule, so the task is replaced.
+	cfg.Endpoints["ep-c"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat, BaseURL: "https://other.example.com/v1"}
+	p.ModelEndpoints = append(p.ModelEndpoints, "ep-c")
+	cfg.Profiles["default"] = p
+	require.NoError(t, orch.ReloadConfig(cfg))
+	third := issueTask()
+	third.TaskID = "task-3"
+	sub.resetCalls()
+	require.NoError(t, orch.HandleTask(context.Background(), third))
+	require.Contains(t, sub.callSnapshot(), "DeleteTask")
+	require.Contains(t, sub.callSnapshot(), "CreateTask")
+}
+
+// Each harness keeps its own task: rebinding the agent to another harness of
+// its profile leaves the old task alone, and switching back reuses it.
+func TestHandleTask_HarnessSwitchKeepsEachTask(t *testing.T) {
+	cfg := testConfig()
+	cfg.Endpoints["claude"] = config.ModelEndpoint{Type: agentapi.EndpointAnthropic, Models: []config.EndpointModel{{ID: "claude-x"}}}
+	p := cfg.Profiles["default"]
+	p.ModelEndpoints = []string{"ep-a", "claude"}
+	p.Agents = nil
+	cfg.Profiles["default"] = p
+	h := newHarness(t, cfg)
+	h.mc.runtimes = []multicaclient.RegisteredRuntime{
+		{ID: "rt-test", Profile: "default", Harness: agentapi.HarnessOpenCode, Provider: "opencode"},
+		{ID: "rt-claude", Profile: "default", Harness: agentapi.HarnessClaudeCode, Provider: "claude"},
+	}
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	run := func(runID, runtimeID string) (journal.Run, string) {
+		task := repoless(issueTask())
+		task.TaskID, task.RuntimeID = runID, runtimeID
+		sub.resetCalls()
+		require.NoError(t, orch.HandleTask(context.Background(), task))
+		r, err := h.store.Run(context.Background(), runID)
+		require.NoError(t, err)
+		prompts := h.prov.sess.promptSnapshot()
+		return r, prompts[len(prompts)-1]
+	}
+	const notice = "This agent now runs on %s; it uses that harness's own workspace."
+
+	claude, prompt := run("run-1", "rt-claude")
+	require.NotContains(t, prompt, "This agent now runs on")
+
+	opencode, prompt := run("run-2", "rt-test")
+	require.NotEqual(t, claude.ActorName, opencode.ActorName)
+	require.Contains(t, sub.callSnapshot(), "CreateTask")
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
+	_, err := sub.GetTask(context.Background(), h.cfg.AX.Atespace, claude.ActorName)
+	require.NoError(t, err, "the Claude Code task keeps its workspace")
+	require.Contains(t, prompt, fmt.Sprintf(notice, "OpenCode"))
+
+	back, prompt := run("run-3", "rt-claude")
+	require.Equal(t, claude.ActorName, back.ActorName)
+	require.NotContains(t, sub.callSnapshot(), "CreateTask", "switching back resumes the first task")
+	require.NotContains(t, sub.callSnapshot(), "DeleteTask")
+	require.Contains(t, prompt, fmt.Sprintf(notice, "Claude Code"))
+
+	_, prompt = run("run-4", "rt-claude")
+	require.NotContains(t, prompt, "This agent now runs on", "staying on a harness adds no notice")
 }
 
 // Claim features the runtime ignores are named to the agent rather than
@@ -2270,7 +2548,7 @@ func TestHandleTask_UnsupportedFeatureNotices(t *testing.T) {
 	} {
 		require.Contains(t, prompt, notice)
 	}
-	require.Empty(t, unsupportedFeatureNotices(issueTask(), config.Profile{}))
+	require.Empty(t, unsupportedFeatureNotices(issueTask(), agentapi.HarnessOpenCode))
 }
 
 func TestEnsureTask_SquadAlwaysFresh(t *testing.T) {
@@ -2279,25 +2557,22 @@ func TestEnsureTask_SquadAlwaysFresh(t *testing.T) {
 	orch := h.orchestrator(sub)
 
 	task := multicaclient.Task{
-		RunID:       "run-squad-1",
 		TaskID:      "task-squad",
 		WorkspaceID: "ws-1",
 		AgentID:     "agent-1",
 		RuntimeID:   "rt-test",
-		Kind:        "squad",
+		Kind:        multicaclient.KindSquad,
 		IssueID:     "issue-squad",
 		Repos:       []multicaclient.Repo{{URL: "https://github.com/acme/repo.git", Name: "repo"}},
 		AuthToken:   "mat_supersecret",
 	}
 	prior := task
-	prior.RunID = "run-squad-0"
-	fp, _, _ := h.runFingerprintFor(t, orch, "default", prior)
-	seedRun(t, h, prior, fp, "sess-squad-old")
-	seedTask(t, sub, h.cfg, taskName(prior))
+	prior.TaskID = "task-squad-0"
+	r := seedRun(t, h, prior, h.runFingerprintFor(t, orch, task), "sess-squad-old")
+	updateRun(t, h, r.ID, func(rr *journal.Run) error { rr.ActorName = taskName(task); return nil })
+	seedTask(t, sub, h.cfg, taskName(task))
 
-	// Call 1 drains the bootstrap clone; call 2 is the leader turn.
-	h.prov.sess.eventScripts = [][]provider.Event{
-		{turnEnd("6")},
+	h.prov.sess.eventScripts = [][]agentapi.Event{
 		{msg("7", "OUTCOME: no_action"), msg("8", "REASON: nothing to do"), turnEndText("9", "OUTCOME: no_action\nREASON: nothing to do")},
 	}
 	require.NoError(t, orch.HandleTask(context.Background(), task))
@@ -2305,12 +2580,11 @@ func TestEnsureTask_SquadAlwaysFresh(t *testing.T) {
 	require.Equal(t, append(slices.Clone(recreateCalls), "SuspendTask"), sub.callSnapshot(),
 		"squad tasks are recreated even with a matching fingerprint")
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
-	require.True(t, r.BootstrapDone)
 	require.Equal(t, "sess-1", r.ProviderSessionID)
 }
 
@@ -2320,30 +2594,36 @@ func TestTaskNameFor(t *testing.T) {
 		task multicaclient.Task
 		want string
 	}{
-		{"issue id", multicaclient.Task{Kind: "issue", AgentID: "agent-9", IssueID: "issue-9", TaskID: "task-9"}, "multica-rt-issue-agent-9-issue-9"},
-		{"issue fallback", multicaclient.Task{Kind: "issue", AgentID: "agent-9", TaskID: "task-9"}, "multica-rt-issue-agent-9-task-9"},
-		{"chat session", multicaclient.Task{Kind: "chat", ChatSessionID: "chat-9", TaskID: "task-9"}, "multica-rt-chat-chat-9"},
-		{"chat fallback", multicaclient.Task{Kind: "chat", TaskID: "task-9"}, "multica-rt-chat-task-9"},
-		{"squad", multicaclient.Task{Kind: "squad", TaskID: "task-9"}, "multica-rt-squad-task-9"},
+		{"issue id", multicaclient.Task{Kind: multicaclient.KindIssue, AgentID: "agent-9", IssueID: "issue-9", TaskID: "task-9"}, "multica-rt-issue-agent-9-opencode-issue-9"},
+		{"issue fallback", multicaclient.Task{Kind: multicaclient.KindIssue, AgentID: "agent-9", TaskID: "task-9"}, "multica-rt-issue-agent-9-opencode-task-9"},
+		{"chat session", multicaclient.Task{Kind: multicaclient.KindChat, ChatSessionID: "chat-9", TaskID: "task-9"}, "multica-rt-chat-opencode-chat-9"},
+		{"chat fallback", multicaclient.Task{Kind: multicaclient.KindChat, TaskID: "task-9"}, "multica-rt-chat-opencode-task-9"},
+		{"squad", multicaclient.Task{Kind: multicaclient.KindSquad, TaskID: "task-9"}, "multica-rt-squad-opencode-task-9"},
 		// One task per quick-create run, even when a parent issue is set.
-		{"quick-create", multicaclient.Task{Kind: "quick-create", TaskID: "task-9", ParentIssueID: "issue-9"}, "multica-rt-quick-create-task-9"},
-		{"autopilot", multicaclient.Task{Kind: "autopilot", AgentID: "agent-9", TaskID: "task-9", AutopilotRunID: "ar-9"}, "multica-rt-autopilot-task-9"},
-		{"doc", multicaclient.Task{Kind: "doc", AgentID: "agent-9", TaskID: "task-9", DocID: "doc-9"}, "multica-rt-doc-agent-9-doc-9"},
+		{"quick-create", multicaclient.Task{Kind: multicaclient.KindQuickCreate, TaskID: "task-9", ParentIssueID: "issue-9"}, "multica-rt-quick-create-opencode-task-9"},
+		{"autopilot", multicaclient.Task{Kind: multicaclient.KindAutopilot, AgentID: "agent-9", TaskID: "task-9", AutopilotRunID: "ar-9"}, "multica-rt-autopilot-opencode-task-9"},
+		{"doc", multicaclient.Task{Kind: multicaclient.KindDoc, AgentID: "agent-9", TaskID: "task-9", DocID: "doc-9"}, "multica-rt-doc-agent-9-opencode-doc-9"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _, err := taskNameFor("rt", tc.task)
+			got, _, err := TaskNameFor("rt", "opencode", tc.task)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
 	}
 }
 
+// An unknown kind fails the claim instead of guessing a task name.
+func TestTaskNameFor_UnknownKind(t *testing.T) {
+	_, _, err := TaskNameFor("rt", "opencode", multicaclient.Task{Kind: "poll", TaskID: "task-9"})
+	require.ErrorContains(t, err, `unknown task kind "poll"`)
+}
+
 // An over-long entity ID is shortened deterministically, and distinct IDs
 // never collapse onto one name.
 func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 	name := func(issueID string) string {
-		got, _, err := taskNameFor("rt", multicaclient.Task{Kind: "issue", AgentID: "agent-9", IssueID: issueID, TaskID: "task-9"})
+		got, _, err := TaskNameFor("rt", "opencode", multicaclient.Task{Kind: multicaclient.KindIssue, AgentID: "agent-9", IssueID: issueID, TaskID: "task-9"})
 		require.NoError(t, err)
 		return got
 	}
@@ -2351,7 +2631,7 @@ func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 	first := name(long)
 	require.Equal(t, first, name(long))
 	require.LessOrEqual(t, len(first), 63)
-	require.True(t, strings.HasPrefix(first, "multica-rt-issue-agent-9-aaa"), first)
+	require.True(t, strings.HasPrefix(first, "multica-rt-issue-agent-9-opencode-aaa"), first)
 	require.NotEqual(t, first, name(strings.Repeat("b", 60)))
 }
 
@@ -2360,9 +2640,9 @@ func TestTaskNameFor_NameLengthLimitIsDeterministic(t *testing.T) {
 func TestTaskNameFor_IssueTaskPerAgent(t *testing.T) {
 	const issueID = "0b7c3d4e-1111-4222-8333-944455556666"
 	name := func(agentID string) (string, string) {
-		got, entityID, err := taskNameFor(ax.RuntimeKey("ws", "bridge"), multicaclient.Task{Kind: "issue", AgentID: agentID, IssueID: issueID})
+		got, entityID, err := TaskNameFor(identity.RuntimeKey("ws", "bridge"), "opencode", multicaclient.Task{Kind: multicaclient.KindIssue, AgentID: agentID, IssueID: issueID})
 		require.NoError(t, err)
-		require.NoError(t, ax.ValidateTaskName(got))
+		require.NoError(t, ax.ValidateName(got))
 		return got, entityID
 	}
 	a, entityID := name("1a2b3c4d-aaaa-4bbb-8ccc-0123456789ab")
@@ -2372,7 +2652,7 @@ func TestTaskNameFor_IssueTaskPerAgent(t *testing.T) {
 	require.NotEqual(t, a, b, "agents differing past the truncation point get distinct tasks")
 	require.Equal(t, issueID, entityID)
 
-	_, _, err := taskNameFor("rt", multicaclient.Task{Kind: "issue", IssueID: "issue-9"})
+	_, _, err := TaskNameFor("rt", "opencode", multicaclient.Task{Kind: multicaclient.KindIssue, IssueID: "issue-9"})
 	require.Error(t, err, "an issue claim without an agent has no task")
 }
 
@@ -2380,24 +2660,24 @@ func TestTaskNameFor_IssueTaskPerAgent(t *testing.T) {
 // is distinct per run.
 func TestTaskNameFor_DocPerAgentAutopilotPerRun(t *testing.T) {
 	name := func(task multicaclient.Task) string {
-		got, _, err := taskNameFor(ax.RuntimeKey("ws", "bridge"), task)
+		got, _, err := TaskNameFor(identity.RuntimeKey("ws", "bridge"), "opencode", task)
 		require.NoError(t, err)
-		require.NoError(t, ax.ValidateTaskName(got))
+		require.NoError(t, ax.ValidateName(got))
 		return got
 	}
 	const doc = "0b7c3d4e-1111-4222-8333-944455556666"
 	docRun := func(agentID, taskID string) multicaclient.Task {
-		return multicaclient.Task{Kind: "doc", AgentID: agentID, RuntimeID: "rt-test", TaskID: taskID, DocID: doc}
+		return multicaclient.Task{Kind: multicaclient.KindDoc, AgentID: agentID, RuntimeID: "rt-test", TaskID: taskID, DocID: doc}
 	}
 	agentA, agentB := "1a2b3c4d-aaaa-4bbb-8ccc-0123456789ab", "1a2b3c4d-aaaa-4bbb-8ccc-0123456789ac"
 	require.Equal(t, name(docRun(agentA, "task-1")), name(docRun(agentA, "task-2")))
 	require.NotEqual(t, name(docRun(agentA, "task-1")), name(docRun(agentB, "task-1")))
-	_, entityID, err := taskNameFor("rt", docRun(agentA, "task-1"))
+	_, entityID, err := TaskNameFor("rt", "opencode", docRun(agentA, "task-1"))
 	require.NoError(t, err)
 	require.Equal(t, doc, entityID)
 
 	autopilotRun := func(taskID string) multicaclient.Task {
-		return multicaclient.Task{Kind: "autopilot", AgentID: agentA, RuntimeID: "rt-test", TaskID: taskID, AutopilotRunID: "ar-1"}
+		return multicaclient.Task{Kind: multicaclient.KindAutopilot, AgentID: agentA, RuntimeID: "rt-test", TaskID: taskID, AutopilotRunID: "ar-1"}
 	}
 	require.Equal(t, name(autopilotRun("task-1")), name(autopilotRun("task-1")))
 	require.NotEqual(t, name(autopilotRun("task-1")), name(autopilotRun("task-2")))
@@ -2434,7 +2714,7 @@ func TestHandleTask_InvalidClaimFailsFast(t *testing.T) {
 			require.ErrorContains(t, orch.HandleTask(context.Background(), task), tc.wantErr)
 			require.Empty(t, sub.callSnapshot())
 			require.Zero(t, h.prov.sess.promptCount())
-			_, err := h.store.Run(context.Background(), task.RunID)
+			_, err := h.store.Run(context.Background(), task.TaskID)
 			require.Error(t, err, "an invalid claim must not be journaled")
 		})
 	}
@@ -2469,7 +2749,6 @@ func TestHandleTask_SkipsUnusableRepos(t *testing.T) {
 
 func TestValidateRepoURL(t *testing.T) {
 	for _, ok := range []string{
-		"", // repo-less tasks never clone
 		"https://github.com/acme/repo.git",
 		"https://example.com/acme/repo",
 	} {
@@ -2491,166 +2770,65 @@ func TestValidateRepoURL(t *testing.T) {
 	}
 }
 
-func TestBootstrap_IdempotentAndMarked(t *testing.T) {
+// A sole repository is checked out into the workdir and several side by
+// side; the agent server's notices reach the task prompt.
+func TestBootstrap_RequestsWorkspace(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
+	h.prov.sess.workspace = &agentapi.Workspace{State: agentapi.WorkspaceReady, Notices: []string{"repository \"x\" was skipped"}}
 
 	require.NoError(t, orch.HandleTask(context.Background(), task))
 
-	r, err := h.store.Run(context.Background(), task.RunID)
-	require.NoError(t, err)
-	require.True(t, r.BootstrapDone)
-
+	require.Equal(t, [][]agentapi.Repo{{{URL: task.Repos[0].URL}}}, h.prov.sess.workspaceSnapshot())
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], bootstrapScript(task.Repos))
-	require.Empty(t, h.mc.transcriptSnapshot(), "the clone turn is drained silently")
-	require.Equal(t, 2, h.prov.sess.eventCalls, "one bootstrap drain plus one task turn")
-	require.Empty(t, h.prov.sess.sinceIDs[0], "the bootstrap drain starts at the session baseline")
+	require.Len(t, prompts, 1)
+	require.Contains(t, prompts[0], "Multica runtime notices")
+	require.Contains(t, prompts[0], `repository "x" was skipped`)
+
+	h = newHarness(t, testConfig())
+	orch = h.orchestrator(newRecAX())
+	task.Repos = []multicaclient.Repo{{URL: "https://github.com/acme/api.git", Name: "api"}, {URL: "https://github.com/acme/web.git", Ref: "main", Name: "web"}}
+	require.NoError(t, orch.HandleTask(context.Background(), task))
+	require.Equal(t, [][]agentapi.Repo{{{URL: "https://github.com/acme/api.git", Dir: "api"}, {URL: "https://github.com/acme/web.git", Ref: "main", Dir: "web"}}},
+		h.prov.sess.workspaceSnapshot())
 }
 
-// A single repository without ref renders the script that predates
-// multi-repo support byte for byte, and keeps its fingerprint field.
-func TestBootstrapScriptLayouts(t *testing.T) {
+// A preparation outlasting several status polls is waited out by one /wait
+// request, not one per poll.
+func TestPrepareWorkspace_SlowPreparationWaitsOnce(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	orch.taskStatusInterval = 5 * time.Millisecond
+	sess := h.prov.sess
+	sess.workspaceHang = true
+	time.AfterFunc(50*time.Millisecond, func() {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		sess.finishPreparing()
+	})
+
+	ws, err := orch.prepareWorkspace(context.Background(), &journal.Run{ID: issueTask().TaskID}, sess, nil)
+	require.NoError(t, err)
+	require.Equal(t, agentapi.WorkspaceReady, ws.State)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	require.Equal(t, 1, sess.waitCalls)
+}
+
+// Every repository layout has its own fingerprint field.
+func TestReposKeyLayouts(t *testing.T) {
 	api := multicaclient.Repo{URL: "https://github.com/acme/api.git", Name: "api"}
 	web := multicaclient.Repo{URL: "https://github.com/acme/web", Ref: "release/1.x", Name: "web"}
-
-	require.Equal(t, `if [ ! -d .git ]; then rm -rf .clone.* && d=$(mktemp -d "$PWD/.clone.XXXXXX")`+
-		` && git clone -q --no-checkout 'https://github.com/acme/api.git' "$d" && mkdir -p "$d/.git/info"`+
-		` && printf '%s\n' '/.multica-skills-*/' '/.clone.*/' >> "$d/.git/info/exclude"`+
-		` && git --git-dir="$d/.git" --work-tree=. reset -q --hard && mv "$d/.git" . && rm -rf "$d"`+
-		"; else git fetch -q origin; fi\n",
-		bootstrapScript([]multicaclient.Repo{api}))
-	require.Equal(t, []byte(api.URL), reposKey([]multicaclient.Repo{api}))
-
-	withRef := bootstrapScript([]multicaclient.Repo{web})
-	require.Contains(t, withRef, "git clone -q --no-checkout --branch 'release/1.x' 'https://github.com/acme/web' ")
-	require.NotContains(t, withRef, "mkdir -p './web'")
-
-	multi := bootstrapScript([]multicaclient.Repo{api, web})
-	lines := strings.Split(strings.TrimSuffix(multi, "\n"), "\n")
-	require.Len(t, lines, 3)
-	require.Equal(t, "set -e", lines[0], "one failed clone fails the bootstrap")
-	require.True(t, strings.HasPrefix(lines[1], "(mkdir -p './api' && cd './api' && if [ ! -d .git ]"), lines[1])
-	require.True(t, strings.HasPrefix(lines[2], "(mkdir -p './web' && cd './web' && if [ ! -d .git ]"), lines[2])
-	dash := bootstrapScript([]multicaclient.Repo{api, {URL: "https://github.com/acme/x", Name: "-x"}})
-	require.Contains(t, dash, "(mkdir -p './-x' && cd './-x' && ", "a leading dash is not an option")
-	require.NotContains(t, multi, skillsDirPrefix, "skills sit outside subdirectory clones")
 
 	keys := map[string]bool{}
 	for _, repos := range [][]multicaclient.Repo{nil, {api}, {web}, {api, web}, {web, api}} {
 		keys[string(reposKey(repos))] = true
 	}
-	require.Len(t, keys, 5, "every repository layout has its own fingerprint")
+	require.Len(t, keys, 5)
 }
 
-// Several repositories are cloned side by side, each at its ref, and a rerun
-// only fetches.
-func TestBootstrapScriptMultiRepo(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	git := func(dir string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "git %v: %s", args, out)
-		return string(out)
-	}
-	var repos []multicaclient.Repo
-	for _, name := range []string{"api", "web"} {
-		origin := filepath.Join(t.TempDir(), name)
-		require.NoError(t, os.Mkdir(origin, 0o700))
-		git(origin, "init", "-q")
-		require.NoError(t, os.WriteFile(filepath.Join(origin, name), nil, 0o600))
-		git(origin, "add", name)
-		git(origin, "commit", "-qm", "init")
-		repos = append(repos, multicaclient.Repo{URL: origin, Name: name})
-	}
-	git(repos[1].URL, "checkout", "-qb", "feature")
-	require.NoError(t, os.WriteFile(filepath.Join(repos[1].URL, "feature"), nil, 0o600))
-	git(repos[1].URL, "add", "feature")
-	git(repos[1].URL, "commit", "-qm", "feature")
-	repos[1].Ref = "feature"
-
-	ws := t.TempDir()
-	for range 2 {
-		cmd := exec.Command("sh", "-ec", bootstrapScript(repos))
-		cmd.Dir = ws
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", out)
-	}
-	require.FileExists(t, filepath.Join(ws, "api", "api"))
-	require.FileExists(t, filepath.Join(ws, "web", "feature"))
-	require.NoDirExists(t, filepath.Join(ws, ".git"))
-	require.Empty(t, git(filepath.Join(ws, "web"), "status", "--porcelain"))
-}
-
-// The bootstrap clone succeeds in a workspace that already holds operator
-// files, excludes them from git, recovers from an attempt that died, and
-// reruns as a fetch. The origin's path holds shell metacharacters, which the
-// script must pass to git verbatim.
-func TestBootstrapScriptNonEmptyWorkspace(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	git := func(dir string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
-			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "git %v: %s", args, out)
-		return string(out)
-	}
-	origin := filepath.Join(t.TempDir(), "o$HOME;`false`'q")
-	require.NoError(t, os.Mkdir(origin, 0o700))
-	git(origin, "init", "-q")
-	require.NoError(t, os.WriteFile(filepath.Join(origin, "README"), []byte("hi"), 0o600))
-	git(origin, "add", "README")
-	git(origin, "commit", "-qm", "init")
-
-	ws := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(ws, skillsDirPrefix+"a", "s"), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(ws, skillsDirPrefix+"a", "s", "SKILL.md"), nil, 0o600))
-
-	run := func(path string) error {
-		cmd := exec.Command("sh", "-ec", bootstrapScript([]multicaclient.Repo{{URL: origin}}))
-		cmd.Dir = ws
-		cmd.Env = append(os.Environ(), "PATH="+path)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, out)
-		}
-		return nil
-	}
-
-	// An attempt that dies after the clone leaves no .git behind.
-	realGit, err := exec.LookPath("git")
-	require.NoError(t, err)
-	bin := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"),
-		[]byte("#!/bin/sh\ncase \"$*\" in *reset*) exit 1;; esac\nexec "+realGit+" \"$@\"\n"), 0o700))
-	require.Error(t, run(bin+string(os.PathListSeparator)+os.Getenv("PATH")))
-	require.NoDirExists(t, filepath.Join(ws, ".git"))
-
-	for range 2 {
-		require.NoError(t, run(os.Getenv("PATH")))
-	}
-	require.FileExists(t, filepath.Join(ws, "README"))
-	require.Empty(t, git(ws, "status", "--porcelain"), "operator files are excluded")
-	exclude, err := os.ReadFile(filepath.Join(ws, ".git", "info", "exclude"))
-	require.NoError(t, err)
-	require.Equal(t, 1, strings.Count(string(exclude), "/.clone.*/"), "a retry does not duplicate excludes")
-	leftovers, err := filepath.Glob(filepath.Join(ws, ".clone.*"))
-	require.NoError(t, err)
-	require.Empty(t, leftovers)
-}
-
-func TestMarkFailed_DoesNotClobberTerminalStatuses(t *testing.T) {
+func TestFail_DoesNotClobberTerminalStatuses(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	ctx := context.Background()
@@ -2663,31 +2841,75 @@ func TestMarkFailed_DoesNotClobberTerminalStatuses(t *testing.T) {
 	} {
 		id := "run-" + string(st)
 		require.NoError(t, h.store.CreateRun(ctx, journal.Run{
-			ID: id, TaskID: id, Kind: "issue", Profile: "default",
-			Payload: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Hour), Status: st,
+			ID: id, Kind: multicaclient.KindIssue, Profile: "default",
+			Deadline: time.Now().Add(time.Hour), Status: st,
 		}))
-		orch.markFailed(ctx, id)
+		_, err := orch.fail(ctx, &journal.Run{ID: id}, "", "")
+		require.NoError(t, err)
 		got, err := h.store.Run(ctx, id)
 		require.NoError(t, err)
 		require.Equal(t, want, got.Status, st)
 	}
 }
 
-// failOnDoneStore fails every UpdateRun that would mark a run done.
-type failOnDoneStore struct {
+// failOnStatusStore fails every UpdateRun that would move a run to status.
+type failOnStatusStore struct {
 	journal.Store
+	status journal.RunStatus
 }
 
-func (s *failOnDoneStore) UpdateRun(ctx context.Context, id string, fn func(r *journal.Run) error) error {
+func (s *failOnStatusStore) UpdateRun(ctx context.Context, id string, fn func(r *journal.Run) error) error {
 	return s.Store.UpdateRun(ctx, id, func(r *journal.Run) error {
 		if err := fn(r); err != nil {
 			return err
 		}
-		if r.Status == statusDone {
-			return errors.New("journal: simulated done-mark failure")
+		if r.Status == s.status {
+			return fmt.Errorf("journal: simulated %s-mark failure", s.status)
 		}
 		return nil
 	})
+}
+
+// A failed live run suspends its task even when its failed mark cannot be
+// written.
+func TestHandleTask_FailureSuspendsWithoutFailedMark(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	orch := h.orchestrator(sub)
+	orch.store = &failOnStatusStore{Store: h.store, status: statusFailed}
+	orch.transcriptBackoff = time.Millisecond
+	h.mc.postErrs = slices.Repeat([]error{errors.New("boom")}, 6)
+	h.prov.sess.events = []agentapi.Event{msg("1", "hi")}
+	task := chatRun()
+
+	require.Error(t, orch.HandleTask(context.Background(), task))
+
+	r, err := h.store.Run(context.Background(), task.TaskID)
+	require.NoError(t, err)
+	require.NotEqual(t, statusFailed, r.Status)
+	require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, r.ActorName))
+}
+
+// A failed live run whose task vanished keeps the task's activity row, so the
+// TTL sweep still removes what is left of it.
+func TestHandleTask_FailureKeepsVanishedTaskActivity(t *testing.T) {
+	h := newHarness(t, testConfig())
+	sub := newRecAX()
+	sub.failOn = map[string]error{"SuspendTask": ax.ErrNotFound}
+	orch := h.orchestrator(sub)
+	orch.transcriptBackoff = time.Millisecond
+	h.mc.postErrs = slices.Repeat([]error{errors.New("boom")}, 6)
+	h.prov.sess.events = []agentapi.Event{msg("1", "hi")}
+	task := chatRun()
+
+	require.Error(t, orch.HandleTask(context.Background(), task))
+
+	r, err := h.store.Run(context.Background(), task.TaskID)
+	require.NoError(t, err)
+	require.Equal(t, statusFailed, r.Status)
+	actors, err := h.store.Actors(context.Background())
+	require.NoError(t, err)
+	require.Contains(t, actors, r.ActorName)
 }
 
 // stateSettleAX calls onRead after every GetTask.
@@ -2737,7 +2959,7 @@ func TestHandleTask_FailureAfterTaskExistsSuspendsIt(t *testing.T) {
 
 	require.ErrorContains(t, orch.HandleTask(context.Background(), task), "injected EnsureSecret failure")
 
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 	require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, taskName(task)))
@@ -2750,9 +2972,9 @@ func TestDeriveGatewayRules_PlaceholderGitSecretIsPassThrough(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	task := issueTask()
 	require.NoError(t, h.creds.EnsureSecret(context.Background(),
-		"creds", kube.GitCredentialRef("creds", "default", "github.com").Secret, "token", kube.PlaceholderSecretValue))
+		"creds", config.GitCredentialRef("creds", "default", "github.com").Secret, "token", kube.PlaceholderSecretValue))
 
-	rules, err := orch.deriveGatewayRules(context.Background(), taskName(task), "default", h.cfg.Profiles["default"], config.Binding{}, task.AgentID)
+	rules, err := orch.deriveRules(context.Background(), orch.liveConfig(), taskName(task), "default", config.Binding{}, task.AgentID)
 	require.NoError(t, err)
 	require.Len(t, rules, 3)
 	for _, rule := range rules {
@@ -2766,9 +2988,10 @@ func TestDeriveGatewayRules_PlaceholderGitSecretIsPassThrough(t *testing.T) {
 func TestDeriveGatewayRules_EmptyRuleSetFailsClaim(t *testing.T) {
 	cfg := testConfig()
 	cfg.Multica.ServerURL = ""
+	cfg.Endpoints = nil
 	o := New(Deps{Cfg: cfg, AX: newRecAX(), Credentials: &fakeCredentials{}})
 
-	_, err := o.deriveGatewayRules(context.Background(), "multica-chat-chat-1", "default", cfg.Profiles["default"], config.Binding{}, "agent-1")
+	_, err := o.deriveRules(context.Background(), o.liveConfig(), "multica-chat-chat-1", "default", config.Binding{}, "agent-1")
 	require.ErrorContains(t, err, "derive gateway rules")
 }
 
@@ -2780,7 +3003,7 @@ func TestDeriveGatewayRules_CredentialStoreFailureFailsClaim(t *testing.T) {
 	boom := errors.New("kubernetes unavailable")
 	h.creds.getErr = boom
 
-	_, err := orch.deriveGatewayRules(context.Background(), "multica-issue-issue-1", "default", h.cfg.Profiles["default"], config.Binding{}, "agent-1")
+	_, err := orch.deriveRules(context.Background(), orch.liveConfig(), "multica-issue-issue-1", "default", config.Binding{}, "agent-1")
 	require.ErrorIs(t, err, boom)
 }
 
@@ -2790,11 +3013,11 @@ func TestClaimLoop_CompletedTaskIsNeverFailedAfterDoneMarkFails(t *testing.T) {
 	h := newHarness(t, testConfig())
 	h.mc.claimQueue = []multicaclient.Task{chatTask()}
 	orch := New(Deps{
-		Store:       &failOnDoneStore{Store: h.store},
+		Store:       &failOnStatusStore{Store: h.store, status: statusDone},
 		Multica:     h.mc,
 		AX:          newRecAX(),
 		Credentials: h.creds,
-		ProviderFor: func(string, string) (provider.Provider, error) { return h.prov, nil },
+		AgentFor:    func(string) (Agent, error) { return h.prov, nil },
 		Cfg:         h.cfg,
 	})
 
@@ -2808,9 +3031,9 @@ func TestClaimLoop_CompletedTaskIsNeverFailedAfterDoneMarkFails(t *testing.T) {
 func TestClaimLoop_RunDeadlineExpiryStillTearsDown(t *testing.T) {
 	h := newHarness(t, testConfig())
 	h.cfg.AX.RunDeadline = 250 * time.Millisecond
-	stalled := make(chan provider.Event)
+	stalled := make(chan agentapi.Event)
 	defer close(stalled)
-	h.prov = &fakeProvider{sess: &fakeSession{id: "sess-1", eventsCh: stalled}}
+	h.prov = &fakeAgent{sess: &fakeSession{id: "sess-1", eventsCh: stalled}}
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
 	task := chatTask()
@@ -2819,7 +3042,7 @@ func TestClaimLoop_RunDeadlineExpiryStillTearsDown(t *testing.T) {
 	require.NoError(t, orch.ClaimLoop(context.Background()))
 
 	require.Eventually(t, func() bool {
-		r, err := h.store.Run(context.Background(), task.RunID)
+		r, err := h.store.Run(context.Background(), task.TaskID)
 		return err == nil && r.Status == statusFailed
 	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, sub.suspendCtxErr(0), "SuspendTask must run on a live context")
@@ -2847,8 +3070,8 @@ func TestHandleTask_UnjournaledExistingTaskIsRecreated(t *testing.T) {
 
 	require.Equal(t, append(slices.Clone(recreateCalls), "SuspendTask"), sub.callSnapshot())
 	prompts := h.prov.sess.promptSnapshot()
-	require.Len(t, prompts, 2)
-	require.Contains(t, prompts[0], "git clone")
+	require.Len(t, prompts, 1)
+	require.Len(t, h.prov.sess.workspaceSnapshot(), 1, "the workspace is bootstrapped")
 }
 
 // A resumed task whose journal names no provider session gets a new session
@@ -2876,9 +3099,9 @@ func TestHandleTask_AttachFailureSuspendsResumedTask(t *testing.T) {
 	orch := h.orchestrator(sub)
 	orch.attachAttempts = 1
 	task := issueTask()
-	fp, _, _ := h.runFingerprintFor(t, orch, "default", task)
+	fp := h.runFingerprintFor(t, orch, task)
 	priorTask := task
-	priorTask.RunID, priorTask.TaskID = "run-prior", "task-prior"
+	priorTask.TaskID = "task-prior"
 	seedRun(t, h, priorTask, fp, "sess-1")
 	seedTask(t, sub, h.cfg, taskName(task))
 	task.PriorSessionID = "sess-1"
@@ -2890,43 +3113,49 @@ func TestHandleTask_AttachFailureSuspendsResumedTask(t *testing.T) {
 	require.Contains(t, calls, "ResumeTask")
 	require.Contains(t, calls, "SuspendTask")
 	require.Equal(t, v1.TaskState_TASK_STATE_SUSPENDED, taskState(t, sub, h.cfg, taskName(task)))
-	r, err := h.store.Run(context.Background(), task.RunID)
+	r, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, r.Status)
 }
 
 // The failure mark is often written after the run deadline expired, so it must
 // not depend on the run context.
-func TestMarkFailed_SurvivesExpiredContext(t *testing.T) {
+func TestFail_SurvivesExpiredContext(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	require.NoError(t, h.store.CreateRun(context.Background(), journal.Run{
-		ID: "run-x", TaskID: "run-x", Kind: "issue", Profile: "default",
-		Payload: json.RawMessage(`{}`), Deadline: time.Now().Add(time.Hour), Status: statusStreaming,
+		ID: "run-x", Kind: multicaclient.KindIssue, Profile: "default",
+		Deadline: time.Now().Add(time.Hour), Status: statusStreaming,
 	}))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	orch.markFailed(ctx, "run-x")
+	_, err := orch.fail(ctx, &journal.Run{ID: "run-x"}, "", "")
+	require.NoError(t, err)
 
 	got, err := h.store.Run(context.Background(), "run-x")
 	require.NoError(t, err)
 	require.Equal(t, statusFailed, got.Status)
 }
 
-// A claim's model is honoured only when a profile with the same harness offers
-// it; a non-OpenCode task also bakes in one model host.
-func TestModelOffered_RequiresCompatibleProfile(t *testing.T) {
-	live := testConfig()
-	live.Profiles["claude"] = config.Profile{Harness: config.HarnessClaudeCode, Model: "anthropic/claude-x", ModelProvider: "anthropic"}
-	live.Profiles["claude-gw"] = config.Profile{Harness: config.HarnessClaudeCode, Model: "anthropic/claude-y", ModelProvider: "gw.example.com"}
-	live.Profiles["oc-gw"] = config.Profile{Model: "openai/gpt-x", ModelProvider: "gw.example.com"}
+// fakeCatalog serves fixed catalogs; an endpoint it lacks is still cold.
+type fakeCatalog map[string][]config.EndpointModel
 
-	opencode, claude := live.Profiles["default"], live.Profiles["claude"]
-	require.True(t, modelOffered(live, opencode, "model-a"))
-	require.True(t, modelOffered(live, opencode, "openai/gpt-x"), "an OpenCode task carries every OpenCode gateway")
-	require.False(t, modelOffered(live, opencode, "anthropic/claude-x"), "another harness")
-	require.True(t, modelOffered(live, claude, "anthropic/claude-x"))
-	require.False(t, modelOffered(live, claude, "anthropic/claude-y"), "another model host")
-	require.False(t, modelOffered(live, claude, "model-a"), "another harness")
+func (c fakeCatalog) Models(endpoint string) ([]config.EndpointModel, bool) {
+	m, ok := c[endpoint]
+	return m, ok
 }
+
+func (c fakeCatalog) Wait(_ context.Context, endpoint string) ([]config.EndpointModel, bool) {
+	return c.Models(endpoint)
+}
+
+func (fakeCatalog) Err(string) string { return "" }
+
+// errCatalog is a cold catalog whose discovery failed with errs.
+type errCatalog struct {
+	fakeCatalog
+	errs map[string]string
+}
+
+func (c errCatalog) Err(endpoint string) string { return c.errs[endpoint] }

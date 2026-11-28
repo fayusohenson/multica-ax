@@ -25,6 +25,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&MulticaAXBridgeClass{}, &MulticaAXBridgeClassList{},
 		&MulticaAXBridge{}, &MulticaAXBridgeList{},
 		&MulticaAXProfile{}, &MulticaAXProfileList{},
+		&MulticaAXModelEndpoint{}, &MulticaAXModelEndpointList{},
 		&MulticaAXAgentCredentials{}, &MulticaAXAgentCredentialsList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)

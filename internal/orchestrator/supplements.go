@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
@@ -100,7 +99,7 @@ func (o *Orchestrator) WakeSupplements(taskID string) {
 // pollSupplements claims supplements into q while a turn streams: right away,
 // then every supplementInterval or on a wake. The returned stop waits out
 // an in-flight claim, so nothing claimed is lost at the turn boundary.
-func (o *Orchestrator) pollSupplements(ctx context.Context, r *journal.Run, task multicaclient.Task, q *supplementQueue) (stop func()) {
+func (o *Orchestrator) pollSupplements(ctx context.Context, task multicaclient.Task, q *supplementQueue) (stop func()) {
 	if q == nil || q.isUnavailable() {
 		return func() {}
 	}
@@ -118,7 +117,7 @@ func (o *Orchestrator) pollSupplements(ctx context.Context, r *journal.Run, task
 			case <-q.wake:
 			case <-timer.C:
 			}
-			if !o.claimSupplements(ctx, done, r, task, q) {
+			if !o.claimSupplements(ctx, done, task, q) {
 				return
 			}
 			timer.Reset(o.supplementInterval)
@@ -133,7 +132,7 @@ func (o *Orchestrator) pollSupplements(ctx context.Context, r *journal.Run, task
 // claimSupplements claims back to back until none is pending or done closes;
 // a nil done never stops it early. It reports false once supplements are
 // unavailable for the run.
-func (o *Orchestrator) claimSupplements(ctx context.Context, done <-chan struct{}, r *journal.Run, task multicaclient.Task, q *supplementQueue) bool {
+func (o *Orchestrator) claimSupplements(ctx context.Context, done <-chan struct{}, task multicaclient.Task, q *supplementQueue) bool {
 	for ctx.Err() == nil {
 		cctx, cancel := context.WithTimeout(ctx, supplementClaimTimeout)
 		s, err := o.multica.ClaimSupplement(cctx, task)
@@ -144,7 +143,7 @@ func (o *Orchestrator) claimSupplements(ctx context.Context, done <-chan struct{
 			return false
 		case err != nil:
 			if ctx.Err() == nil {
-				o.logger.Warn("claim supplement failed", "run", r.ID, "error", err)
+				o.logger.Warn("claim supplement failed", "run", task.TaskID, "error", err)
 			}
 			return true
 		case s == nil:
@@ -158,15 +157,6 @@ func (o *Orchestrator) claimSupplements(ctx context.Context, done <-chan struct{
 		}
 	}
 	return true
-}
-
-// supplementPrompt is the follow-up turn delivering the queued supplements.
-func supplementPrompt(batch []multicaclient.Supplement) string {
-	parts := make([]string, len(batch))
-	for i, s := range batch {
-		parts[i] = multicaclient.RenderSupplement(s)
-	}
-	return strings.Join(parts, "\n\n")
 }
 
 // ackSupplements reports each supplement's delivery best-effort on a detached

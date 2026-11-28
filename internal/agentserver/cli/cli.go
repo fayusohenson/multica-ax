@@ -1,12 +1,13 @@
 // Package cli is what the harnesses that run one CLI process per turn (Claude
 // Code, Codex) share: process supervision with line-oriented stdout, the
-// resume fallback, skill linking and JSON helpers.
+// resume fallback and skill linking.
 package cli
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,27 +19,35 @@ import (
 	"time"
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
+	"github.com/fayusohenson/multica-ax/internal/agentserver"
 )
 
 const (
-	// AbortGrace is how long a CLI gets to stop after SIGINT, and to release
+	// abortGrace is how long a CLI gets to stop after SIGINT, and to release
 	// its stdout after exiting, before it is killed.
-	AbortGrace     = 10 * time.Second
+	abortGrace     = 10 * time.Second
 	maxLineBytes   = 64 << 20
 	maxStderrBytes = 4 << 10
 )
 
 var (
 	errLineTooLong = errors.New("output line exceeds 64 MiB")
-	// waitDelay is AbortGrace, shortened by tests.
-	waitDelay = AbortGrace
+	// waitDelay is abortGrace, shortened by tests.
+	waitDelay = abortGrace
 )
+
+// WorkdirStateDir is the directory under stateDir holding a harness's files
+// for one workdir.
+func WorkdirStateDir(stateDir, workdir string) string {
+	sum := sha256.Sum256([]byte(workdir))
+	return filepath.Join(stateDir, hex.EncodeToString(sum[:8]))
+}
 
 // Run starts cmd in its own process group, feeds every non-empty stdout line
 // to line as it arrives, and returns once the process has exited.
 //
 // Cancelling ctx sends SIGINT to the whole group so the CLI can save its
-// session; after AbortGrace the process is killed. Whatever the group leaves
+// session; after abortGrace the process is killed. Whatever the group leaves
 // behind is killed when the turn ends, so stray children never pile up in the
 // sandbox or hold the next turn's output open. The error is ctx.Err() after a
 // cancellation, otherwise the exit error with the tail of stderr; a clean exit
@@ -46,7 +55,7 @@ var (
 func Run(ctx context.Context, cmd *exec.Cmd, line func([]byte)) error {
 	name := filepath.Base(cmd.Path)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return signalGroup(cmd.Process, syscall.SIGINT) }
+	cmd.Cancel = func() error { return agentserver.SignalGroup(cmd.Process, syscall.SIGINT) }
 	cmd.WaitDelay = waitDelay
 	stderr := &tailBuffer{limit: maxStderrBytes}
 	cmd.Stderr = stderr
@@ -60,7 +69,7 @@ func Run(ctx context.Context, cmd *exec.Cmd, line func([]byte)) error {
 		return fmt.Errorf("start %s: %w", name, err)
 	}
 	waitErr := cmd.Wait()
-	_ = signalGroup(cmd.Process, syscall.SIGKILL)
+	_ = agentserver.SignalGroup(cmd.Process, syscall.SIGKILL)
 	stdout.flush()
 	switch {
 	case ctx.Err() != nil:
@@ -74,19 +83,6 @@ func Run(ctx context.Context, cmd *exec.Cmd, line func([]byte)) error {
 		return fmt.Errorf("%s exited: %w: %s", name, waitErr, strings.TrimSpace(stderr.String()))
 	}
 	return nil
-}
-
-// signalGroup signals every process in p's group. A group that is already
-// gone reports os.ErrProcessDone, which exec.Cmd.Cancel tolerates.
-func signalGroup(p *os.Process, sig syscall.Signal) error {
-	if p == nil {
-		return os.ErrProcessDone
-	}
-	err := syscall.Kill(-p.Pid, sig)
-	if errors.Is(err, syscall.ESRCH) {
-		return os.ErrProcessDone
-	}
-	return err
 }
 
 // lineWriter splits writes into newline-terminated lines. It is only ever
@@ -196,14 +192,4 @@ func RunResumable(ctx context.Context, state string, emit func(agentapi.Event), 
 	}
 	slog.Warn("the CLI session is gone; starting a new one", "state", state, "error", err)
 	return run("", emit)
-}
-
-// CompactJSON renders raw on one line, falling back to the trimmed input when
-// it is not valid JSON.
-func CompactJSON(raw json.RawMessage) string {
-	var buf bytes.Buffer
-	if json.Compact(&buf, raw) != nil {
-		return strings.TrimSpace(string(raw))
-	}
-	return buf.String()
 }

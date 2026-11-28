@@ -5,6 +5,8 @@ package axtest
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type key struct{ atespace, name string }
@@ -25,17 +28,18 @@ type fakeTask struct {
 	state v1alpha1.TaskState
 	// failReason is the Ready reason of a FAILED task.
 	failReason string
+	// changed is the Ready condition's update time.
+	changed time.Time
 }
 
 // FakeClient is an in-memory ax.Client mirroring the pinned ax-server's error
 // semantics. It is safe for concurrent use. Construct it with New.
 type FakeClient struct {
-	mu                sync.Mutex
-	tasks             map[key]*fakeTask
-	gateways          map[key]*v1alpha1.Gateway
-	calls             map[string]int
-	poolExhaustedNext int
-	suspendingNext    int
+	mu             sync.Mutex
+	tasks          map[key]*fakeTask
+	gateways       map[key]*v1alpha1.Gateway
+	calls          map[string]int
+	suspendingNext int
 
 	// Errors, when set for a method name (e.g. "ResumeTask"), is returned
 	// verbatim from that method without changing state.
@@ -47,7 +51,7 @@ type FakeClient struct {
 
 var _ ax.Client = (*FakeClient)(nil)
 
-// New returns an empty FakeClient.
+// New returns a FakeClient with no tasks or gateways.
 func New() *FakeClient {
 	return &FakeClient{
 		tasks:    map[key]*fakeTask{},
@@ -62,15 +66,6 @@ func (f *FakeClient) CallsOf(name string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.calls[name]
-}
-
-// SetPoolExhausted makes the next n eligible ResumeTask calls fail as
-// ax-server reports a full pool: Internal, wrapping Substrate's
-// ResourceExhausted. Task state is left unchanged.
-func (f *FakeClient) SetPoolExhausted(n int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.poolExhaustedNext = n
 }
 
 // SetSuspendingNext makes the next n SuspendTask calls report the transient
@@ -92,8 +87,7 @@ func (f *FakeClient) CrashTask(_ context.Context, atespace, name string) error {
 	if !ok {
 		return notFound("task", atespace, name)
 	}
-	t.state = v1alpha1.TaskState_TASK_STATE_FAILED
-	t.failReason = v1alpha1.ReasonSandboxCrashed
+	t.transition(v1alpha1.TaskState_TASK_STATE_FAILED, v1alpha1.ReasonSandboxCrashed)
 	return nil
 }
 
@@ -105,7 +99,7 @@ func (f *FakeClient) SetTaskState(_ context.Context, atespace, name string, stat
 	if !ok {
 		return notFound("task", atespace, name)
 	}
-	t.state = state
+	t.transition(state, t.failReason)
 	return nil
 }
 
@@ -119,8 +113,7 @@ func (f *FakeClient) FailProvisioning(_ context.Context, atespace, name string) 
 	if !ok {
 		return notFound("task", atespace, name)
 	}
-	t.state = v1alpha1.TaskState_TASK_STATE_FAILED
-	t.failReason = v1alpha1.ReasonActorResumeFailed
+	t.transition(v1alpha1.TaskState_TASK_STATE_FAILED, v1alpha1.ReasonActorResumeFailed)
 	return nil
 }
 
@@ -132,8 +125,8 @@ func (f *FakeClient) record(method string) error {
 }
 
 // CreateTask stores the task and reports it TASK_STATE_SUSPENDED, as the
-// server does once the actor is provisioned. A duplicate name wraps
-// ax.ErrAlreadyExists (the real server returns FailedPrecondition).
+// server does once the actor is provisioned. A duplicate name fails with
+// FailedPrecondition, as ax-server reports it.
 func (f *FakeClient) CreateTask(_ context.Context, task *v1alpha1.Task) (*v1alpha1.Task, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -145,18 +138,22 @@ func (f *FakeClient) CreateTask(_ context.Context, task *v1alpha1.Task) (*v1alph
 		return nil, err
 	}
 	if _, ok := f.tasks[k]; ok {
-		return nil, alreadyExists("task", k)
+		return nil, status.Errorf(codes.FailedPrecondition, "task %s/%s already exists and is immutable", k.atespace, k.name)
 	}
+	now := time.Now()
 	stored := &fakeTask{
-		meta:  proto.Clone(task.GetMetadata()).(*v1alpha1.ObjectMeta),
-		spec:  proto.Clone(task.GetSpec()).(*v1alpha1.TaskSpec),
-		state: v1alpha1.TaskState_TASK_STATE_SUSPENDED,
+		meta:    proto.Clone(task.GetMetadata()).(*v1alpha1.ObjectMeta),
+		spec:    proto.Clone(task.GetSpec()).(*v1alpha1.TaskSpec),
+		state:   v1alpha1.TaskState_TASK_STATE_SUSPENDED,
+		changed: now,
 	}
+	stored.meta.CreateTime = timestamppb.New(now)
+	stored.meta.UpdateTime = timestamppb.New(now)
 	f.tasks[k] = stored
 	return stored.render(), nil
 }
 
-// GetTask returns the stored task.
+// GetTask returns a copy with a status synthesized from the task's state.
 func (f *FakeClient) GetTask(_ context.Context, atespace, name string) (*v1alpha1.Task, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -170,33 +167,57 @@ func (f *FakeClient) GetTask(_ context.Context, atespace, name string) (*v1alpha
 	return t.render(), nil
 }
 
-// ListTasks returns up to pageSize (default 50) tasks of the atespace in map
-// order. Page continuation is not implemented.
+// ListTasks returns up to pageSize (default 50) tasks of the atespace in name
+// order, continuing at the offset in pageToken, as the server pages.
 func (f *FakeClient) ListTasks(_ context.Context, atespace string, pageSize int32, pageToken string) (*v1alpha1.ListTasksResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record("ListTasks"); err != nil {
 		return nil, err
 	}
+	offset := 0
 	if pageToken != "" {
-		return nil, status.Error(codes.InvalidArgument, "fake ListTasks does not continue pages")
+		n, err := strconv.Atoi(pageToken)
+		if err != nil || n < 0 {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid page token %q", pageToken)
+		}
+		offset = n
 	}
 	limit := int(pageSize)
 	if limit <= 0 {
 		limit = 50
 	}
-	resp := &v1alpha1.ListTasksResponse{}
-	for k, t := range f.tasks {
-		if k.atespace != atespace {
-			continue
+	var names []string
+	for k := range f.tasks {
+		if k.atespace == atespace {
+			names = append(names, k.name)
 		}
-		if len(resp.Tasks) >= limit {
-			resp.NextPageToken = "1"
+	}
+	slices.Sort(names)
+	resp := &v1alpha1.ListTasksResponse{}
+	for i := offset; i < len(names); i++ {
+		if len(resp.Tasks) == limit {
+			resp.NextPageToken = strconv.Itoa(i)
 			break
 		}
-		resp.Tasks = append(resp.Tasks, t.render())
+		resp.Tasks = append(resp.Tasks, f.tasks[key{atespace, names[i]}].render())
 	}
 	return resp, nil
+}
+
+// Backdate sets every timestamp of the task to at, as if AX last changed it
+// then.
+func (f *FakeClient) Backdate(atespace, name string, at time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.tasks[key{atespace, name}]
+	if !ok {
+		return notFound("task", atespace, name)
+	}
+	t.meta.CreateTime = timestamppb.New(at)
+	t.meta.UpdateTime = timestamppb.New(at)
+	t.changed = at
+	return nil
 }
 
 // DeleteTask drops the task. Like the server, it is not idempotent.
@@ -215,7 +236,7 @@ func (f *FakeClient) DeleteTask(_ context.Context, atespace, name string) error 
 }
 
 // ResumeTask marks the task WORKING. Injections apply in order: Errors,
-// missing task, terminal state, pool exhaustion.
+// missing task, terminal state.
 func (f *FakeClient) ResumeTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error) {
 	f.mu.Lock()
 	t, latency, err := f.prepareResume(atespace, name)
@@ -232,8 +253,7 @@ func (f *FakeClient) ResumeTask(ctx context.Context, atespace, name string) (*v1
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	t.state = v1alpha1.TaskState_TASK_STATE_WORKING
-	t.failReason = ""
+	t.transition(v1alpha1.TaskState_TASK_STATE_WORKING, "")
 	return t.render(), nil
 }
 
@@ -247,10 +267,6 @@ func (f *FakeClient) prepareResume(atespace, name string) (*fakeTask, time.Durat
 	}
 	if t.executionTerminal() {
 		return nil, 0, status.Errorf(codes.FailedPrecondition, "task %q is in terminal state %v", name, t.state)
-	}
-	if f.poolExhaustedNext > 0 {
-		f.poolExhaustedNext--
-		return nil, 0, status.Errorf(codes.Internal, "resuming task on substrate: rpc error: code = ResourceExhausted desc = worker is full: no room for task %q", name)
 	}
 	return t, f.ResumeLatency, nil
 }
@@ -272,15 +288,14 @@ func (f *FakeClient) SuspendTask(_ context.Context, atespace, name string) (*v1a
 	}
 	if f.suspendingNext > 0 {
 		f.suspendingNext--
-		t.state = v1alpha1.TaskState_TASK_STATE_SUSPENDING
+		t.transition(v1alpha1.TaskState_TASK_STATE_SUSPENDING, t.failReason)
 		return t.render(), nil
 	}
-	t.state = v1alpha1.TaskState_TASK_STATE_SUSPENDED
-	t.failReason = ""
+	t.transition(v1alpha1.TaskState_TASK_STATE_SUSPENDED, "")
 	return t.render(), nil
 }
 
-// GetGateway returns the stored gateway.
+// GetGateway returns a copy of the stored gateway.
 func (f *FakeClient) GetGateway(_ context.Context, atespace, name string) (*v1alpha1.Gateway, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -294,7 +309,7 @@ func (f *FakeClient) GetGateway(_ context.Context, atespace, name string) (*v1al
 	return proto.Clone(gw).(*v1alpha1.Gateway), nil
 }
 
-// CreateGateway stores the gateway; a duplicate wraps ax.ErrAlreadyExists.
+// CreateGateway stores the gateway; a duplicate fails with AlreadyExists.
 func (f *FakeClient) CreateGateway(_ context.Context, gateway *v1alpha1.Gateway) (*v1alpha1.Gateway, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -306,7 +321,7 @@ func (f *FakeClient) CreateGateway(_ context.Context, gateway *v1alpha1.Gateway)
 		return nil, err
 	}
 	if _, ok := f.gateways[k]; ok {
-		return nil, alreadyExists("gateway", k)
+		return nil, status.Errorf(codes.AlreadyExists, "gateway %q already exists in atespace %q", k.name, k.atespace)
 	}
 	return f.putGateway(k, gateway), nil
 }
@@ -361,8 +376,13 @@ func notFound(kind, atespace, name string) error {
 	return fmt.Errorf("%s %q not found in atespace %q: %w", kind, name, atespace, ax.ErrNotFound)
 }
 
-func alreadyExists(kind string, k key) error {
-	return fmt.Errorf("%s %q already exists in atespace %q: %w", kind, k.name, k.atespace, ax.ErrAlreadyExists)
+// transition moves the task to state; like the server's Ready condition, its
+// update time changes only when the state or reason does.
+func (t *fakeTask) transition(state v1alpha1.TaskState, failReason string) {
+	if t.state != state || t.failReason != failReason {
+		t.changed = time.Now()
+	}
+	t.state, t.failReason = state, failReason
 }
 
 // render returns the task as the RPCs report it, with a synthesized status.
@@ -383,10 +403,11 @@ func (t *fakeTask) render() *v1alpha1.Task {
 			State:   t.state,
 			Attempt: 1,
 			Conditions: []*v1alpha1.Condition{{
-				Type:    v1alpha1.ConditionReady,
-				Status:  condStatus,
-				Reason:  reason,
-				Message: message,
+				Type:       v1alpha1.ConditionReady,
+				Status:     condStatus,
+				Reason:     reason,
+				Message:    message,
+				UpdateTime: timestamppb.New(t.changed),
 			}},
 		},
 	}

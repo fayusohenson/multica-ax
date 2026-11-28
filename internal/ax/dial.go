@@ -6,7 +6,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"strings"
 
@@ -16,54 +15,42 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const (
-	apiCAFileEnv    = "AX_API_CA_FILE"
-	apiTokenFileEnv = "AX_API_TOKEN_FILE"
-	inClusterSAPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-)
+const inClusterSAPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
-// splitEndpoint parses an endpoint into a lowercased scheme and a host:port
-// target; no scheme means plaintext gRPC, which ax-server serves. A URL path
-// is rejected up front because grpc.NewClient reports it only as a cryptic
-// resolver error.
-func splitEndpoint(endpoint string) (scheme, target string, err error) {
-	scheme, target = "grpc", endpoint
-	if s, rest, found := strings.Cut(endpoint, "://"); found {
-		scheme, target = strings.ToLower(s), rest
-		switch scheme {
-		case "https", "http", "grpc":
-		default:
-			return "", "", fmt.Errorf("ax: unsupported server endpoint scheme %q", scheme)
-		}
-	}
-	if strings.Contains(target, "/") {
-		return "", "", fmt.Errorf("ax: server endpoint %q must be a host:port without a URL path", endpoint)
-	}
-	return scheme, target, nil
+// Server is how to reach the ax-server: its gRPC host:port Target, over TLS
+// or plaintext (as ax-server serves it, unauthenticated behind its
+// NetworkPolicy). CAFile adds TLS roots and TokenFile holds the bearer token,
+// both for TLS only.
+type Server struct {
+	Target    string
+	TLS       bool
+	CAFile    string
+	TokenFile string
 }
 
-// dialTLSConfig trusts the system roots plus the AX_API_CA_FILE bundle.
-func dialTLSConfig() (*tls.Config, error) {
+// certPool is the system roots plus the PEM bundle in caFile, if set; name
+// is the setting caFile came from, for errors.
+func certPool(caFile, name string) (*x509.CertPool, error) {
 	roots, err := x509.SystemCertPool()
 	if err != nil || roots == nil {
 		roots = x509.NewCertPool()
 	}
-	if caFile := strings.TrimSpace(os.Getenv(apiCAFileEnv)); caFile != "" {
+	if caFile = strings.TrimSpace(caFile); caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
-			return nil, fmt.Errorf("ax: read %s: %w", apiCAFileEnv, err)
+			return nil, fmt.Errorf("ax: read %s: %w", name, err)
 		}
 		if !roots.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("ax: %s %q contains no valid certificates", apiCAFileEnv, caFile)
+			return nil, fmt.Errorf("ax: %s %q contains no valid certificates", name, caFile)
 		}
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}, nil
+	return roots, nil
 }
 
 // bearerTokenCreds returns per-RPC credentials reading the token from
-// AX_API_TOKEN_FILE, else the in-cluster ServiceAccount token, if present.
-func bearerTokenCreds() (credentials.PerRPCCredentials, bool) {
-	tokenFile := strings.TrimSpace(os.Getenv(apiTokenFileEnv))
+// tokenFile, else the in-cluster ServiceAccount token, if present.
+func bearerTokenCreds(tokenFile string) (credentials.PerRPCCredentials, bool) {
+	tokenFile = strings.TrimSpace(tokenFile)
 	if tokenFile == "" {
 		if _, err := os.Stat(inClusterSAPath); err != nil {
 			return nil, false
@@ -91,49 +78,36 @@ func (f fileBearerCreds) GetRequestMetadata(context.Context, ...string) (map[str
 
 func (fileBearerCreds) RequireTransportSecurity() bool { return true }
 
-// Dial returns a lazy gRPC connection to the ax-server. The endpoint is
-// "host:port", "grpc://host:port" or "http://host:port" (plaintext, as
-// ax-server serves it, unauthenticated behind its NetworkPolicy), or
-// "https://host:port" (TLS, e.g. through a proxy). A bearer token is attached
-// over TLS only.
-func Dial(endpoint string) (*grpc.ClientConn, error) {
-	endpoint = strings.TrimSpace(endpoint)
-	if endpoint == "" {
+// dial returns a lazy gRPC connection to the ax-server. A bearer token is
+// attached over TLS only.
+func dial(server Server) (*grpc.ClientConn, error) {
+	if server.Target == "" {
 		return nil, errors.New("ax: missing server endpoint")
 	}
-	scheme, target, err := splitEndpoint(endpoint)
-	if err != nil {
-		return nil, err
-	}
-	if _, _, err := net.SplitHostPort(target); err != nil {
-		return nil, fmt.Errorf("ax: server endpoint %q must be a host:port: %w", endpoint, err)
-	}
-
-	plaintext := scheme != "https"
 	var dialOpts []grpc.DialOption
-	if plaintext {
+	if !server.TLS {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	} else {
-		tlsCfg, err := dialTLSConfig()
+		roots, err := certPool(server.CAFile, "server CA file")
 		if err != nil {
 			return nil, err
 		}
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
-		if creds, ok := bearerTokenCreds(); ok {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots})))
+		if creds, ok := bearerTokenCreds(server.TokenFile); ok {
 			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(creds))
 		}
 	}
-	conn, err := grpc.NewClient(target, dialOpts...)
+	conn, err := grpc.NewClient(server.Target, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("ax: dial server endpoint: %w", err)
 	}
 	return conn, nil
 }
 
-// NewClient dials endpoint and returns a Client plus a func that closes the
+// NewClient dials server and returns a Client plus a func that closes the
 // connection.
-func NewClient(endpoint string) (Client, func(), error) {
-	conn, err := Dial(endpoint)
+func NewClient(server Server) (Client, func(), error) {
+	conn, err := dial(server)
 	if err != nil {
 		return nil, nil, err
 	}

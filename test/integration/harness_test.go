@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,6 +42,7 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/kube"
+	"github.com/fayusohenson/multica-ax/internal/workerpod"
 )
 
 const (
@@ -51,11 +51,7 @@ const (
 	defaultCredentialNamespace = "multica-system"
 	defaultAXNamespace         = "ax-it"
 	defaultEgressURL           = "https://httpbin.org/anything"
-	podIdentitySigner          = "podidentity.podcert.ate.dev/identity"
-	serviceDNSSigner           = "servicedns.podcert.ate.dev/identity"
-	serviceDNSLabel            = "podcert.ate.dev/canarying"
 	routerServerName           = "atenet-router.ate-system.svc"
-	credentialProvider         = "k8s-credential-provider"
 )
 
 // cluster is a live kind cluster with port-forwarded ax-server and router
@@ -77,6 +73,7 @@ type cluster struct {
 	ingressEndpoint string
 	caFile          string
 	routerCert      *tls.Certificate
+	routerCertFile  string
 }
 
 // newCluster connects to the integration cluster, or skips when it is not
@@ -118,10 +115,7 @@ func newCluster(t *testing.T) *cluster {
 	c.routerEndpoint = "https://127.0.0.1:" + c.forward(t, ateSystem, "app=atenet-router", 8444)
 	c.ingressEndpoint = "https://127.0.0.1:" + c.forward(t, ateSystem, "app=atenet-router", 8443)
 
-	// The bridge's router dialer reads its TLS inputs from the environment.
 	c.caFile = c.writeTrustBundle(t)
-	t.Setenv("ATENET_ROUTER_CA_FILE", c.caFile)
-	t.Setenv("ATENET_ROUTER_SERVER_NAME", routerServerName)
 	return c
 }
 
@@ -138,14 +132,20 @@ func (c *cluster) config() config.Config {
 	cfg.AX.TaskTTL = time.Hour
 	cfg.AX.RunDeadline = 3 * time.Minute
 	cfg.Atenet.RouterEndpoint = c.routerEndpoint
+	cfg.Atenet.RouterCAFile = c.caFile
+	cfg.Atenet.RouterServerName = routerServerName
 	cfg.Credentials.Namespace = c.credentialNamespace
 	return cfg
 }
 
 // axClient dials ax-server and closes the connection at cleanup.
-func (c *cluster) axClient(ctx context.Context, t *testing.T) ax.Client {
+func (c *cluster) axClient(_ context.Context, t *testing.T) ax.Client {
 	t.Helper()
-	client, closeAX, err := ax.NewClient(c.axEndpoint)
+	target, useTLS, err := config.ParseAXEndpoint(c.axEndpoint)
+	if err != nil {
+		t.Fatalf("parse ax-server endpoint: %v", err)
+	}
+	client, closeAX, err := ax.NewClient(ax.Server{Target: target, TLS: useTLS})
 	if err != nil {
 		t.Fatalf("connect to ax-server: %v", err)
 	}
@@ -157,17 +157,11 @@ func (c *cluster) axClient(ctx context.Context, t *testing.T) ax.Client {
 // router's CONNECT tunnel, built the same way the bridge builds it.
 func (c *cluster) actorClient(t *testing.T, taskName, password string) *http.Client {
 	t.Helper()
-	endpoint, err := connectEndpoint(c.routerEndpoint)
+	endpoint, err := config.RouterConnectAddress(c.routerEndpoint)
 	if err != nil {
 		t.Fatalf("resolve router CONNECT endpoint: %v", err)
 	}
-	c.ensureRouterCertificate(t)
-	client, err := ax.NewActorHTTPClient(ax.RouterConfig{
-		ConnectEndpoint: endpoint,
-		Atespace:        c.atespace,
-		Actor:           taskName,
-		Password:        password,
-	})
+	client, err := ax.NewActorHTTPClient(c.routerConfig(t, endpoint, taskName, password))
 	if err != nil {
 		t.Fatalf("build CONNECT-tunnel client: %v", err)
 	}
@@ -203,18 +197,6 @@ func (c *cluster) ingressClient(t *testing.T) *http.Client {
 	}
 }
 
-// connectEndpoint mirrors cmd/multica-ax: strip the scheme and default the port.
-func connectEndpoint(routerEndpoint string) (string, error) {
-	u, err := url.Parse(strings.TrimRight(routerEndpoint, "/"))
-	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("parse router endpoint %q: %w", routerEndpoint, err)
-	}
-	if u.Port() != "" {
-		return u.Host, nil
-	}
-	return u.Hostname() + ":" + strconv.Itoa(ax.DefaultRouterConnectPort), nil
-}
-
 // ensureCredentialPolicy lets the atespace read the credential namespace. The
 // provider loads the policy only at startup, so a new grant restarts it.
 func (c *cluster) ensureCredentialPolicy(t *testing.T) {
@@ -234,19 +216,16 @@ func (c *cluster) ensureCredentialPolicy(t *testing.T) {
 		t.Fatalf("grant %s read access to %s: %v", c.atespace, c.credentialNamespace, err)
 	}
 
-	deployments := c.client.AppsV1().Deployments(ateSystem)
-	if _, err := deployments.Get(ctx, credentialProvider, metav1.GetOptions{}); err != nil {
+	restarter := kube.NewK8sDeploymentRestarter(c.client)
+	if err := restarter.RestartDeployment(ctx, workerpod.CredentialProviderNamespace, workerpod.CredentialProviderDeployment); err != nil {
 		if apierrors.IsNotFound(err) {
 			return
 		}
-		t.Fatalf("get %s: %v", credentialProvider, err)
+		t.Fatalf("restart %s: %v", workerpod.CredentialProviderDeployment, err)
 	}
-	patch := `{"spec":{"template":{"metadata":{"annotations":{"multica-it/restarted-at":"` + time.Now().UTC().Format(time.RFC3339Nano) + `"}}}}}`
-	if _, err := deployments.Patch(ctx, credentialProvider, types.StrategicMergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
-		t.Fatalf("restart %s: %v", credentialProvider, err)
-	}
+	deployments := c.client.AppsV1().Deployments(workerpod.CredentialProviderNamespace)
 	if err := wait.PollUntilContextTimeout(ctx, time.Second, 120*time.Second, true, func(ctx context.Context) (bool, error) {
-		d, err := deployments.Get(ctx, credentialProvider, metav1.GetOptions{})
+		d, err := deployments.Get(ctx, workerpod.CredentialProviderDeployment, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
@@ -254,14 +233,30 @@ func (c *cluster) ensureCredentialPolicy(t *testing.T) {
 			d.Status.UpdatedReplicas == d.Status.Replicas &&
 			d.Status.AvailableReplicas == d.Status.Replicas, nil
 	}); err != nil {
-		t.Fatalf("wait for %s rollout: %v", credentialProvider, err)
+		t.Fatalf("wait for %s rollout: %v", workerpod.CredentialProviderDeployment, err)
+	}
+}
+
+// routerConfig is the CONNECT-tunnel dial to one actor through endpoint,
+// with the bridge's router TLS inputs.
+func (c *cluster) routerConfig(t *testing.T, endpoint, actor, password string) ax.RouterConfig {
+	t.Helper()
+	c.ensureRouterCertificate(t)
+	return ax.RouterConfig{
+		ConnectEndpoint: endpoint,
+		Atespace:        c.atespace,
+		Actor:           actor,
+		Password:        password,
+		CAFile:          c.caFile,
+		ClientCertFile:  c.routerCertFile,
+		ServerName:      routerServerName,
 	}
 }
 
 // ensureRouterCertificate mints a client certificate for the
 // ate-system/atenet-client identity and writes it as a kubelet-style
 // credential bundle (key first, then the chain). It must run on the test
-// goroutine because it calls t.Setenv.
+// goroutine because it calls t.Fatalf.
 func (c *cluster) ensureRouterCertificate(t *testing.T) {
 	t.Helper()
 	if c.routerCert != nil {
@@ -285,7 +280,7 @@ func (c *cluster) ensureRouterCertificate(t *testing.T) {
 	if err := os.WriteFile(path, bundle, 0o600); err != nil {
 		t.Fatalf("write router client credential bundle: %v", err)
 	}
-	t.Setenv("ATENET_ROUTER_CLIENT_CERT_FILE", path)
+	c.routerCertFile = path
 	c.routerCert = &cert
 }
 
@@ -294,14 +289,14 @@ func (c *cluster) writeTrustBundle(t *testing.T) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	bundles, err := c.client.CertificatesV1beta1().ClusterTrustBundles().List(ctx, metav1.ListOptions{
-		LabelSelector: serviceDNSLabel + "=live",
+		LabelSelector: workerpod.RouterCALabel + "=" + workerpod.RouterCALabelValue,
 	})
 	if err != nil {
 		t.Fatalf("list ClusterTrustBundles: %v", err)
 	}
 	var pemData strings.Builder
 	for _, bundle := range bundles.Items {
-		if bundle.Spec.SignerName != serviceDNSSigner {
+		if bundle.Spec.SignerName != workerpod.RouterCASigner {
 			continue
 		}
 		pemData.WriteString(bundle.Spec.TrustBundle)
@@ -310,7 +305,7 @@ func (c *cluster) writeTrustBundle(t *testing.T) string {
 		}
 	}
 	if pemData.Len() == 0 {
-		t.Fatalf("no servicedns ClusterTrustBundle with label %s=live", serviceDNSLabel)
+		t.Fatalf("no servicedns ClusterTrustBundle with label %s=%s", workerpod.RouterCALabel, workerpod.RouterCALabelValue)
 	}
 	path := filepath.Join(t.TempDir(), "servicedns-ca.pem")
 	if err := os.WriteFile(path, []byte(pemData.String()), 0o600); err != nil {
@@ -468,7 +463,7 @@ func requestCertificate(ctx context.Context, clientset kubernetes.Interface, req
 	pcr := &certsv1.PodCertificateRequest{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: requester + "-", Namespace: namespace},
 		Spec: certsv1.PodCertificateRequestSpec{
-			SignerName:           podIdentitySigner,
+			SignerName:           workerpod.RouterCertSigner,
 			PodName:              requester,
 			PodUID:               uuid.NewUUID(),
 			ServiceAccountName:   serviceAccount,

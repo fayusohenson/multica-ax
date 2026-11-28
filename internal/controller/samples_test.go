@@ -66,18 +66,31 @@ func TestSamples(t *testing.T) {
 	tokenSecret.Namespace = managedNS
 	objs = append(objs, token, inManaged(server), inManaged(agent), tokenSecret)
 
-	c := fake.NewClientBuilder().WithScheme(scheme).
+	c := withIndexes(fake.NewClientBuilder().WithScheme(scheme)).
 		WithStatusSubresource(statusKinds()...).WithObjects(objs...).Build()
-	r := &MulticaAXBridgeReconciler{Client: c, Scheme: scheme, BridgeImage: "bridge"}
+	r := &MulticaAXBridgeReconciler{Client: c, APIReader: c, Scheme: scheme, BridgeImage: "bridge",
+		NewRuntimeAPI: func(string, string) RuntimeAPI { return &fakeRuntimeAPI{visibility: map[string]string{}} }}
+	withProviderPolicy(r, false)
 	want := map[string][]string{
 		"workspace-ws-demo-1": {"agent-1", "agent-reviewer"},
 		"workspace-demo":      {"agent-managed"},
 	}
+	workerNamespaces := map[string]string{"workspace-ws-demo-1": "multica-system", "workspace-demo": "multica-workers"}
+	runtimes := map[string]int{"workspace-ws-demo-1": 5, "workspace-demo": 1}
 	for _, br := range bridges {
 		_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(br)})
 		require.NoError(t, err)
 		ready := requireReady(t, c, br, "False", multicavaxv1alpha1.ReasonPending)
 		require.NotContains(t, ready.Message, "waiting for their agent")
+		require.NotContains(t, ready.Message, "not Accepted")
 		require.Equal(t, want[br.Name], bindingIDs(workerConfig(t, c, br)), br.Name)
+		require.Equal(t, workerNamespaces[br.Name], workerDeployment(t, c, br).Namespace, br.Name)
+		in, err := r.render(context.Background(), br)
+		require.NoError(t, err)
+		require.Len(t, in.Render.Runtimes, runtimes[br.Name], br.Name)
 	}
+	// The name the managed sample's MulticaAgent binds to.
+	name := multicaRuntimeName("workspace-demo", "claude-code", "claude-code")
+	require.Equal(t, "workspace-demo-claude-code-claude-code-e200ca5a", name)
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Namespace: managedNS, Name: name}, newUnstructured(multicaRuntimeGVK)))
 }

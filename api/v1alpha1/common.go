@@ -45,13 +45,23 @@ type LocalObjectReference struct {
 	Name string `json:"name"`
 }
 
+// NamespacedObjectReference names an object and its namespace.
+type NamespacedObjectReference struct {
+	// Namespace of the object.
+	Namespace string `json:"namespace"`
+
+	// Name of the object.
+	Name string `json:"name"`
+}
+
 // HostCredential is one egress credential the gateway injects on requests
 // to a host. Git, MCP and agent credentials all use this shape.
 type HostCredential struct {
-	// Host is the hostname the credential applies to.
+	// Host is the lowercase hostname the credential applies to.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	Host string `json:"host"`
 
 	// Header the gateway replaces on requests to the host. Default
@@ -60,11 +70,10 @@ type HostCredential struct {
 	// +optional
 	Header string `json:"header,omitempty"`
 
-	// Prefix written before the credential value. With the default header it
-	// defaults to "Bearer " ("Basic " for git); with a custom header it
-	// defaults to none.
+	// Prefix written before the credential value; "" sends the raw value.
+	// Default "Bearer " ("Basic " for git) on Authorization, none otherwise.
 	// +optional
-	Prefix string `json:"prefix,omitempty"`
+	Prefix *string `json:"prefix,omitempty"`
 
 	// SecretRef overrides the credential Secret, which defaults to the
 	// deterministic name the referencing field documents. The key defaults
@@ -75,9 +84,11 @@ type HostCredential struct {
 
 // Condition types.
 const (
-	// ConditionReady is the condition every namespaced kind reports.
+	// ConditionReady is the condition MulticaAXBridges and
+	// MulticaAXAgentCredentials report.
 	ConditionReady = "Ready"
-	// ConditionAccepted is the condition a MulticaAXBridgeClass reports.
+	// ConditionAccepted is the condition a MulticaAXBridgeClass,
+	// MulticaAXProfile or MulticaAXModelEndpoint reports.
 	ConditionAccepted = "Accepted"
 )
 
@@ -101,9 +112,18 @@ const (
 	// ReasonSecretUnavailable reports a referenced Secret or key that does
 	// not exist.
 	ReasonSecretUnavailable = "SecretUnavailable"
-	// ReasonProfileUnavailable reports a listed MulticaAXProfile that does
-	// not exist.
-	ReasonProfileUnavailable = "ProfileUnavailable"
+	// ReasonEndpointUnavailable reports a spec.modelEndpoints entry whose
+	// MulticaAXModelEndpoint does not exist.
+	ReasonEndpointUnavailable = "EndpointUnavailable"
+	// ReasonBridgeUnavailable reports a spec.bridgeRef whose MulticaAXBridge
+	// does not exist.
+	ReasonBridgeUnavailable = "BridgeUnavailable"
+	// ReasonSecretNotAllowed reports a Secret in another namespace whose
+	// allowed-namespaces or allowed-hosts annotation does not admit the use.
+	ReasonSecretNotAllowed = "SecretNotAllowed"
+	// ReasonNoProfiles reports a bridge no Accepted MulticaAXProfile names;
+	// its worker is deleted.
+	ReasonNoProfiles = "NoProfiles"
 	// ReasonAgentUnavailable reports an agentIDFrom ConfigMap or key, or an
 	// agentRef MulticaAgent, that does not exist.
 	ReasonAgentUnavailable = "AgentUnavailable"
@@ -118,8 +138,8 @@ const (
 	ReasonConfigMapConflict = "ConfigMapConflict"
 	// ReasonWorkerConflict reports a worker object (Deployment, config
 	// Secret, ServiceAccount, Role or RoleBinding) or MulticaRuntime the
-	// MulticaAXBridge does not manage. If it lost its
-	// app.kubernetes.io/managed-by label, re-add it.
+	// MulticaAXBridge does not manage, or a recorded worker whose labels are
+	// missing. If it lost its labels, re-add them.
 	ReasonWorkerConflict = "WorkerConflict"
 	// ReasonMulticaOperatorMissing reports a multica-operator.dev kind the
 	// bridge needs whose CRD is not installed.
@@ -130,6 +150,12 @@ const (
 	// ReasonTokenUnresolved reports a MulticaToken whose server has no
 	// status.publicURL yet.
 	ReasonTokenUnresolved = "TokenUnresolved"
+	// ReasonBridgeNamespaceNotAllowed reports a bridge whose namespace the
+	// class's allowedBridgeNamespaces does not select. Its worker is deleted.
+	ReasonBridgeNamespaceNotAllowed = "BridgeNamespaceNotAllowed"
+	// ReasonWorkerNamespaceMissing reports a class workerNamespace that does
+	// not exist.
+	ReasonWorkerNamespaceMissing = "WorkerNamespaceMissing"
 	// ReasonPolicyUnavailable reports a failed grant in the credential
 	// provider's namespace policy (a missing one when the operator does not
 	// manage the policy), or a failed provider restart after one.

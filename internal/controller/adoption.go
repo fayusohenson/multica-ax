@@ -20,22 +20,8 @@ import (
 // agent ID, the older one (creationTimestamp, then name) wins and the newer
 // reports AgentConflict.
 
-// sortedCredentials returns all, oldest first.
-func sortedCredentials(all []multicavaxv1alpha1.MulticaAXAgentCredentials) []*multicavaxv1alpha1.MulticaAXAgentCredentials {
-	out := make([]*multicavaxv1alpha1.MulticaAXAgentCredentials, 0, len(all))
-	for i := range all {
-		out = append(out, &all[i])
-	}
-	slices.SortFunc(out, func(a, b *multicavaxv1alpha1.MulticaAXAgentCredentials) int {
-		return cmp.Or(a.CreationTimestamp.Compare(b.CreationTimestamp.Time), cmp.Compare(a.Name, b.Name))
-	})
-	return out
-}
-
-// resolveAgentID resolves the credentials' agent: the literal agentID, the
-// trimmed value of the ConfigMap key agentIDFrom selects, or the agentRef
-// MulticaAgent's status.agentID. A missing object or key is AgentUnavailable,
-// an empty value AgentUnresolved.
+// resolveAgentID reports a missing object or key as AgentUnavailable and an
+// empty value as AgentUnresolved.
 func resolveAgentID(ctx context.Context, c client.Reader, cr *multicavaxv1alpha1.MulticaAXAgentCredentials) (string, error) {
 	if ref := cr.Spec.AgentRef; ref != nil {
 		agent, err := getMulticaObject(ctx, c, multicaAgentGVK, cr.Namespace, ref.Name,
@@ -74,19 +60,23 @@ func resolveAgentID(ctx context.Context, c client.Reader, cr *multicavaxv1alpha1
 	return id, nil
 }
 
-// resolvedCredentials are agent credentials with their agent resolved.
 type resolvedCredentials struct {
 	Credentials *multicavaxv1alpha1.MulticaAXAgentCredentials
 	AgentID     string
-	// Err is the agent resolution error (a *conditionError).
-	Err error
-	// ConflictsWith names the older credentials for the same agent.
+	// Err is a *conditionError.
+	Err           error
 	ConflictsWith string
 }
 
-// resolveCredentials resolves the agents of creds (oldest first) and marks
-// the newer of two credentials for one agent. Only API errors are returned.
-func resolveCredentials(ctx context.Context, c client.Reader, creds []*multicavaxv1alpha1.MulticaAXAgentCredentials) ([]resolvedCredentials, error) {
+// resolveCredentials returns only API errors.
+func resolveCredentials(ctx context.Context, c client.Reader, all []multicavaxv1alpha1.MulticaAXAgentCredentials) ([]resolvedCredentials, error) {
+	creds := make([]*multicavaxv1alpha1.MulticaAXAgentCredentials, 0, len(all))
+	for i := range all {
+		creds = append(creds, &all[i])
+	}
+	slices.SortFunc(creds, func(a, b *multicavaxv1alpha1.MulticaAXAgentCredentials) int {
+		return cmp.Or(a.CreationTimestamp.Compare(b.CreationTimestamp.Time), cmp.Compare(a.Name, b.Name))
+	})
 	out := make([]resolvedCredentials, 0, len(creds))
 	owner := map[string]string{}
 	for _, cr := range creds {
@@ -105,9 +95,4 @@ func resolveCredentials(ctx context.Context, c client.Reader, creds []*multicava
 		out = append(out, rc)
 	}
 	return out, nil
-}
-
-// listsProfile reports whether br lists the profile name.
-func listsProfile(br *multicavaxv1alpha1.MulticaAXBridge, name string) bool {
-	return slices.ContainsFunc(br.Spec.Profiles, func(p multicavaxv1alpha1.LocalObjectReference) bool { return p.Name == name })
 }

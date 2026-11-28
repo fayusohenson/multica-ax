@@ -4,8 +4,8 @@
 // sandbox so the suite can exercise the egress gateway, a prompt holding
 // ExitMarker, which exits the agent server mid-turn, and a prompt holding
 // SlowMarker, which streams progress for SlowTurn before answering. An
-// answered turn ends with a turn_end carrying Usage. Configure records the
-// RunConfig at ConfigFile so the suite can assert what the bridge sent.
+// answered turn ends with a turn_end carrying Usage. Every turn records its
+// RunConfig and skill dirs at ConfigFile so the suite can assert them.
 package fixture
 
 import (
@@ -30,8 +30,8 @@ import (
 const (
 	// Reply is the assistant text of every ordinary turn.
 	Reply = "fixture agent completed the task"
-	// ConfigFile is where Configure records the RunConfig, relative to the
-	// session workdir.
+	// ConfigFile is where a turn records its Record, relative to the session
+	// workdir.
 	ConfigFile = ".multica-fixture/config.json"
 	// EgressPrefix starts a prompt whose remainder is an EgressRequest. The
 	// turn's reply is the JSON-encoded EgressResult.
@@ -51,7 +51,6 @@ const (
 	egressPlaceholder = "fixture-placeholder"
 	egressTimeout     = 20 * time.Second
 	maxBodyBytes      = 1 << 20
-	trustBundle       = "/run/ate/egress-trust-bundle/trust-bundle.pem"
 )
 
 // Usage is what every answered turn reports on its turn_end.
@@ -61,7 +60,6 @@ var Usage = agentapi.Usage{
 	OutputTokens:     80,
 	CacheReadTokens:  3400,
 	CacheWriteTokens: 560,
-	CostUSDTicks:     123_456_789,
 }
 
 // EgressRequest asks for one GET to URL with Header set to a placeholder.
@@ -95,13 +93,21 @@ type Harness struct {
 
 var _ agentserver.Harness = Harness{}
 
-// Configure implements agentserver.Harness.
-func (Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunConfig) error {
-	data, err := json.Marshal(cfg)
+// Check implements agentserver.Harness.
+func (Harness) Check(agentapi.RunConfig) error { return nil }
+
+// Record is what a turn records at ConfigFile.
+type Record struct {
+	agentapi.RunConfig
+	SkillDirs []string `json:"skill_dirs"`
+}
+
+func record(t agentserver.Turn) error {
+	data, err := json.Marshal(Record{RunConfig: t.Config, SkillDirs: t.SkillDirs})
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(workdir, ConfigFile)
+	path := filepath.Join(t.Workdir, ConfigFile)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("fixture: %w", err)
 	}
@@ -113,6 +119,9 @@ func (Harness) Configure(_ context.Context, workdir string, cfg agentapi.RunConf
 
 // Run implements agentserver.Harness.
 func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi.Event)) (string, error) {
+	if err := record(t); err != nil {
+		return "", err
+	}
 	if strings.Contains(t.Prompt, ExitMarker) {
 		os.Exit(1)
 	}
@@ -185,8 +194,8 @@ func egressClient() (*http.Client, error) {
 	if err != nil {
 		roots = x509.NewCertPool()
 	}
-	if pemBytes, err := os.ReadFile(trustBundle); err == nil && !roots.AppendCertsFromPEM(pemBytes) {
-		return nil, fmt.Errorf("trust bundle %s contains no certificates", trustBundle)
+	if pemBytes, err := os.ReadFile(agentapi.EgressTrustBundle); err == nil && !roots.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("trust bundle %s contains no certificates", agentapi.EgressTrustBundle)
 	}
 	return &http.Client{
 		Timeout: egressTimeout,

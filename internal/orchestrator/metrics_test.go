@@ -11,10 +11,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
-	"github.com/fayusohenson/multica-ax/internal/provider"
 )
 
 // recMetrics records every Metrics call; it is safe for concurrent use.
@@ -107,7 +107,7 @@ func TestMetrics_RunsInFlightReturnsToZero(t *testing.T) {
 	orch := h.orchestrator(newRecAX())
 	m := withMetrics(orch)
 	h.mc.claimQueue = []multicaclient.Task{chatRun()}
-	h.prov.sess.events = []provider.Event{turnEnd("1")}
+	h.prov.sess.events = []agentapi.Event{turnEnd("1")}
 
 	require.NoError(t, orch.ClaimLoop(context.Background()))
 	require.Equal(t, map[string]int{"done": 1}, m.runStates())
@@ -120,7 +120,7 @@ func TestMetrics_TranscriptFailureCountedOnce(t *testing.T) {
 	m := withMetrics(orch)
 	orch.transcriptBackoff = time.Millisecond
 	h.mc.postErrs = slices.Repeat([]error{errors.New("boom")}, 6)
-	h.prov.sess.events = []provider.Event{msg("1", "hi")}
+	h.prov.sess.events = []agentapi.Event{msg("1", "hi")}
 
 	require.Error(t, orch.HandleTask(context.Background(), chatRun()))
 	require.Equal(t, 1, m.failures)
@@ -134,7 +134,7 @@ func TestMetrics_ActorResumeObserved(t *testing.T) {
 	require.NoError(t, orch.HandleTask(context.Background(), first))
 
 	second := first
-	second.RunID = "run-2"
+	second.TaskID = "run-2"
 	second.TaskID = "task-2"
 	require.NoError(t, orch.HandleTask(context.Background(), second))
 
@@ -149,27 +149,26 @@ func TestMetrics_ReconcileResults(t *testing.T) {
 
 	// A run that never started fails reconciliation.
 	failedTask := issueTask()
-	failedTask.RunID = "run-failed"
+	failedTask.TaskID = "run-failed"
 	failedTask.TaskID = "task-failed"
 	failedTask.IssueID = "issue-failed"
 	seedRun(t, h, failedTask, "fp", "")
 
 	// A streaming run resumes and finalizes.
 	okTask := repoless(issueTask())
-	okTask.RunID = "run-ok"
+	okTask.TaskID = "run-ok"
 	okTask.TaskID = "task-ok"
 	okTask.IssueID = "issue-ok"
 	r := seedRun(t, h, okTask, "fp", "sess-1")
 	r = updateRun(t, h, r.ID, func(rr *journal.Run) error {
 		rr.Status = statusStreaming
 		rr.EventCursor = "5"
-		rr.Payload = sanitizedPayload(t, okTask)
 		return nil
 	})
 	seedTask(t, sub, h.cfg, r.ActorName)
-	h.prov.sess.events = []provider.Event{turnEnd("6")}
+	h.prov.sess.events = []agentapi.Event{turnEnd("6")}
 
-	require.Error(t, orch.Reconcile(context.Background()))
+	require.Error(t, reconcileAll(context.Background(), orch))
 	require.Equal(t, map[string]int{"ok": 1, "error": 1}, m.recon)
 }
 
@@ -180,21 +179,19 @@ func TestMetrics_ReconciledFinalizingDoneCountedOnce(t *testing.T) {
 
 	task := chatRun()
 	require.NoError(t, h.store.CreateRun(context.Background(), journal.Run{
-		ID:          task.RunID,
-		TaskID:      task.TaskID,
-		Kind:        journal.RunKind(task.Kind),
+		ID:          task.TaskID,
+		Kind:        task.Kind,
 		WorkspaceID: task.WorkspaceID,
 		AgentID:     task.AgentID,
 		Profile:     "default",
-		Payload:     sanitizedPayload(t, task),
 		Deadline:    time.Now().UTC().Add(time.Hour),
 		Status:      statusFinalizing,
 	}))
 
-	require.NoError(t, orch.Reconcile(context.Background()))
+	require.NoError(t, reconcileAll(context.Background(), orch))
 	require.Equal(t, map[string]int{"done": 1}, m.runStates())
 
-	got, err := h.store.Run(context.Background(), task.RunID)
+	got, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, got.Status)
 }
@@ -203,8 +200,8 @@ func TestMetrics_SSELagObserved(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 	m := withMetrics(orch)
-	h.prov.sess.events = []provider.Event{
-		{ID: "1", Kind: provider.EventMessagePart, Text: "hi", Timestamp: time.Now().Add(-5 * time.Second)},
+	h.prov.sess.events = []agentapi.Event{
+		{ID: "1", Kind: agentapi.EventMessagePart, Text: "hi", Time: time.Now().Add(-5 * time.Second)},
 		turnEnd("2"),
 	}
 
@@ -218,34 +215,38 @@ func TestReloadConfig_SwapsProfilesAndBindings(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 
-	_, profile, binding, _, err := orch.resolveProfile("agent-1", "rt-test")
+	_, _, profile, live, err := orch.resolveProfile("rt-test")
 	require.NoError(t, err)
-	require.Equal(t, "model-a", profile.Model)
-	require.Empty(t, binding.Credentials)
+	require.Equal(t, "ep-a/model-a", profile.DefaultModel)
+	require.Empty(t, live.Bindings["agent-1"].Credentials)
 
 	next := testConfig()
-	next.Profiles = map[string]config.Profile{"default": {Model: "model-b"}}
+	next.Endpoints["ep-b"] = config.ModelEndpoint{Type: agentapi.EndpointOpenAIChat}
+	next.Profiles = map[string]config.Profile{"default": {ModelEndpoints: []string{"ep-b"}, DefaultModel: "ep-b/model-b"}}
 	creds := []config.HostCredential{{Host: "api.example.com"}}
 	next.Bindings = map[string]config.Binding{"agent-1": {Credentials: creds}}
-	orch.ReloadConfig(next)
+	require.NoError(t, orch.ReloadConfig(next))
 
-	_, profile, binding, _, err = orch.resolveProfile("agent-1", "rt-test")
+	_, _, profile, live, err = orch.resolveProfile("rt-test")
 	require.NoError(t, err)
-	require.Equal(t, "model-b", profile.Model)
-	require.Equal(t, creds, binding.Credentials)
+	require.Equal(t, "ep-b/model-b", profile.DefaultModel)
+	require.Contains(t, live.Endpoints, "ep-b", "endpoints reload with the profiles")
+	require.Equal(t, creds, live.Bindings["agent-1"].Credentials)
 }
 
+// Only the race detector can fail this test.
 func TestReloadConfig_RaceFreeConcurrentReaders(t *testing.T) {
 	h := newHarness(t, testConfig())
 	orch := h.orchestrator(newRecAX())
 
 	next := testConfig()
-	next.Profiles = map[string]config.Profile{"default": {Model: "model-b"}}
+	next.Profiles = map[string]config.Profile{"default": {ModelEndpoints: []string{"ep-a"}, DefaultModel: "ep-a/model-b"}}
 
+	require.NoError(t, orch.ReloadConfig(next))
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range 200 {
-			orch.ReloadConfig(next)
+			_ = orch.ReloadConfig(next)
 		}
 	})
 	// require is not goroutine-safe: collect failures for the test goroutine.
@@ -253,12 +254,12 @@ func TestReloadConfig_RaceFreeConcurrentReaders(t *testing.T) {
 	for range 8 {
 		wg.Go(func() {
 			for range 200 {
-				name, p, _, _, err := orch.resolveProfile("agent-1", "rt-test")
+				name, _, p, _, err := orch.resolveProfile("rt-test")
 				if err != nil {
 					errs <- err
 					return
 				}
-				if name != "default" || p.Model == "" {
+				if name != "default" || p.DefaultModel == "" {
 					errs <- errors.New("resolveProfile returned the wrong live config")
 					return
 				}
@@ -286,7 +287,7 @@ func TestClaimLoop_ShutdownDrainsInFlightRun(t *testing.T) {
 	h.prov.sess.onSend = func(string) { once.Do(func() { close(started) }) }
 	gate := make(chan struct{})
 	h.prov.sess.eventsGate = gate
-	h.prov.sess.events = []provider.Event{turnEnd("2")}
+	h.prov.sess.events = []agentapi.Event{turnEnd("2")}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	loopDone := make(chan error, 1)
@@ -308,7 +309,7 @@ func TestClaimLoop_ShutdownDrainsInFlightRun(t *testing.T) {
 		t.Fatal("claim loop did not drain the in-flight run")
 	}
 
-	got, err := h.store.Run(context.Background(), task.RunID)
+	got, err := h.store.Run(context.Background(), task.TaskID)
 	require.NoError(t, err)
 	require.Equal(t, statusDone, got.Status)
 	require.Empty(t, h.mc.failedSnapshot())

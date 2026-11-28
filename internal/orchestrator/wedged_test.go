@@ -44,7 +44,7 @@ func TestFailWedgedRuns_SparesFreshAndTerminalRuns(t *testing.T) {
 
 	fresh := seedRun(t, h, issueTask(), "fp", "")
 	second := issueTask()
-	second.RunID = "run-2"
+	second.TaskID = "run-2"
 	second.TaskID = "task-2"
 	done := seedRun(t, h, second, "fp", "")
 	require.NoError(t, h.store.UpdateRun(context.Background(), done.ID, func(rr *journal.Run) error {

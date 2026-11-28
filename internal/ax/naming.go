@@ -1,29 +1,25 @@
 package ax
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
-	"strings"
+
+	"github.com/fayusohenson/multica-ax/internal/identity"
 )
 
 // maxNameLength is the RFC 1123 label limit AX enforces on names and
 // atespaces.
 const maxNameLength = 63
 
-// nameHashLen is how many sha256 hex characters suffix a shortened name.
-const nameHashLen = 8
-
 // labelRegexp is the lowercase RFC 1123 label pattern ax-server validates
 // metadata.name and metadata.atespace against.
 var labelRegexp = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
-// ValidateTaskName reports whether name is a valid AX resource name (a
+// ValidateName reports whether name is a valid AX resource name (a
 // lowercase RFC 1123 label). It applies to task names, gateway names and
 // atespaces alike.
-func ValidateTaskName(name string) error {
+func ValidateName(name string) error {
 	switch {
 	case name == "":
 		return errors.New("must not be empty")
@@ -33,13 +29,9 @@ func ValidateTaskName(name string) error {
 	return nil
 }
 
-// RuntimeKey is the task-name fragment of one bridge's runtimes. Their daemon
-// IDs derive from the workspace and the bridge name, so two bridges sharing an
-// atespace never share a task, its gateway or its token Secret.
-func RuntimeKey(workspaceID, bridgeName string) string {
-	sum := sha256.Sum256([]byte(workspaceID + "\n" + bridgeName))
-	return hex.EncodeToString(sum[:])[:nameHashLen]
-}
+// TaskNamePrefix is the prefix TaskName gives every task of runtime. An
+// over-long name keeps it as long as the runtime is short, as a RuntimeKey is.
+func TaskNamePrefix(runtime string) string { return "multica-" + runtime + "-" }
 
 // TaskName derives the deterministic Task name
 // "multica-<runtime>-<entityType>-<entityID>". Invalid input is rejected
@@ -50,14 +42,12 @@ func TaskName(runtime, entityType, entityID string) (string, error) {
 	if runtime == "" || entityType == "" || entityID == "" {
 		return "", errors.New("ax: task name needs a non-empty runtime, entity type and entity ID")
 	}
-	name := "multica-" + runtime + "-" + entityType + "-" + entityID
+	name := TaskNamePrefix(runtime) + entityType + "-" + entityID
 	if !labelRegexp.MatchString(runtime) || !labelRegexp.MatchString(entityType) || !labelRegexp.MatchString(entityID) {
 		return "", fmt.Errorf("ax: task name %q must consist of lowercase alphanumeric characters or '-', with no fragment starting or ending with '-'", name)
 	}
 	if len(name) <= maxNameLength {
 		return name, nil
 	}
-	sum := sha256.Sum256([]byte(name))
-	base := strings.TrimRight(name[:maxNameLength-nameHashLen-1], "-")
-	return base + "-" + hex.EncodeToString(sum[:])[:nameHashLen], nil
+	return identity.ShortName(name, identity.HashSuffix(name), maxNameLength, "-"), nil
 }

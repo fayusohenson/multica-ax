@@ -9,14 +9,16 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
+
+	"github.com/fayusohenson/multica-ax/internal/workerpod"
 )
 
 // DefaultAddr is the bridge's default listen address.
-const DefaultAddr = ":8085"
+var DefaultAddr = ":" + strconv.Itoa(workerpod.HealthPort)
 
 const (
-	heartbeatMaxAge = 60 * time.Second
 	pingTimeout     = 2 * time.Second
 	shutdownTimeout = 10 * time.Second
 )
@@ -30,20 +32,21 @@ type MetricsHandler interface {
 type Deps struct {
 	// Metrics serves GET /metrics. Required.
 	Metrics MetricsHandler
-	// JournalPing checks journal reachability for readiness; nil skips it.
+	// JournalPing checks journal reachability for readiness.
 	JournalPing func(context.Context) error
-	// LastHeartbeat returns the time of the last successful Multica heartbeat.
-	LastHeartbeat func() time.Time
-	// Logger receives lifecycle logs; nil discards them.
-	Logger *slog.Logger
+	// LastHeartbeat returns the time of the last successful Multica
+	// heartbeat; readiness fails after four missed HeartbeatIntervals.
+	LastHeartbeat     func() time.Time
+	HeartbeatInterval time.Duration
+	Logger            *slog.Logger
 }
 
 func newHandler(deps Deps) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET "+workerpod.LivePath, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ok\n")
 	})
-	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+workerpod.ReadyPath, func(w http.ResponseWriter, r *http.Request) {
 		if reason := readiness(r.Context(), deps); reason != "" {
 			http.Error(w, reason, http.StatusServiceUnavailable)
 			return
@@ -59,21 +62,15 @@ func newHandler(deps Deps) http.Handler {
 // readiness returns a short, non-secret reason the bridge is not ready, or ""
 // when it is.
 func readiness(ctx context.Context, deps Deps) string {
-	if deps.JournalPing != nil {
-		pctx, cancel := context.WithTimeout(ctx, pingTimeout)
-		defer cancel()
-		if err := deps.JournalPing(pctx); err != nil {
-			return "journal unreachable"
-		}
+	pctx, cancel := context.WithTimeout(ctx, pingTimeout)
+	defer cancel()
+	if err := deps.JournalPing(pctx); err != nil {
+		return "journal unreachable"
 	}
-	var last time.Time
-	if deps.LastHeartbeat != nil {
-		last = deps.LastHeartbeat()
-	}
-	switch {
+	switch last := deps.LastHeartbeat(); {
 	case last.IsZero():
 		return "heartbeat not recorded"
-	case time.Since(last) > heartbeatMaxAge:
+	case time.Since(last) > 4*deps.HeartbeatInterval:
 		return "heartbeat stale"
 	default:
 		return ""
@@ -93,9 +90,6 @@ func Run(ctx context.Context, deps Deps) error {
 // serve serves on ln until ctx is cancelled and owns closing it.
 func serve(ctx context.Context, ln net.Listener, deps Deps) error {
 	logger := deps.Logger
-	if logger == nil {
-		logger = slog.New(slog.DiscardHandler)
-	}
 	srv := &http.Server{
 		Handler:           newHandler(deps),
 		ReadHeaderTimeout: 5 * time.Second,

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fayusohenson/multica-ax/internal/identity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,12 +44,17 @@ func TestTaskName(t *testing.T) {
 		got, err := TaskName("rt1", "issue", strings.Repeat("a", 80))
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(got), maxNameLength)
-		require.NoError(t, ValidateTaskName(got), "suffixed name must be a valid label")
+		require.NoError(t, ValidateName(got), "suffixed name must be a valid label")
 		require.Regexp(t, `^multica-rt1-issue-a+-[0-9a-f]{8}$`, got)
 
 		other, err := TaskName("rt1", "issue", strings.Repeat("a", 80)+"b")
 		require.NoError(t, err)
 		require.NotEqual(t, got, other)
+
+		// AX persists task names, so the shortened form must not drift.
+		got, err = TaskName("feb53fcb", "issue", "0b6f3c2e-8d4a-4f5e-9a1b-2c3d4e5f6a7b-follow-up-run")
+		require.NoError(t, err)
+		require.Equal(t, "multica-feb53fcb-issue-0b6f3c2e-8d4a-4f5e-9a1b-2c3d4e5-3b557ddb", got)
 	})
 }
 
@@ -56,11 +62,12 @@ func TestTaskName(t *testing.T) {
 // bridge's names are stable; a UUID issue ID still fits without hashing.
 func TestTaskNameRuntimeKey(t *testing.T) {
 	const issue = "0b6f3c2e-8d4a-4f5e-9a1b-2c3d4e5f6a7b"
-	a := RuntimeKey("ws-1", "Multica AX")
-	require.Equal(t, a, RuntimeKey("ws-1", "Multica AX"), "stable across restarts")
+	a := identity.RuntimeKey("ws-1", "Multica AX")
+	// Task names embed the key, so it must not drift across releases.
+	require.Equal(t, "feb53fcb", a)
 	for _, other := range []string{
-		RuntimeKey("ws-1", "Second"),
-		RuntimeKey("ws-2", "Multica AX"),
+		identity.RuntimeKey("ws-1", "Second"),
+		identity.RuntimeKey("ws-2", "Multica AX"),
 	} {
 		require.NotEqual(t, a, other)
 		x, err := TaskName(a, "issue", issue)
@@ -72,13 +79,13 @@ func TestTaskNameRuntimeKey(t *testing.T) {
 	name, err := TaskName(a, "issue", issue)
 	require.NoError(t, err)
 	require.Equal(t, "multica-"+a+"-issue-"+issue, name)
-	require.NoError(t, ValidateTaskName(name))
+	require.NoError(t, ValidateName(name))
 }
 
-func TestValidateTaskName(t *testing.T) {
+func TestValidateName(t *testing.T) {
 	valid := []string{"a", "multica-issue-42", "a-b-c", "xn--foo", strings.Repeat("a", 63)}
 	for _, name := range valid {
-		require.NoError(t, ValidateTaskName(name), name)
+		require.NoError(t, ValidateName(name), name)
 	}
 	invalid := []struct {
 		name  string
@@ -94,7 +101,7 @@ func TestValidateTaskName(t *testing.T) {
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Error(t, ValidateTaskName(tc.value))
+			require.Error(t, ValidateName(tc.value))
 		})
 	}
 }
