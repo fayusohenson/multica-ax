@@ -102,7 +102,7 @@ func TestRunMapsStreamJSON(t *testing.T) {
 	require.NoError(t, err)
 	mcpPath, settingsPath := h.configPaths(workdir)
 	require.Equal(t, []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
-		"--strict-mcp-config", "--mcp-config", mcpPath, "--settings", settingsPath, "--model", "claude-sonnet-4-5"},
+		"--strict-mcp-config", "--mcp-config", mcpPath, "--settings", settingsPath, "--disallowedTools", "AskUserQuestion", "--model", "claude-sonnet-4-5"},
 		strings.Fields(string(args)), "strict MCP config even without a run config, so a repository's .mcp.json never loads")
 	stdin, err := os.ReadFile(stdinFile)
 	require.NoError(t, err)
@@ -242,6 +242,33 @@ func TestRunErrors(t *testing.T) {
 	}
 }
 
+func TestRunPoisonedSessions(t *testing.T) {
+	tests := []struct{ name, output, want string }{
+		{"prompt too long", `{"type":"result","subtype":"success","is_error":false,"terminal_reason":"prompt_too_long","result":"","session_id":"s1"}`, "terminal_reason=prompt_too_long"},
+		{"refusal stop reason", `{"type":"result","subtype":"success","is_error":false,"stop_reason":"refusal","result":"no","session_id":"s1"}`, "stop_reason=refusal"},
+		{"refusal event", `{"type":"system","subtype":"model_refusal_no_fallback","session_id":"s1"}` + "\n" +
+			`{"type":"result","subtype":"success","is_error":true,"result":"","session_id":"s1"}`, "stop_reason=refusal"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, argsFile, _ := fakeClaude(t, tc.output+"\n", 0)
+			events, state, err := run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", Workdir: t.TempDir()})
+			require.NoError(t, err)
+			last := events[len(events)-1]
+			require.Equal(t, agentapi.EventError, last.Kind)
+			require.Contains(t, last.Text, tc.want)
+			require.Equal(t, poisonedState, state)
+
+			_, _, err = run(t, newHarness(t, bin), agentserver.Turn{Prompt: "x", State: state, Workdir: t.TempDir()})
+			require.NoError(t, err)
+			args, err := os.ReadFile(argsFile)
+			require.NoError(t, err)
+			require.NotContains(t, string(args), "--resume")
+			require.Contains(t, string(args), "--disallowedTools\nAskUserQuestion\n")
+		})
+	}
+}
+
 func TestRunAbortInterruptsCLI(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "claude")
@@ -291,6 +318,18 @@ func TestConfigureMCPServers(t *testing.T) {
 	require.NoError(t, configure(h, workdir, agentapi.RunConfig{}))
 	mcp, _ = written(t, h, workdir)
 	require.JSONEq(t, `{"mcpServers":{}}`, mcp)
+}
+
+func TestConfigureSSEServer(t *testing.T) {
+	h := newHarness(t, "")
+	workdir := t.TempDir()
+	require.NoError(t, configure(h, workdir, agentapi.RunConfig{
+		MCPServers: map[string]agentapi.MCPServer{
+			"events": {Type: agentapi.MCPRemote, URL: "https://mcp.example.com/sse", Transport: agentapi.MCPTransportSSE},
+		},
+	}))
+	mcp, _ := written(t, h, workdir)
+	require.JSONEq(t, `{"mcpServers":{"events":{"type":"sse","url":"https://mcp.example.com/sse"}}}`, mcp)
 }
 
 func TestConfigureErrors(t *testing.T) {

@@ -47,8 +47,9 @@ const (
 
 // MCP server types.
 const (
-	MCPLocal  = "local"
-	MCPRemote = "remote"
+	MCPLocal        = "local"
+	MCPRemote       = "remote"
+	MCPTransportSSE = "sse"
 )
 
 var (

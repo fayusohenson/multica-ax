@@ -141,11 +141,12 @@ const WebToolsOff = "off"
 
 // MCPServer is MCPRemote (URL, Headers) or MCPLocal (Command, Env).
 type MCPServer struct {
-	Type    string            `json:"type"`
-	URL     string            `json:"url,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Command []string          `json:"command,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
+	Type      string            `json:"type"`
+	Transport string            `json:"transport,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Command   []string          `json:"command,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
 }
 
 // Session describes a session.

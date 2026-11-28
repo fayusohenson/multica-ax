@@ -322,6 +322,15 @@ model_provider = "multica"
 [features]
 unbounded_connection_retries = false
 plugins = false
+multi_agent = false
+memories = false
+
+[agents]
+enabled = false
+
+[memories]
+generate_memories = false
+use_memories = false
 
 [analytics]
 enabled = false

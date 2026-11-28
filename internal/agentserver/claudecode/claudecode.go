@@ -52,6 +52,9 @@ func render(cfg agentapi.RunConfig) (mcp, settings []byte, err error) {
 		switch server.Type {
 		case agentapi.MCPRemote:
 			entry["type"], entry["url"] = "http", server.URL
+			if server.Transport == agentapi.MCPTransportSSE {
+				entry["type"] = "sse"
+			}
 			if len(server.Headers) > 0 {
 				entry["headers"] = server.Headers
 			}
@@ -188,17 +191,24 @@ func (h Harness) Run(ctx context.Context, t agentserver.Turn, emit func(agentapi
 		return t.State, err
 	}
 	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
-		"--strict-mcp-config", "--mcp-config", mcpPath, "--settings", settingsPath}
+		"--strict-mcp-config", "--mcp-config", mcpPath, "--settings", settingsPath,
+		"--disallowedTools", "AskUserQuestion"}
 	if e := t.Config.Endpoint; e != nil {
 		args = append(args, "--model", e.Model)
 	}
 	if t.Config.ThinkingLevel != "" {
 		args = append(args, "--effort", t.Config.ThinkingLevel)
 	}
-	return cli.RunResumable(ctx, t.State, emit, sessionGone, func(state string, emit func(agentapi.Event)) (string, error) {
+	state := t.State
+	if state == poisonedState {
+		state = ""
+	}
+	return cli.RunResumable(ctx, state, emit, sessionGone, func(state string, emit func(agentapi.Event)) (string, error) {
 		return runCLI(ctx, t, args, state, emit)
 	})
 }
+
+const poisonedState = "poisoned"
 
 // sessionGone matches what `claude --resume` prints for a session it lacks.
 func sessionGone(err error) bool {
@@ -223,6 +233,9 @@ func runCLI(ctx context.Context, t agentserver.Turn, args []string, state string
 		return p.state, ctx.Err()
 	case p.done:
 		// Claude exits non-zero after an error result it already reported.
+		if p.poisoned {
+			return poisonedState, nil
+		}
 		return p.state, nil
 	case err != nil:
 		return p.state, err
@@ -239,7 +252,9 @@ type parser struct {
 	model string
 	emit  func(agentapi.Event)
 	// done is set once the result line has produced the terminal event.
-	done bool
+	done     bool
+	poisoned bool
+	refused  bool
 }
 
 type streamLine struct {
@@ -251,6 +266,10 @@ type streamLine struct {
 	} `json:"message"`
 	IsError bool   `json:"is_error"`
 	Result  string `json:"result"`
+
+	TerminalReason  string `json:"terminal_reason"`
+	StopReason      string `json:"stop_reason"`
+	ParentToolUseID string `json:"parent_tool_use_id"`
 	// result only
 	Usage *struct {
 		InputTokens              int64 `json:"input_tokens"`
@@ -290,6 +309,10 @@ func (p *parser) line(line []byte) {
 		p.state = msg.SessionID
 	}
 	switch msg.Type {
+	case "system":
+		if msg.Subtype == "model_refusal_no_fallback" && msg.ParentToolUseID == "" {
+			p.refused = true
+		}
 	case "assistant":
 		for _, block := range msg.Message.Content {
 			switch block.Type {
@@ -320,6 +343,11 @@ func (p *parser) line(line []byte) {
 		}
 	case "result":
 		p.done = true
+		if reason := p.poisonReason(msg); reason != "" {
+			p.poisoned = true
+			p.emit(agentapi.Event{Kind: agentapi.EventError, Text: reason, Usage: p.usage(msg), Raw: raw})
+			return
+		}
 		if msg.IsError || msg.Subtype != "success" {
 			text := strings.TrimSpace(msg.Result)
 			if text == "" {
@@ -330,6 +358,22 @@ func (p *parser) line(line []byte) {
 		}
 		p.emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Text: strings.TrimSpace(msg.Result), Usage: p.usage(msg), Raw: raw})
 	}
+}
+
+func (p *parser) poisonReason(msg streamLine) string {
+	var reason string
+	switch {
+	case strings.TrimSpace(msg.TerminalReason) == "prompt_too_long":
+		reason = "claude ended the turn with terminal_reason=prompt_too_long: the session's context window is exhausted and compaction could not recover it"
+	case strings.TrimSpace(msg.StopReason) == "refusal" || (p.refused && msg.IsError):
+		reason = "claude ended the turn with stop_reason=refusal: the model declined this conversation, and resuming the session would send the refused message again"
+	default:
+		return ""
+	}
+	if detail := strings.TrimSpace(msg.Result); detail != "" {
+		reason += " (" + detail + ")"
+	}
+	return reason
 }
 
 // usage reads a result's per-model usage. modelUsage also covers subagent

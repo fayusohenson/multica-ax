@@ -85,17 +85,14 @@ func (o *Orchestrator) materializeSkills(ctx context.Context, task multicaclient
 	if err := sess.ClearSkills(ctx); err != nil {
 		return nil, fmt.Errorf("orchestrator: clear skills: %w", err)
 	}
-	for _, skill := range skills {
-		name, ok := sanitizeSkillName(skill.Name)
-		if !ok {
-			notices = append(notices, fmt.Sprintf("skill %q skipped: unusable name", skill.Name))
-			continue
-		}
+	slugs := resolveSkillSlugs(skills)
+	for i, skill := range skills {
+		name := slugs[i]
 		if len(skill.Content) > maxSkillBundleBytes {
 			notices = append(notices, fmt.Sprintf("skill %q skipped: bundle too large", skill.Name))
 			continue
 		}
-		if err := sess.WriteSkillFile(ctx, name, "SKILL.md", []byte(skill.Content)); err != nil {
+		if err := sess.WriteSkillFile(ctx, name, "SKILL.md", []byte(ensureSkillFrontmatter(skill.Content, name, skill.Description))); err != nil {
 			return nil, fmt.Errorf("orchestrator: write skill %q: %w", name, err)
 		}
 		for _, file := range skill.Files {
@@ -104,8 +101,11 @@ func (o *Orchestrator) materializeSkills(ctx context.Context, task multicaclient
 				notices = append(notices, fmt.Sprintf("skill %q file %q skipped: unsafe path", name, file.Path))
 				continue
 			}
+			if strings.EqualFold(filePath, "SKILL.md") {
+				continue
+			}
 			if file.SHA256 != "" {
-				if sum := sha256.Sum256([]byte(file.Content)); hex.EncodeToString(sum[:]) != strings.ToLower(file.SHA256) {
+				if sum := sha256.Sum256([]byte(file.Content)); hex.EncodeToString(sum[:]) != strings.TrimPrefix(strings.ToLower(file.SHA256), "sha256:") {
 					notices = append(notices, fmt.Sprintf("skill %q file %q skipped: digest mismatch", name, file.Path))
 					continue
 				}
@@ -127,15 +127,53 @@ func skillBundleTimeout(sizeBytes int64) time.Duration {
 
 var unsafePath = regexp.MustCompile(`[^a-zA-Z0-9._/-]`)
 
-// sanitizeSkillName reduces a free-form skill name to one safe path segment.
-// Spaces become dashes; anything else unsafe is rejected, not rewritten.
-func sanitizeSkillName(name string) (string, bool) {
-	name = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), " ", "-")
-	if name == "" || len(name) > 64 || unsafePath.MatchString(name) ||
-		strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") || strings.HasPrefix(name, ".") {
-		return "", false
+var nonAlphaNum = regexp.MustCompile(`[^a-z0-9]+`)
+
+const maxSkillSlugLen = 64
+
+var imageSkillNames = []string{"environment", "multica"}
+
+func sanitizeSkillName(name string) string {
+	s := nonAlphaNum.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
+	s = strings.Trim(s, "-")
+	if len(s) > maxSkillSlugLen {
+		s = strings.Trim(s[:maxSkillSlugLen], "-")
 	}
-	return name, true
+	if s == "" {
+		s = "skill"
+	}
+	return s
+}
+
+func skillSlugCandidate(base string, attempt int) string {
+	switch attempt {
+	case 0:
+		return base
+	case 1:
+		return base + "-multica"
+	}
+	return fmt.Sprintf("%s-multica-%d", base, attempt)
+}
+
+func resolveSkillSlugs(skills []multicaclient.Skill) []string {
+	taken := make(map[string]struct{}, len(skills)+len(imageSkillNames))
+	for _, n := range imageSkillNames {
+		taken[n] = struct{}{}
+	}
+	slugs := make([]string, len(skills))
+	for i, skill := range skills {
+		base := sanitizeSkillName(skill.Name)
+		slug := base
+		for attempt := 1; ; attempt++ {
+			if _, clash := taken[slug]; !clash {
+				break
+			}
+			slug = skillSlugCandidate(base, attempt)
+		}
+		taken[slug] = struct{}{}
+		slugs[i] = slug
+	}
+	return slugs
 }
 
 // sanitizeSkillFilePath validates a bundle file path as a clean relative path

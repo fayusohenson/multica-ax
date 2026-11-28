@@ -2,7 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -85,6 +89,28 @@ func TestMaterializeAgentConfig_WritesSkillsAndMCP(t *testing.T) {
 	require.Contains(t, string(skill), "name: review")
 	_, ok = h.prov.sess.skillFile("review/scripts/run.sh")
 	require.True(t, ok)
+}
+
+func TestMaterializeAgentConfig_VerifiesFileDigests(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecAX())
+	task := materializeTask()
+	sum := sha256.Sum256([]byte("echo"))
+	task.AgentSkills = []multicaclient.Skill{{
+		ID: "s1", Source: "workspace", Name: "review", Content: "Body",
+		Files: []multicaclient.SkillFile{
+			{Path: "good.sh", Content: "echo", SHA256: "sha256:" + hex.EncodeToString(sum[:])},
+			{Path: "bad.sh", Content: "echo", SHA256: "sha256:" + strings.Repeat("0", 64)},
+		},
+	}}
+
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
+	require.NoError(t, err)
+	require.Equal(t, []string{`skill "review" file "bad.sh" skipped: digest mismatch`}, notices)
+	_, ok := h.prov.sess.skillFile("review/good.sh")
+	require.True(t, ok)
+	_, ok = h.prov.sess.skillFile("review/bad.sh")
+	require.False(t, ok)
 }
 
 // Hash-only skill refs are downloaded before materialization; a resolve
@@ -290,10 +316,6 @@ func TestSanitizeSkillNames(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"skill name", sanitizeSkillName, "Code Review", "code-review"},
-		{"skill name escape", sanitizeSkillName, "../escape", ""},
-		{"skill name hidden", sanitizeSkillName, ".hidden", ""},
-		{"skill name slash", sanitizeSkillName, "has space and/slash", ""},
 		{"file path", sanitizeSkillFilePath, "sub/dir/file.txt", "sub/dir/file.txt"},
 		{"file path escape", sanitizeSkillFilePath, "../escape", ""},
 		{"file path absolute", sanitizeSkillFilePath, "/absolute", ""},
@@ -396,4 +418,56 @@ func TestMaterializeAgentConfig_AgentCredentialOnMCPAuthHost(t *testing.T) {
 	for _, name := range []string{"tools", "agent"} {
 		require.Equal(t, map[string]string{"X-Agent-Key": "placeholder-injected-at-egress"}, run.MCPServers[name].Headers, name)
 	}
+}
+
+func TestSanitizeSkillName(t *testing.T) {
+	require.Equal(t, "code-review", sanitizeSkillName("Code Review"))
+	require.Equal(t, "escape", sanitizeSkillName("../escape"))
+	require.Equal(t, "hidden", sanitizeSkillName(".hidden"))
+	require.Equal(t, "has-space-and-slash", sanitizeSkillName("has space and/slash"))
+	require.Equal(t, "skill", sanitizeSkillName("///"))
+	long := sanitizeSkillName(strings.Repeat("ab ", 50))
+	require.LessOrEqual(t, len(long), maxSkillSlugLen)
+	require.False(t, strings.HasSuffix(long, "-"))
+}
+
+func TestResolveSkillSlugs(t *testing.T) {
+	got := resolveSkillSlugs([]multicaclient.Skill{
+		{Name: "A B"}, {Name: "a-b"}, {Name: "a_b"}, {Name: "Environment"}, {Name: "multica"},
+	})
+	require.Equal(t, []string{"a-b", "a-b-multica", "a-b-multica-2", "environment-multica", "multica-multica"}, got)
+}
+
+func TestImageSkillNamesMatchImage(t *testing.T) {
+	entries, err := os.ReadDir("../../images/base/skills")
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	require.ElementsMatch(t, imageSkillNames, names)
+}
+
+func TestMaterializeSkills_SuffixesCollisionsAndSkipsReservedFile(t *testing.T) {
+	h := newHarness(t, withMCPProfile())
+	orch := h.orchestrator(newRecAX())
+	task := materializeTask()
+	task.AgentSkills = []multicaclient.Skill{
+		{ID: "s1", Name: "Environment", Content: "one", Files: []multicaclient.SkillFile{
+			{Path: "./skill.md", Content: "overwrite"}, {Path: "SKILL.md", Content: "overwrite"}, {Path: "a.txt", Content: "a"},
+		}},
+		{ID: "s2", Name: "environment!", Content: "two"},
+	}
+	notices, err := orch.materializeAgentConfig(context.Background(), task, h.prov.sess, specFor(t, mcpProfile(), nil))
+	require.NoError(t, err)
+	require.Empty(t, notices)
+	body, ok := h.prov.sess.skillFile("environment-multica/SKILL.md")
+	require.True(t, ok)
+	require.Contains(t, string(body), "name: environment-multica")
+	require.Contains(t, string(body), "one")
+	_, ok = h.prov.sess.skillFile("environment-multica/a.txt")
+	require.True(t, ok)
+	body, ok = h.prov.sess.skillFile("environment-multica-2/SKILL.md")
+	require.True(t, ok)
+	require.Contains(t, string(body), "two")
 }

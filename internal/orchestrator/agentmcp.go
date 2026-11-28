@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/config"
@@ -66,9 +67,14 @@ func agentMCPServers(raw json.RawMessage, p config.Profile, owners map[string]ga
 		var entry struct {
 			agentapi.MCPServer
 			Environment map[string]string `json:"environment"`
+			Enabled     *bool             `json:"enabled"`
 		}
 		if err := json.Unmarshal(payload.MCP[name], &entry); err != nil {
 			drop(name, "malformed entry (%v)", err)
+			continue
+		}
+		if entry.Enabled != nil && !*entry.Enabled {
+			drop(name, "disabled")
 			continue
 		}
 		entry.Env = entry.Environment
@@ -79,6 +85,10 @@ func agentMCPServers(raw json.RawMessage, p config.Profile, owners map[string]ga
 		rawServer := payload.MCPServers[name]
 		if _, ok := rawServer["enabled"]; ok && len(rawServer) == 1 {
 			drop(name, "enable/disable overrides are not supported")
+			continue
+		}
+		if enabled, ok := rawServer["enabled"].(bool); ok && !enabled {
+			drop(name, "disabled")
 			continue
 		}
 		entry, err := translateClaudeMCPServer(rawServer)
@@ -121,6 +131,9 @@ func translateClaudeMCPServer(raw map[string]any) (agentapi.MCPServer, error) {
 		}
 		entry.Type = agentapi.MCPRemote
 		entry.URL = text
+		if kind, _ := raw["type"].(string); strings.EqualFold(kind, agentapi.MCPTransportSSE) {
+			entry.Transport = agentapi.MCPTransportSSE
+		}
 		if headers, ok := raw["headers"].(map[string]any); ok {
 			entry.Headers = stringMap(headers)
 		}
@@ -142,6 +155,19 @@ func translateClaudeMCPServer(raw map[string]any) (agentapi.MCPServer, error) {
 		}
 		if len(entry.Command) == 0 {
 			return entry, errors.New("local server missing command")
+		}
+		if rawArgs, present := raw["args"]; present {
+			args, ok := rawArgs.([]any)
+			if !ok {
+				return entry, errors.New("args is not an array")
+			}
+			for _, arg := range args {
+				text, ok := arg.(string)
+				if !ok {
+					return entry, errors.New("args contains a non-string element")
+				}
+				entry.Command = append(entry.Command, text)
+			}
 		}
 		if env, ok := raw["env"].(map[string]any); ok {
 			entry.Env = stringMap(env)

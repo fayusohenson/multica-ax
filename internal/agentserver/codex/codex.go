@@ -119,7 +119,9 @@ func configTOML(baseURL string, cfg agentapi.RunConfig) (string, error) {
 	if cfg.ServiceTier != "" {
 		fmt.Fprintf(&b, "service_tier = %s\n", tomlString(cfg.ServiceTier))
 	}
-	b.WriteString("\n[features]\nunbounded_connection_retries = false\nplugins = false\n")
+	b.WriteString("\n[features]\nunbounded_connection_retries = false\nplugins = false\nmulti_agent = false\nmemories = false\n")
+	b.WriteString("\n[agents]\nenabled = false\n")
+	b.WriteString("\n[memories]\ngenerate_memories = false\nuse_memories = false\n")
 	b.WriteString("\n[analytics]\nenabled = false\n")
 	b.WriteString("\n[tools.experimental_request_user_input]\nenabled = false\n")
 	fmt.Fprintf(&b, `
