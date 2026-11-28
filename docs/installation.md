@@ -21,6 +21,10 @@ The cluster prerequisites the bridge and the operator need before the [quick sta
   Re-running `ate-setup` replaces the list, so keep ax-server's ID: without it no task
   starts. Operator-managed workers report their ID in `status.workerSPIFFEID`
   ([operator](operator.md#worker-placement)).
+- With an agentgateway egress gateway, set `cacheTtl: 0s` on its `k8s.io` credential
+  provider. A task reuses one credential URI for its Multica task token, and the default
+  5-minute cache keeps serving the previous run's revoked token, so the next message's
+  Multica calls fail with 401 until it expires.
 
 ## AX
 
