@@ -14,7 +14,7 @@ func task(metaName, atespace string, mutate ...func(*v1alpha1.Task)) *v1alpha1.T
 		Metadata: &v1alpha1.ObjectMeta{Name: metaName, Atespace: atespace},
 		Spec: &v1alpha1.TaskSpec{
 			Commands: []string{"/usr/local/bin/multica-agent-server"},
-			Env:      []*v1alpha1.EnvVar{{Name: "MULTICA_AGENT_SERVER_PASSWORD", Value: "hunter2"}},
+			Env:      []*v1alpha1.EnvVar{{Name: "MULTICA_AGENT_SERVER_TOKEN", Value: "hunter2"}},
 		},
 	}
 	if len(mutate) > 0 {

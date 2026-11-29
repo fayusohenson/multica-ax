@@ -133,7 +133,7 @@ func TestWorkspaceRequest(t *testing.T) {
 	t.Setenv("GIT_CONFIG_VALUE_0", "https://git.example/")
 
 	workdir := t.TempDir()
-	srv, err := New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: workdir, Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: workdir, Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
@@ -186,7 +186,7 @@ func TestAbortCancelsWorkspace(t *testing.T) {
 	bin := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o700))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	srv, err := New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: t.TempDir(), Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: t.TempDir(), Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
@@ -214,7 +214,7 @@ func TestSessionSkills(t *testing.T) {
 		emit(agentapi.Event{Kind: agentapi.EventTurnEnd, Raw: []byte(`{"big":true}`)})
 		return "", nil
 	})
-	srv, err := New(h, Config{Root: root, Workdir: "/w", ImageSkills: "/opt/skills", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(h, Config{Root: root, Workdir: "/w", ImageSkills: "/opt/skills", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })

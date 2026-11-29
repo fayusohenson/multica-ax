@@ -252,7 +252,7 @@ func probeEventReplay(t *testing.T, rf *runFixture) {
 	if sessionID == "" {
 		t.Fatal("no provider session ID journaled")
 	}
-	prov := orchestrator.AgentClient(agentclient.New(rf.cluster.actorClient(t, rf.taskName, fixturePassword)))
+	prov := orchestrator.AgentClient(agentclient.New(rf.cluster.actorClient(t, rf.taskName, rf.cluster.taskToken(rf.taskName))))
 	sess, err := prov.Attach(ctx, sessionID)
 	if err != nil {
 		t.Fatalf("attach for the replay probe: %v", err)

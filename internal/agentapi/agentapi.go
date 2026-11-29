@@ -26,7 +26,7 @@
 // Event IDs are decimal sequence numbers, strictly increasing per session and
 // durable across server restarts, so a client resumes with after=<last ID>.
 // An event is published only once persisted; one that cannot be fails its turn.
-// Only the password of the Basic credentials is checked.
+// Only the password of the Basic credentials, the task token, is checked.
 package agentapi
 
 import (

@@ -39,7 +39,7 @@ type Config struct {
 	// ImageSkills is the image's skill directory, listed after a session's
 	// own skills so those win a name collision.
 	ImageSkills string
-	Password    string
+	Token       string
 }
 
 // Server serves the agentapi protocol.
@@ -56,8 +56,8 @@ type Server struct {
 
 // New loads the sessions persisted under cfg.Root.
 func New(harness Harness, cfg Config, logger *slog.Logger) (*Server, error) {
-	if cfg.Password == "" {
-		return nil, errors.New("agentserver: a password is required")
+	if cfg.Token == "" {
+		return nil, errors.New("agentserver: a token is required")
 	}
 	if !filepath.IsAbs(cfg.Workdir) {
 		return nil, errors.New("agentserver: the workdir must be an absolute path")
@@ -114,7 +114,7 @@ func (s *Server) Shutdown() {
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		_, password, ok := r.BasicAuth()
-		if !ok || subtle.ConstantTimeCompare([]byte(password), []byte(s.cfg.Password)) != 1 {
+		if !ok || subtle.ConstantTimeCompare([]byte(password), []byte(s.cfg.Token)) != 1 {
 			w.Header().Set("WWW-Authenticate", `Basic realm="agent-server"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return

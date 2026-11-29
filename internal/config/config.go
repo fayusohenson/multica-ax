@@ -198,11 +198,11 @@ type Config struct {
 	// BridgeNamespace is set, by the operator, only when the credential
 	// namespace is shared: every credential Secret must then opt in to it.
 	BridgeNamespace string `json:"-"`
-	// AgentServerPassword is kept so a reload can detect rotation.
-	AgentServerPassword string                   `json:"-"`
-	Endpoints           map[string]ModelEndpoint `json:"model_endpoints"`
-	Profiles            map[string]Profile       `json:"provider_profiles"` // required
-	Bindings            map[string]Binding       `json:"agent_bindings"`
+	// AgentServerKey derives each task's token and is kept so a reload can detect rotation.
+	AgentServerKey string                   `json:"-"`
+	Endpoints      map[string]ModelEndpoint `json:"model_endpoints"`
+	Profiles       map[string]Profile       `json:"provider_profiles"` // required
+	Bindings       map[string]Binding       `json:"agent_bindings"`
 }
 
 // Environment variables for the scalar settings.
@@ -233,8 +233,11 @@ const (
 	EnvJournalBackend       = "JOURNAL_BACKEND"
 	EnvJournalPath          = "JOURNAL_PATH"
 	EnvJournalPostgresURL   = "JOURNAL_POSTGRES_URL"
-	EnvAgentServerPassword  = agentapi.PasswordEnv
+	EnvAgentServerKey       = "MULTICA_AGENT_SERVER_KEY"
 )
+
+// MinAgentServerKeyLen is the shortest agent server key, in bytes.
+const MinAgentServerKeyLen = 32
 
 // field is one scalar setting. path is "" when it is environment-only;
 // envOnly keeps a secret out of the file even though it has a path.
@@ -276,7 +279,7 @@ var fields = []field{
 	{path: "journal.backend", env: EnvJournalBackend, def: "sqlite", ptr: func(c *Config) any { return &c.Journal.Backend }},
 	{path: "journal.path", env: EnvJournalPath, def: DefaultJournalPath, ptr: func(c *Config) any { return &c.Journal.Path }},
 	{path: "journal.postgres_url", env: EnvJournalPostgresURL, envOnly: true, ptr: func(c *Config) any { return &c.Journal.PostgresURL }},
-	{env: EnvAgentServerPassword, ptr: func(c *Config) any { return &c.AgentServerPassword }},
+	{env: EnvAgentServerKey, ptr: func(c *Config) any { return &c.AgentServerKey }},
 }
 
 type fileConfig struct {
@@ -346,6 +349,7 @@ func Load(env []string, jsonConfig []byte) (Config, error) {
 		}
 	}
 	cfg.BridgeNamespace = strings.TrimSpace(cfg.BridgeNamespace)
+	cfg.AgentServerKey = strings.TrimSpace(cfg.AgentServerKey)
 	for name, e := range cfg.Endpoints {
 		cfg.Endpoints[name] = e.normalized()
 	}
@@ -802,8 +806,11 @@ func (c *Config) validate() error {
 	if c.Multica.Token == "" {
 		return errors.New("missing required field MULTICA_TOKEN")
 	}
-	if c.AgentServerPassword == "" {
-		return errors.New("missing required field MULTICA_AGENT_SERVER_PASSWORD: the agent server would run without authentication")
+	if len(c.AgentServerKey) < MinAgentServerKeyLen {
+		return fmt.Errorf("MULTICA_AGENT_SERVER_KEY is required and must be at least %d bytes: generate one with `openssl rand -hex 32`", MinAgentServerKeyLen)
+	}
+	if c.AgentServerKey == strings.TrimSpace(c.Multica.Token) {
+		return errors.New("MULTICA_AGENT_SERVER_KEY must differ from MULTICA_TOKEN")
 	}
 	if c.Multica.MaxConcurrency <= 0 {
 		return fmt.Errorf("multica.max_concurrency (MAX_CONCURRENCY) must be positive, got %d", c.Multica.MaxConcurrency)

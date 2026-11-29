@@ -1,6 +1,9 @@
 package agentapi
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"maps"
 	"regexp"
 	"slices"
@@ -21,8 +24,8 @@ const (
 	// "host<TAB>header" line each. The gateway only replaces a header the
 	// request carries, so the entrypoint gives git a placeholder of each.
 	GitAuthEnv = "MULTICA_GIT_AUTH"
-	// PasswordEnv holds the Basic-auth password.
-	PasswordEnv = "MULTICA_AGENT_SERVER_PASSWORD"
+	// TokenEnv holds the task's Basic-auth token (see TaskToken).
+	TokenEnv = "MULTICA_AGENT_SERVER_TOKEN"
 )
 
 // Task image layout.
@@ -171,4 +174,12 @@ func (c Capabilities) Requirement() string {
 		s += " authenticated by " + strings.Join(headers, " or ")
 	}
 	return s
+}
+
+// TaskToken derives a task's agent server token from the bridge's key, so a
+// task's env grants access to that task alone.
+func TaskToken(key, atespace, task string) string {
+	m := hmac.New(sha256.New, []byte(key))
+	m.Write([]byte(atespace + "/" + task))
+	return hex.EncodeToString(m.Sum(nil))
 }

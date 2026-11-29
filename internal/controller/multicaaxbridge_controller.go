@@ -1,10 +1,10 @@
 package controller
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -486,8 +486,8 @@ type resolvedSecrets struct {
 	Values map[string][]byte
 }
 
-// resolveSecrets rejects an agent server password that resolves to the
-// Multica token: the password is copied into every task's environment.
+// resolveSecrets rejects an agent server key that resolves to the Multica
+// token or is too short to derive tokens from.
 func (r *MulticaAXBridgeReconciler) resolveSecrets(ctx context.Context, class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multicavaxv1alpha1.MulticaAXBridge, conn *connection) (*resolvedSecrets, error) {
 	h := sha256.New()
 	get := func(field, name, key string) (*corev1.Secret, []byte, error) {
@@ -523,9 +523,13 @@ func (r *MulticaAXBridgeReconciler) resolveSecrets(ctx context.Context, class *m
 			}
 		}
 	}
-	if subtle.ConstantTimeCompare(values[tokenEnvName], values[serverPasswordEnvName]) == 1 {
+	if bytes.Equal(bytes.TrimSpace(values[tokenEnvName]), bytes.TrimSpace(values[serverKeyEnvName])) {
 		return nil, conditionErrorf(multicavaxv1alpha1.ReasonInvalidSpec,
-			"spec.agentServerPasswordSecretRef resolves to the same value as %s; the agent server password is exposed to the sandbox and must be a separate secret", conn.TokenField)
+			"spec.agentServerKeySecretRef resolves to the same value as %s; the agent server key must be a separate secret", conn.TokenField)
+	}
+	if len(bytes.TrimSpace(values[serverKeyEnvName])) < config.MinAgentServerKeyLen {
+		return nil, conditionErrorf(multicavaxv1alpha1.ReasonInvalidSpec,
+			"spec.agentServerKeySecretRef must resolve to at least %d bytes; generate one with `openssl rand -hex 32`", config.MinAgentServerKeyLen)
 	}
 	return &resolvedSecrets{Digest: hex.EncodeToString(h.Sum(nil)), Token: values[tokenEnvName], WorkspaceID: workspaceID, Values: values}, nil
 }

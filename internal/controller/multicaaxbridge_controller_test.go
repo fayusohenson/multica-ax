@@ -71,7 +71,7 @@ func testBridge(mutate ...func(*multicavaxv1alpha1.MulticaAXBridge)) *multicavax
 				WorkspaceID:    "ws-demo-1",
 				TokenSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "workspace-token"},
 			},
-			AgentServerPasswordSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "workspace-server-password"},
+			AgentServerKeySecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "workspace-server-key"},
 		},
 		// What resolveSecrets records, for tests that render directly.
 		Status: multicavaxv1alpha1.MulticaAXBridgeStatus{WorkspaceID: "ws-demo-1"},
@@ -125,7 +125,10 @@ func testSecret(name string, data map[string]string) *corev1.Secret {
 func testSecrets() []client.Object {
 	return []client.Object{
 		testSecret("workspace-token", map[string]string{"token": "pat-123"}),
-		testSecret("workspace-server-password", map[string]string{"password": "server-pw"}),
+		testSecret("workspace-server-key", map[string]string{"key": testServerKey}),
+		testSecret("short-server-key", map[string]string{"key": testServerKey[:31]}),
+		testSecret("padded-short-server-key", map[string]string{"key": "  " + testServerKey[:31] + "\n\n\n\n"}),
+		testSecret("padded-token-key", map[string]string{"key": "pat-123\n"}),
 	}
 }
 
@@ -307,8 +310,8 @@ func TestReconcileCreatesWorker(t *testing.T) {
 	require.Equal(t, "ws-demo-1", env["MULTICA_WORKSPACE_ID"].Value)
 	require.Equal(t, testNamespace, env["CREDENTIAL_NAMESPACE"].Value)
 	for name, want := range map[string]string{
-		tokenEnvName:          "workspace-token/token",
-		serverPasswordEnvName: "workspace-server-password/password",
+		tokenEnvName:     "workspace-token/token",
+		serverKeyEnvName: "workspace-server-key/key",
 	} {
 		e := env[name]
 		require.Empty(t, e.Value, "%s must not be rendered as a literal", name)
@@ -320,7 +323,7 @@ func TestReconcileCreatesWorker(t *testing.T) {
 	requireOwner(t, br, secret.OwnerReferences)
 	require.NotEmpty(t, secret.Data[workerpod.ConfigFile])
 	require.NotContains(t, string(secret.Data[workerpod.ConfigFile]), "pat-123")
-	require.NotContains(t, string(secret.Data[workerpod.ConfigFile]), "server-pw")
+	require.NotContains(t, string(secret.Data[workerpod.ConfigFile]), testServerKey)
 
 	got := currentBridge(t, c, br)
 	require.Equal(t, br.Generation, got.Status.ObservedGeneration)
@@ -505,32 +508,56 @@ func TestInputErrorsLeaveWorkerUntouched(t *testing.T) {
 		msg    string
 	}{
 		{
-			name: "missing password ref (object created before the field was required)",
+			name: "missing key ref (object created before the field was required)",
 			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
-				br.Spec.AgentServerPasswordSecretRef = multicavaxv1alpha1.SecretKeySelector{}
+				br.Spec.AgentServerKeySecretRef = multicavaxv1alpha1.SecretKeySelector{}
 			},
 			reason: multicavaxv1alpha1.ReasonInvalidSpec,
-			msg:    "spec.agentServerPasswordSecretRef.name is required",
+			msg:    "spec.agentServerKeySecretRef.name is required",
 		},
 		{
 			name:   "missing Secret",
-			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.AgentServerPasswordSecretRef.Name = "absent" },
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.AgentServerKeySecretRef.Name = "absent" },
 			reason: multicavaxv1alpha1.ReasonSecretUnavailable,
 			msg:    `Secret "absent" not found`,
 		},
 		{
 			name:   "missing key",
-			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.AgentServerPasswordSecretRef.Key = "absent" },
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) { br.Spec.AgentServerKeySecretRef.Key = "absent" },
 			reason: multicavaxv1alpha1.ReasonSecretUnavailable,
 			msg:    `has no key "absent"`,
 		},
 		{
-			name: "password resolves to the Multica token",
+			name: "key resolves to the Multica token",
 			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
-				br.Spec.AgentServerPasswordSecretRef = multicavaxv1alpha1.SecretKeySelector{Name: "workspace-token", Key: "token"}
+				br.Spec.AgentServerKeySecretRef = multicavaxv1alpha1.SecretKeySelector{Name: "workspace-token", Key: "token"}
 			},
 			reason: multicavaxv1alpha1.ReasonInvalidSpec,
 			msg:    "same value as spec.standalone.tokenSecretRef",
+		},
+		{
+			name: "key resolves to the Multica token with whitespace",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
+				br.Spec.AgentServerKeySecretRef = multicavaxv1alpha1.SecretKeySelector{Name: "padded-token-key", Key: "key"}
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "same value as spec.standalone.tokenSecretRef",
+		},
+		{
+			name: "short key",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
+				br.Spec.AgentServerKeySecretRef = multicavaxv1alpha1.SecretKeySelector{Name: "short-server-key", Key: "key"}
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "at least 32 bytes",
+		},
+		{
+			name: "key padded with whitespace past the minimum",
+			mutate: func(br *multicavaxv1alpha1.MulticaAXBridge) {
+				br.Spec.AgentServerKeySecretRef = multicavaxv1alpha1.SecretKeySelector{Name: "padded-short-server-key", Key: "key"}
+			},
+			reason: multicavaxv1alpha1.ReasonInvalidSpec,
+			msg:    "at least 32 bytes",
 		},
 		{
 			name: "plaintext server URL",
@@ -666,11 +693,11 @@ func TestInputChangesRollWorker(t *testing.T) {
 		"credentials": func() {
 			updateObject(t, c, creds, func() { creds.Spec.Credentials[0].Host = "second.internal.example" })
 		},
-		"password": func() {
-			require.NoError(t, c.Update(ctx, testSecret("workspace-server-password", map[string]string{"password": "rotated"})))
+		"server key": func() {
+			require.NoError(t, c.Update(ctx, testSecret("workspace-server-key", map[string]string{"key": testServerKey + "-rotated"})))
 		},
 	}
-	for _, input := range []string{"spec", "class", "profile", "endpoint", "credentials", "password"} {
+	for _, input := range []string{"spec", "class", "profile", "endpoint", "credentials", "server key"} {
 		before := workerHash(t, c, br)
 		changes[input]()
 		reconcileOK(t, r, br)
@@ -1097,3 +1124,5 @@ func TestLastLineRendersSlogJSON(t *testing.T) {
 	require.Equal(t, "starting", lastLine(`{"time":"t","level":"INFO","msg":"starting"}`, 300))
 	require.Equal(t, "plain text", lastLine("plain text", 300))
 }
+
+const testServerKey = "server-key-0123456789abcdef-0123456789"

@@ -23,7 +23,7 @@ import (
 // and opens a session there through the bridge's client.
 func start(t *testing.T, h Harness, workdir string) *agentclient.Session {
 	t.Helper()
-	srv, err := agentserver.New(h, agentserver.Config{Root: filepath.Join(h.StateDir, "sessions"), Workdir: workdir, ImageSkills: "/opt/multica/skills", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := agentserver.New(h, agentserver.Config{Root: filepath.Join(h.StateDir, "sessions"), Workdir: workdir, ImageSkills: "/opt/multica/skills", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("multica", "secret") })

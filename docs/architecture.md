@@ -202,7 +202,8 @@ task.
 change reaches an entity only through a new task. The journal fingerprints
 the profile's name, harness and settings (except `web_tools` and default
 models, applied per run), the claim's repositories (URL and ref), the image,
-resources, env and derived rules. A mismatch deletes the task and creates a
+resources, env (except the agent server token, which is checked against the
+live task) and derived rules. A mismatch deletes the task and creates a
 new one.
 
 **Crashes mean delete and recreate.** A crashed sandbox's task is `FAILED`
@@ -303,15 +304,15 @@ dependency. See [Operator](operator.md).
   package registries and code hosts; that list is the exfiltration surface,
   and `locked` removes it.
 - **Agent server auth.** Every agent server requires Basic auth with
-  `MULTICA_AGENT_SERVER_PASSWORD`; the bridge refuses to start without it.
-  The password is visible inside tasks; see
+  a per-task token derived from `MULTICA_AGENT_SERVER_KEY`, which never
+  enters a task; see
   [Configuration](configuration.md#environment-and-config-file).
 - **Router allowlist.** Any allowlisted identity may reach any actor on any
   port, and the runner takes the first task pushed to it without checking
   the sender. Another bridge could push its own task to a new actor before
   ax-server does and run it under that task's egress rules (ax-server then
   fails the task), or CONNECT to another task's agent server, guarded only
-  by `MULTICA_AGENT_SERVER_PASSWORD`. Treat bridges sharing a router as one
+  by that task's token. Treat bridges sharing a router as one
   trust domain and allowlist only them, ax-server and `atenet-client`.
 - **Debug shells.** Off by default; see
   [Debug shell](configuration.md#debug-shell-debug).

@@ -14,8 +14,8 @@ spec:
     # workspaceID the token Secret's workspaceID key is used.
     tokenSecretRef:
       name: workspace-token
-  agentServerPasswordSecretRef:
-    name: workspace-server-password
+  agentServerKeySecretRef:
+    name: workspace-server-key
   # Publishes each runtime's ID under "<profile>.<harness>", e.g.
   # anthropic-main.claude-code.
   runtimeIDsConfigMap:

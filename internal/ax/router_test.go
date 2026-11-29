@@ -30,14 +30,14 @@ import (
 const (
 	testAtespace = "atespace-1"
 	testActor    = "task-1"
-	testPassword = "sekrit"
+	testToken    = "sekrit"
 
 	// testRouterAddr is the endpoint the client believes it dials; the
 	// in-memory listener ignores it, but its host selects the TLS server name.
 	testRouterAddr = "127.0.0.1:8444"
 )
 
-var testBasicAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(basicAuthUser+":"+testPassword))
+var testBasicAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(basicAuthUser+":"+testToken))
 
 // testCA is a throwaway CA that issues one server and one client certificate.
 type testCA struct {
@@ -347,7 +347,7 @@ func testRouterConfig() RouterConfig {
 		ConnectEndpoint: testRouterAddr,
 		Atespace:        testAtespace,
 		Actor:           testActor,
-		Password:        testPassword,
+		Token:           testToken,
 	}
 }
 
@@ -473,7 +473,7 @@ func TestActorHTTPClientTunnel(t *testing.T) {
 	require.JSONEq(t, `{"data":{"id":"t1"}}`, body)
 
 	cfg := trustedConfig(t, router)
-	cfg.Password = "wrong"
+	cfg.Token = "wrong"
 	status, _ = getBody(t, newTestClient(t, cfg, router.ln), "/api/session/t1")
 	require.Equal(t, http.StatusUnauthorized, status)
 

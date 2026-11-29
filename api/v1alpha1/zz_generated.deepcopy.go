@@ -593,7 +593,7 @@ func (in *MulticaAXBridgeSpec) DeepCopyInto(out *MulticaAXBridgeSpec) {
 		*out = new(ManagedConnection)
 		**out = **in
 	}
-	out.AgentServerPasswordSecretRef = in.AgentServerPasswordSecretRef
+	out.AgentServerKeySecretRef = in.AgentServerKeySecretRef
 	if in.RuntimeIDsConfigMap != nil {
 		in, out := &in.RuntimeIDsConfigMap, &out.RuntimeIDsConfigMap
 		*out = new(RuntimeIDsConfigMap)

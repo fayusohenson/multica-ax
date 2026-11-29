@@ -1386,6 +1386,7 @@ func testConfig() config.Config {
 	cfg.AX.TaskImage = "repo@sha256:" + strings.Repeat("0", 64)
 	cfg.AX.ServerEndpoint = "ax:8080"
 	cfg.AX.Atespace = "ate-ax"
+	cfg.AgentServerKey = strings.Repeat("k", 32)
 	return cfg
 }
 
@@ -1439,7 +1440,7 @@ func newRecAX() *recAX {
 }
 
 // seedTask creates a suspended task in the fake, bypassing any recAX so the
-// call log stays clean.
+// call log stays clean. It carries the token the bridge would derive.
 func seedTask(t *testing.T, sub ax.Client, cfg config.Config, name string) *v1.Task {
 	t.Helper()
 	if rec, ok := sub.(*recAX); ok {
@@ -1447,6 +1448,7 @@ func seedTask(t *testing.T, sub ax.Client, cfg config.Config, name string) *v1.T
 	}
 	created, err := sub.CreateTask(context.Background(), &v1.Task{
 		Metadata: &v1.ObjectMeta{Atespace: cfg.AX.Atespace, Name: name},
+		Spec:     &v1.TaskSpec{Env: []*v1.EnvVar{{Name: agentapi.TokenEnv, Value: agentapi.TaskToken(cfg.AgentServerKey, cfg.AX.Atespace, name)}}},
 	})
 	require.NoError(t, err)
 	return created
@@ -1691,6 +1693,43 @@ func TestEnsureTask_ResumeOnFingerprintMatch(t *testing.T) {
 	require.NotContains(t, sub.callSnapshot(), "CreateTask")
 	require.Equal(t, v1.TaskState_TASK_STATE_WORKING, taskState(t, sub, h.cfg, taskName(task)))
 	require.Zero(t, h.prov.sess.promptCount(), "resumed tasks are not bootstrapped")
+}
+
+// A task whose token is stale or absent (rotated key, or created before
+// tokens existed) is replaced whatever its state.
+func TestEnsureTask_StaleTokenReplacesTask(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name  string
+		setup func(t *testing.T, fake *axtest.FakeClient, h *harness, name string)
+	}{
+		{"suspended, rotated key", func(_ *testing.T, _ *axtest.FakeClient, h *harness, _ string) {
+			h.cfg.AgentServerKey = strings.Repeat("r", 32)
+		}},
+		{"working, rotated key", func(t *testing.T, fake *axtest.FakeClient, h *harness, name string) {
+			require.NoError(t, fake.SetTaskState(ctx, h.cfg.AX.Atespace, name, v1.TaskState_TASK_STATE_WORKING))
+			h.cfg.AgentServerKey = strings.Repeat("r", 32)
+		}},
+		{"no token env", func(t *testing.T, fake *axtest.FakeClient, h *harness, name string) {
+			require.NoError(t, fake.DeleteTask(ctx, h.cfg.AX.Atespace, name))
+			_, err := fake.CreateTask(ctx, &v1.Task{Metadata: &v1.ObjectMeta{Atespace: h.cfg.AX.Atespace, Name: name}})
+			require.NoError(t, err)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, testConfig())
+			sub := newRecAX()
+			orch := h.orchestrator(sub)
+			task, r := existingTask(t, h, sub, orch, true, "sess-existing")
+			tc.setup(t, sub.Client.(*axtest.FakeClient), h, taskName(task))
+
+			_, fresh, err := h.orchestrator(sub).ensureForTest(ctx, t, &r, task)
+			require.NoError(t, err)
+			require.True(t, fresh)
+			require.Equal(t, recreateCalls, sub.callSnapshot())
+		})
+	}
 }
 
 func TestEnsureTask_FingerprintMismatch(t *testing.T) {

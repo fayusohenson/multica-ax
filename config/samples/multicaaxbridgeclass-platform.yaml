@@ -4,7 +4,7 @@
 # egress credential Secrets live in a separate platform credential namespace,
 # which the credential provider's policy grants: it must differ from the
 # worker namespace, where the operator keeps copies of every bridge's token,
-# password and journal DSN. Both namespaces must exist. A worker is named
+# agent server key and journal DSN. Both namespaces must exist. A worker is named
 # multica-ax-<bridge namespace>-<bridge>-<hash>; add each bridge's
 # status.workerSPIFFEID to the router's --ingress-allowed-spiffe-ids.
 apiVersion: v1

@@ -444,7 +444,7 @@ func TestBuildTaskSpec_DebugProfile(t *testing.T) {
 
 func TestEnsureTask_CreateTaskBuildsSpec(t *testing.T) {
 	cfg := egressConfig()
-	cfg.AgentServerPassword = "agent-server-pw"
+	cfg.AgentServerKey = strings.Repeat("k", 32)
 	h := newHarness(t, cfg)
 	sub := newRecAX()
 	orch := h.orchestrator(sub)
@@ -474,10 +474,10 @@ func TestEnsureTask_CreateTaskBuildsSpec(t *testing.T) {
 		env[ev.GetName()] = ev.GetValue()
 	}
 	require.Equal(t, map[string]string{
-		"MULTICA_AGENT_HARNESS":         agentapi.HarnessOpenCode,
-		"MULTICA_AGENT_SERVER_PASSWORD": h.cfg.AgentServerPassword,
-		"MULTICA_SERVER_URL":            h.cfg.Multica.ServerURL,
-		"MULTICA_TOKEN":                 agentapi.CredentialPlaceholder,
+		"MULTICA_AGENT_HARNESS": agentapi.HarnessOpenCode,
+		agentapi.TokenEnv:       agentapi.TaskToken(h.cfg.AgentServerKey, h.cfg.AX.Atespace, created[0].name),
+		"MULTICA_SERVER_URL":    h.cfg.Multica.ServerURL,
+		"MULTICA_TOKEN":         agentapi.CredentialPlaceholder,
 	}, env, "the projection carries placeholders only")
 }
 
@@ -516,7 +516,7 @@ func TestRunFingerprint_CoversHarnessAndTaskImage(t *testing.T) {
 		p.ModelEndpoints = []string{"ep-a", "claude"}
 		mutate(&p)
 		cfg.Profiles["default"] = p
-		env, err := actorTaskEnv(cfg, "default", harness)
+		env, err := actorTaskEnv(cfg, "multica-issue-1", "default", harness)
 		require.NoError(t, err)
 		return runFingerprint("default", harness, p, taskSpec{image: cfg.TaskImageFor(p), env: env}, task.Repos)
 	}
@@ -758,9 +758,9 @@ func TestDeriveGatewayRules_SharedNamespaceGate(t *testing.T) {
 
 func TestActorTaskEnv_UnservedProfileOrHarness(t *testing.T) {
 	cfg := testConfig()
-	_, err := actorTaskEnv(cfg, "missing", agentapi.HarnessOpenCode)
+	_, err := actorTaskEnv(cfg, "multica-issue-1", "missing", agentapi.HarnessOpenCode)
 	require.ErrorContains(t, err, `unknown profile "missing"`)
-	_, err = actorTaskEnv(cfg, "default", agentapi.HarnessCodex)
+	_, err = actorTaskEnv(cfg, "multica-issue-1", "default", agentapi.HarnessCodex)
 	require.ErrorContains(t, err, `profile "default" does not run harness "codex"`)
 }
 
@@ -768,4 +768,12 @@ func TestActorTaskEnv_UnservedProfileOrHarness(t *testing.T) {
 func (o *Orchestrator) deriveRules(ctx context.Context, live config.Config, taskName, profileName string, binding config.Binding, agentID string) ([]*ateapipb.EgressRule, error) {
 	gw, err := o.deriveGateway(ctx, live, taskName, profileName, binding, agentID)
 	return gw.Rules, err
+}
+
+func TestRunFingerprint_ExcludesAgentServerToken(t *testing.T) {
+	spec := func(token string) taskSpec {
+		return taskSpec{image: "img", env: map[string]string{agentapi.TokenEnv: token, agentapi.HarnessEnv: "opencode"}}
+	}
+	p := config.Profile{}
+	require.Equal(t, runFingerprint("default", "opencode", p, spec("a"), nil), runFingerprint("default", "opencode", p, spec("b"), nil))
 }

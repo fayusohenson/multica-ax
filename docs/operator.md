@@ -20,7 +20,7 @@ documents every field.
 | Kind (short) | Holds |
 |---|---|
 | `MulticaAXBridgeClass` (`maxbc`, cluster) | Install settings: AX, router, tasks, worker image, journal, credential and worker namespaces, allowed bridge namespaces |
-| `MulticaAXBridge` (`maxb`) | One workspace: class, connection, password Secret |
+| `MulticaAXBridge` (`maxb`) | One workspace: class, connection, key Secret |
 | `MulticaAXProfile` (`maxp`) | One Multica host of a bridge: endpoints, harnesses, models, toolchain, egress |
 | `MulticaAXModelEndpoint` (`maxme`) | A model API and its credential |
 | `MulticaAXAgentCredentials` (`maxac`) | One agent's credentials |
@@ -38,7 +38,7 @@ documents every field.
   agent, the older wins.
 - `status.runtimes` lists each runtime's profile, harness and ID; `runtimeIDsConfigMap`
   publishes them keyed `<profile>.<harness>` (e.g. `main.claude-code`).
-- Token, password and Postgres DSN Secrets are read from the bridge's namespace;
+- Token, key and Postgres DSN Secrets are read from the bridge's namespace;
   credential Secrets (model keys, git, MCP, agent credentials) from the class's
   `credentialNamespace` (default: the bridge's namespace).
 - The operator grants each atespace its credential namespace in the credential
@@ -117,7 +117,7 @@ fields:
   `multica-ax-<bridge namespace>-<bridge>-<hash>` (shortened to 63 characters, 8-hex
   hash of `<bridge namespace>/<bridge>`; a clash reports `WorkerConflict`). Copy
   `status.workerSPIFFEID` (or the `SPIFFE ID` column of `kubectl get maxb -A -o wide`)
-  into the router allowlist. The token, password and DSN Secrets are mirrored there;
+  into the router allowlist. The token, key and DSN Secrets are mirrored there;
   everything else stays in the bridge's namespace.
 - `allowedBridgeNamespaces`: `from: All` (default) or `from: Selector` with a label
   `selector` on the bridge's `Namespace`. A bridge elsewhere reports
@@ -172,7 +172,7 @@ A bridge has exactly one connection:
 
 The server URL must be reachable from the bridge pod (loopback is `InvalidSpec`). The
 workspace ID is fixed once recorded; `atespace` defaults to one derived from it.
-`agentServerPasswordSecretRef` (key default `password`) must differ from the token.
+`agentServerKeySecretRef` (key default `key`, at least 32 bytes) must differ from the token.
 `visibility` (`Workspace`, default, or `Private`) is who may bind agents to the
 runtimes.
 

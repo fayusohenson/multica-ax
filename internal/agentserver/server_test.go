@@ -31,12 +31,12 @@ func (h blockingHarness) Run(ctx context.Context, _ Turn, _ func(agentapi.Event)
 	return "", ctx.Err()
 }
 
-func serve(t *testing.T, h Harness, root, password string) *http.Client {
+func serve(t *testing.T, h Harness, root, token string) *http.Client {
 	t.Helper()
-	srv, err := New(h, Config{Root: root, Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(h, Config{Root: root, Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
-	return pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", password) })
+	return pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", token) })
 }
 
 func request(t *testing.T, hc *http.Client, method, path, body string) *http.Response {
@@ -104,8 +104,8 @@ func getSession(t *testing.T, hc *http.Client, id string) agentapi.Session {
 
 func TestNewValidation(t *testing.T) {
 	_, err := New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: "/w"}, slog.New(slog.DiscardHandler))
-	require.ErrorContains(t, err, "password")
-	_, err = New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: "relative", Password: "secret"}, slog.New(slog.DiscardHandler))
+	require.ErrorContains(t, err, "token")
+	_, err = New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: "relative", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.ErrorContains(t, err, "absolute")
 }
 
@@ -148,7 +148,7 @@ func TestConfigReachesTurns(t *testing.T) {
 		return "", nil
 	})
 	h := &checkHarness{funcHarness: run}
-	srv, err := New(h, Config{Root: root, Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(h, Config{Root: root, Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
 	resp := request(t, hc, http.MethodPost, "/v1/sessions", `{}`)
@@ -183,7 +183,7 @@ func TestConfigReachesTurns(t *testing.T) {
 
 func TestFilePathsStayInWorkdir(t *testing.T) {
 	workdir := filepath.Join(t.TempDir(), "w")
-	srv, err := New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: workdir, Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(blockingHarness{}, Config{Root: t.TempDir(), Workdir: workdir, Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
 	id := newSession(t, hc)
@@ -241,7 +241,7 @@ func TestRestartKeepsOneTerminalEvent(t *testing.T) {
 // Shutting down under a running turn fails it; only a bridge abort cancels.
 func TestShutdownFailsRunningTurnAndRefusesNewOnes(t *testing.T) {
 	h := blockingHarness{started: make(chan struct{})}
-	srv, err := New(h, Config{Root: t.TempDir(), Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(h, Config{Root: t.TempDir(), Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
 	id := newSession(t, hc)
@@ -272,7 +272,7 @@ func TestTornEventLogLineIsDropped(t *testing.T) {
 func TestSessionWithoutMetaIsSkipped(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "ses_torn"), 0o700))
-	_, err := New(blockingHarness{}, Config{Root: root, Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+	_, err := New(blockingHarness{}, Config{Root: root, Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 }
 
@@ -288,7 +288,7 @@ func (h closingHarness) Close() error {
 
 func TestShutdownClosesHarness(t *testing.T) {
 	closed := false
-	srv, err := New(closingHarness{closed: &closed}, Config{Root: t.TempDir(), Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(closingHarness{closed: &closed}, Config{Root: t.TempDir(), Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	srv.Shutdown()
 	require.True(t, closed)
@@ -321,7 +321,7 @@ func TestPersistFailureFailsTurn(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	})
-	srv, err := New(h, Config{Root: root, Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(h, Config{Root: root, Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
 	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
@@ -356,7 +356,7 @@ func TestLateAbortKeepsCompletedTurn(t *testing.T) {
 		request(t, hc, http.MethodPost, "/v1/sessions/"+id+"/abort", "")
 		return "", nil
 	})
-	srv, err := New(h, Config{Root: t.TempDir(), Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+	srv, err := New(h, Config{Root: t.TempDir(), Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
 	hc = pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })
@@ -395,7 +395,7 @@ func TestTurnEndCarriesFinalAnswer(t *testing.T) {
 				return "", nil
 			})
 			root := t.TempDir()
-			srv, err := New(h, Config{Root: root, Workdir: "/w", Password: "secret"}, slog.New(slog.DiscardHandler))
+			srv, err := New(h, Config{Root: root, Workdir: "/w", Token: "secret"}, slog.New(slog.DiscardHandler))
 			require.NoError(t, err)
 			t.Cleanup(srv.Shutdown)
 			hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("x", "secret") })

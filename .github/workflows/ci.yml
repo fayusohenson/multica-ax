@@ -208,6 +208,7 @@ jobs:
           INTEGRATION_SUBSTRATE_IMAGE_TAG="$(go list -m -f '{{.Version}}' go.ate.dev/substrate)" mise run kind-up
       - name: run integration suite
         run: |
+          set -o pipefail
           KUBECONFIG="$PWD/.state/.kubeconfig" go test -race -tags=integration \
             ./test/integration -count=1 -v -json | tee "$RUNNER_TEMP/integration.json"
       - name: fail on skipped tests

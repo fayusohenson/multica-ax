@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -475,7 +476,7 @@ func (o *Orchestrator) postEventTranscript(ctx context.Context, r *journal.Run, 
 		msg.Output = ev.Text
 	}
 	// The daemon requires a seq; the durable event sequence keeps order.
-	if seq, ok := parseEventSeq(ev.ID); ok {
+	if seq, ok := parseEventSeq(ev.ID); ok && seq <= math.MaxInt {
 		msg.Seq = int(seq)
 	}
 

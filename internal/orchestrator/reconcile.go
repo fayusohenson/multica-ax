@@ -454,11 +454,14 @@ func (o *Orchestrator) retrySessionWithBackoff(ctx context.Context, op func() (S
 }
 
 // attachWithRetry re-attaches a provider session with backoff. A session that
-// is definitively gone (agentclient.ErrSessionGone) is not retried.
+// is definitively gone (agentclient.ErrSessionGone) is not retried, nor is a 401:
+// the task holds another key's token.
 func (o *Orchestrator) attachWithRetry(ctx context.Context, agent Agent, sessionID string) (Session, error) {
 	sess, err := o.retrySessionWithBackoff(ctx, func() (Session, error) {
 		return agent.Attach(ctx, sessionID)
-	}, func(err error) bool { return errors.Is(err, agentclient.ErrSessionGone) })
+	}, func(err error) bool {
+		return errors.Is(err, agentclient.ErrSessionGone) || agentclient.IsUnauthorized(err)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("orchestrator: attach provider session %q: %w", sessionID, err)
 	}

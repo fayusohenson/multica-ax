@@ -9,11 +9,11 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/agentapi"
 )
 
-func TestTakePasswordUnsetsEnv(t *testing.T) {
-	t.Setenv(agentapi.PasswordEnv, "s3cret")
-	require.Equal(t, "s3cret", takePassword())
-	_, ok := os.LookupEnv(agentapi.PasswordEnv)
-	require.False(t, ok, "harness children must not inherit the password")
+func TestTakeTokenUnsetsEnv(t *testing.T) {
+	t.Setenv(agentapi.TokenEnv, "s3cret")
+	require.Equal(t, "s3cret", takeToken())
+	_, ok := os.LookupEnv(agentapi.TokenEnv)
+	require.False(t, ok, "harness children must not inherit the token")
 }
 
 // The images cannot import these constants, so pin the values they bake in.

@@ -92,7 +92,7 @@ func TestSameNamespaceRenderUnchanged(t *testing.T) {
 		encoded, err := json.Marshal(desiredDeployment(class, br, placement(class, br), render))
 		require.NoError(t, err)
 		sum := sha256.Sum256(encoded)
-		require.Equal(t, "c4ddc2a4d5ca8bb648193a4e998e0fa834b36073eb2d9fa8938c7db5f152681a", hex.EncodeToString(sum[:]), "workerNamespace %q", ns)
+		require.Equal(t, "593f4e13e3bcebe7b5aac9105f870f2c7df2508800bebc873e73c702b1d1bb02", hex.EncodeToString(sum[:]), "workerNamespace %q", ns)
 	}
 }
 
@@ -148,7 +148,7 @@ func TestRemoteWorker(t *testing.T) {
 	require.Equal(t, configSecretName(remoteName), pod.Volumes[0].Secret.SecretName)
 
 	env := workerEnv(t, c, br)
-	for _, name := range []string{tokenEnvName, serverPasswordEnvName} {
+	for _, name := range []string{tokenEnvName, serverKeyEnvName} {
 		ref := env[name].ValueFrom.SecretKeyRef
 		require.Equal(t, remoteName+"/"+name, ref.Name+"/"+ref.Key, "a pod reads Secrets only in its own namespace")
 	}
@@ -156,7 +156,7 @@ func TestRemoteWorker(t *testing.T) {
 
 	var values corev1.Secret
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: workerNS, Name: remoteName}, &values))
-	require.Equal(t, map[string][]byte{tokenEnvName: []byte("pat-123"), serverPasswordEnvName: []byte("server-pw")}, values.Data)
+	require.Equal(t, map[string][]byte{tokenEnvName: []byte("pat-123"), serverKeyEnvName: []byte(testServerKey)}, values.Data)
 	require.Empty(t, values.OwnerReferences)
 	require.Equal(t, testNamespace, values.Labels[bridgeNamespaceLabel])
 	require.NotEmpty(t, workerConfig(t, c, br).Profiles)
@@ -181,10 +181,10 @@ func TestRemoteWorker(t *testing.T) {
 	requireGone(t, c, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: workerName(br.Name)}})
 
 	before := workerHash(t, c, br)
-	require.NoError(t, c.Update(ctx, testSecret("workspace-server-password", map[string]string{"password": "rotated"})))
+	require.NoError(t, c.Update(ctx, testSecret("workspace-server-key", map[string]string{"key": testServerKey + "-rotated"})))
 	reconcileOK(t, r, br)
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&values), &values))
-	require.Equal(t, "rotated", string(values.Data[serverPasswordEnvName]), "the copy follows the source")
+	require.Equal(t, testServerKey+"-rotated", string(values.Data[serverKeyEnvName]), "the copy follows the source")
 	require.NotEqual(t, before, workerHash(t, c, br), "a rotated Secret rolls the worker")
 }
 

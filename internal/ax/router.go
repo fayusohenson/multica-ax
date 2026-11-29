@@ -36,7 +36,7 @@ const (
 	syntheticHost = "agent-server"
 
 	// basicAuthUser is the Basic auth username; agent servers check only the
-	// password.
+	// token.
 	basicAuthUser = "multica"
 
 	maxErrorBody = 512
@@ -56,9 +56,9 @@ type RouterConfig struct {
 	Atespace string
 	Actor    string
 
-	// Password is sent as Basic auth on the tunneled requests only, never on
+	// Token is sent as Basic auth on the tunneled requests only, never on
 	// the CONNECT. Empty sends no Authorization header.
-	Password string
+	Token string
 
 	// Router TLS inputs: extra roots, a client certificate (a kubelet
 	// podCertificate bundle when ClientKeyFile is empty), and the SNI name,
@@ -90,17 +90,17 @@ func newActorHTTPClient(d *tunnelDialer) *http.Client {
 	transport.ForceAttemptHTTP2 = false
 	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) { return d.dial(ctx) }
 	return &http.Client{
-		Transport:     &routerTransport{base: transport, password: d.password},
+		Transport:     &routerTransport{base: transport, token: d.token},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
 type tunnelDialer struct {
-	router   string
-	actor    string
-	target   string
-	password string
-	tlsCfg   *tls.Config
+	router string
+	actor  string
+	target string
+	token  string
+	tlsCfg *tls.Config
 
 	// dialTCP opens the raw connection to the router; tests swap it for an
 	// in-memory listener.
@@ -127,12 +127,12 @@ func newTunnelDialer(cfg RouterConfig) (*tunnelDialer, error) {
 		return nil, err
 	}
 	return &tunnelDialer{
-		router:   endpoint,
-		actor:    actor,
-		target:   atespace + "/" + actor,
-		password: cfg.Password,
-		tlsCfg:   tlsCfg,
-		dialTCP:  (&net.Dialer{Timeout: routerConnectTimeout, KeepAlive: routerConnectTimeout}).DialContext,
+		router:  endpoint,
+		actor:   actor,
+		target:  atespace + "/" + actor,
+		token:   cfg.Token,
+		tlsCfg:  tlsCfg,
+		dialTCP: (&net.Dialer{Timeout: routerConnectTimeout, KeepAlive: routerConnectTimeout}).DialContext,
 	}, nil
 }
 
@@ -208,8 +208,8 @@ func (c *bufferedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
 // routerTransport resolves path-only URLs against the synthetic host, refuses
 // any other host, and adds the Basic credential.
 type routerTransport struct {
-	base     *http.Transport
-	password string
+	base  *http.Transport
+	token string
 }
 
 func (t *routerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -225,8 +225,8 @@ func (t *routerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if r.URL.Scheme != "http" || r.URL.Host != syntheticHost {
 		return nil, fmt.Errorf("ax: request target %q does not match the tunneled agent-server host %q", r.URL.Host, syntheticHost)
 	}
-	if t.password != "" {
-		r.SetBasicAuth(basicAuthUser, t.password)
+	if t.token != "" {
+		r.SetBasicAuth(basicAuthUser, t.token)
 	}
 	return t.base.RoundTrip(r)
 }

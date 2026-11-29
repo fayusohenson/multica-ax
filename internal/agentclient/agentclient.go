@@ -515,4 +515,7 @@ func isStatus(err error, code int) bool {
 	return ok && se.code == code
 }
 
+// IsUnauthorized reports a 401 from the agent server.
+func IsUnauthorized(err error) bool { return isStatus(err, http.StatusUnauthorized) }
+
 func isOK(resp *http.Response) bool { return resp.StatusCode >= 200 && resp.StatusCode < 300 }

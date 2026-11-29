@@ -41,7 +41,7 @@ import (
 )
 
 const (
-	fixturePassword = "it-agent-server-password"
+	fixtureKey = "it-agent-server-key-0123456789abcdef"
 	// fixturePAT guards the daemon routes; the task token guards /api/issues.
 	fixturePAT = "integration-pat"
 )
@@ -121,7 +121,7 @@ func (d *directTask) createReady(t *testing.T, img taskImage, rules []*ateapipb.
 				}},
 			},
 			Commands:  []string{agentapi.ServerPath},
-			Env:       []*v1alpha1.EnvVar{{Name: agentapi.PasswordEnv, Value: fixturePassword}},
+			Env:       []*v1alpha1.EnvVar{{Name: agentapi.TokenEnv, Value: d.c.taskToken(d.name)}},
 			SessionId: d.name,
 			Gateway:   &v1alpha1.GatewayRef{Name: d.name},
 		},
@@ -187,7 +187,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	cfg.AX.TaskCPUMillis = img.cpuMillis
 	cfg.Endpoints = testEndpoints()
 	cfg.Profiles = map[string]config.Profile{profileName: profile}
-	cfg.AgentServerPassword = fixturePassword
+	cfg.AgentServerKey = fixtureKey
 	for _, fn := range customize {
 		fn(&cfg)
 	}
@@ -204,7 +204,7 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	// where t.Fatalf must not run.
 	c.ensureRouterCertificate(t)
 	agentFor := func(taskName string) (orchestrator.Agent, error) {
-		return orchestrator.AgentClient(agentclient.New(c.actorClient(t, taskName, fixturePassword))), nil
+		return orchestrator.AgentClient(agentclient.New(c.actorClient(t, taskName, c.taskToken(taskName)))), nil
 	}
 	multica, err := multicaclient.New(multicaclient.Settings{ServerURL: cfg.Multica.ServerURL, Token: cfg.Multica.Token, WorkspaceID: cfg.Multica.WorkspaceID}, nil).Register(ctx, cfg.Hosts())
 	if err != nil {
@@ -221,14 +221,16 @@ func startRun(t *testing.T, imageFor func(*testing.T, *cluster) taskImage, profi
 	})
 
 	task := multicaclient.Task{
-		TaskID:      "task-" + suffix,
-		RuntimeID:   multicaServer.runtimeID,
-		WorkspaceID: multicaServer.workspaceID,
-		AgentID:     "agent-it",
-		Kind:        multicaclient.KindIssue,
-		IssueID:     "issue-" + suffix,
-		IssueStatus: "todo",
-		AuthToken:   multicaServer.taskToken,
+		TaskID:            "task-" + suffix,
+		RuntimeID:         multicaServer.runtimeID,
+		WorkspaceID:       multicaServer.workspaceID,
+		AgentID:           "agent-it",
+		Kind:              multicaclient.KindIssue,
+		IssueID:           "issue-" + suffix,
+		IssueStatus:       "todo",
+		IssueAssigneeType: "agent",
+		IssueAssigneeID:   "agent-it",
+		AuthToken:         multicaServer.taskToken,
 	}
 	taskName, _, err := orchestrator.TaskNameFor(identity.RuntimeKey(cfg.Multica.WorkspaceID, cfg.Multica.BridgeName), agentapi.HarnessOpenCode, task)
 	if err != nil {
@@ -547,7 +549,7 @@ func TestEgressInjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode egress request: %v", err)
 	}
-	prov := orchestrator.AgentClient(agentclient.New(c.actorClient(t, d.name, fixturePassword)))
+	prov := orchestrator.AgentClient(agentclient.New(c.actorClient(t, d.name, c.taskToken(d.name))))
 	var sess orchestrator.Session
 	deadline := time.Now().Add(60 * time.Second)
 	var last string
@@ -612,10 +614,10 @@ func fixtureTurn(ctx context.Context, sess orchestrator.Session, prompt string) 
 	return "", errors.New("the turn produced no reply")
 }
 
-// TestActorServerRejectsWrongPassword checks the agent server's Basic auth
-// through the CONNECT tunnel: a wrong password gets 401, the right one reaches
+// TestActorServerRejectsWrongToken checks the agent server's Basic auth
+// through the CONNECT tunnel: a wrong token gets 401, the right one reaches
 // the handler (404 for an unknown session).
-func TestActorServerRejectsWrongPassword(t *testing.T) {
+func TestActorServerRejectsWrongToken(t *testing.T) {
 	c := newCluster(t)
 	img := fixtureTaskImage(t, c)
 	d := newDirectTask(t, c, "auth", 3*time.Minute)
@@ -625,14 +627,14 @@ func TestActorServerRejectsWrongPassword(t *testing.T) {
 
 	for _, attempt := range []struct {
 		name       string
-		password   string
+		token      string
 		wantStatus int
 	}{
-		{"wrong password", fixturePassword + "-wrong", http.StatusUnauthorized},
-		{"correct password", fixturePassword, http.StatusNotFound},
+		{"wrong token", c.taskToken(d.name) + "-wrong", http.StatusUnauthorized},
+		{"correct token", c.taskToken(d.name), http.StatusNotFound},
 	} {
 		t.Run(attempt.name, func(t *testing.T) {
-			client := c.actorClient(t, d.name, attempt.password)
+			client := c.actorClient(t, d.name, attempt.token)
 			req, err := http.NewRequestWithContext(d.ctx, http.MethodGet, "/v1/sessions/does-not-exist", nil)
 			if err != nil {
 				t.Fatalf("build actor request: %v", err)

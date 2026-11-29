@@ -54,8 +54,8 @@ spec:
       name: bridge
   # Workspace (default) or Private, set on each MulticaRuntime.
   visibility: Workspace
-  agentServerPasswordSecretRef:
-    name: bridge-server-password
+  agentServerKeySecretRef:
+    name: bridge-server-key
 ---
 apiVersion: multica-ax.dev/v1alpha1
 kind: MulticaAXModelEndpoint
@@ -125,12 +125,12 @@ spec:
       secretRef:
         name: reviewer-api-token
 ---
-# The agent server's Basic-auth password; see token-secret.yaml.
+# The agent server key; see token-secret.yaml.
 apiVersion: v1
 kind: Secret
 metadata:
-  name: bridge-server-password
+  name: bridge-server-key
   namespace: multica-managed
 type: Opaque
 stringData:
-  password: "PLACEHOLDER-SEPARATE-PASSWORD"
+  key: "PLACEHOLDER-REPLACE-WITH-OPENSSL-RAND-HEX-32"

@@ -57,16 +57,16 @@ func main() {
 	}
 }
 
-// takePassword reads the agent server password and removes it from the
+// takeToken reads the agent server token and removes it from the
 // environment, so the harness CLIs and their shell commands never inherit it.
-func takePassword() string {
-	password := os.Getenv(agentapi.PasswordEnv)
-	_ = os.Unsetenv(agentapi.PasswordEnv)
-	return password
+func takeToken() string {
+	token := os.Getenv(agentapi.TokenEnv)
+	_ = os.Unsetenv(agentapi.TokenEnv)
+	return token
 }
 
 func run(logger *slog.Logger) error {
-	password := takePassword()
+	token := takeToken()
 	home, _ := os.UserHomeDir()
 	names := slices.Sorted(maps.Keys(harnesses))
 	harnessName := flag.String("harness", os.Getenv(agentapi.HarnessEnv), "agent harness: "+strings.Join(names, ", "))
@@ -82,7 +82,7 @@ func run(logger *slog.Logger) error {
 		Root:        filepath.Join(*stateDir, "sessions"),
 		Workdir:     workspaceDir,
 		ImageSkills: skillsDir,
-		Password:    password,
+		Token:       token,
 	}, logger)
 	if err != nil {
 		return err

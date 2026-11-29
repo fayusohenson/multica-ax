@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/config"
 	"github.com/fayusohenson/multica-ax/internal/kube"
@@ -155,13 +156,13 @@ func (c *cluster) axClient(_ context.Context, t *testing.T) ax.Client {
 
 // actorClient returns an HTTP client for a task's agent server through the
 // router's CONNECT tunnel, built the same way the bridge builds it.
-func (c *cluster) actorClient(t *testing.T, taskName, password string) *http.Client {
+func (c *cluster) actorClient(t *testing.T, taskName, token string) *http.Client {
 	t.Helper()
 	endpoint, err := config.RouterConnectAddress(c.routerEndpoint)
 	if err != nil {
 		t.Fatalf("resolve router CONNECT endpoint: %v", err)
 	}
-	client, err := ax.NewActorHTTPClient(c.routerConfig(t, endpoint, taskName, password))
+	client, err := ax.NewActorHTTPClient(c.routerConfig(t, endpoint, taskName, token))
 	if err != nil {
 		t.Fatalf("build CONNECT-tunnel client: %v", err)
 	}
@@ -239,14 +240,14 @@ func (c *cluster) ensureCredentialPolicy(t *testing.T) {
 
 // routerConfig is the CONNECT-tunnel dial to one actor through endpoint,
 // with the bridge's router TLS inputs.
-func (c *cluster) routerConfig(t *testing.T, endpoint, actor, password string) ax.RouterConfig {
+func (c *cluster) routerConfig(t *testing.T, endpoint, actor, token string) ax.RouterConfig {
 	t.Helper()
 	c.ensureRouterCertificate(t)
 	return ax.RouterConfig{
 		ConnectEndpoint: endpoint,
 		Atespace:        c.atespace,
 		Actor:           actor,
-		Password:        password,
+		Token:           token,
 		CAFile:          c.caFile,
 		ClientCertFile:  c.routerCertFile,
 		ServerName:      routerServerName,
@@ -609,4 +610,8 @@ func (c *pcrClient) delete(ctx context.Context, name string) error {
 		return c.clientset.CertificatesV1().PodCertificateRequests(c.namespace).Delete(ctx, name, metav1.DeleteOptions{})
 	}
 	return c.clientset.CertificatesV1beta1().PodCertificateRequests(c.namespace).Delete(ctx, name, metav1.DeleteOptions{})
+}
+
+func (c *cluster) taskToken(taskName string) string {
+	return agentapi.TaskToken(fixtureKey, c.atespace, taskName)
 }

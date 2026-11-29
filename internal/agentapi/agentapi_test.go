@@ -97,3 +97,12 @@ func TestRunConfigValidateEndpoint(t *testing.T) {
 		require.Error(t, RunConfig{Endpoint: e}.Validate(), name)
 	}
 }
+
+func TestTaskToken(t *testing.T) {
+	tok := TaskToken("key", "space", "task-1")
+	require.Equal(t, tok, TaskToken("key", "space", "task-1"))
+	require.Len(t, tok, 64)
+	require.NotEqual(t, tok, TaskToken("key", "space", "task-2"))
+	require.NotEqual(t, tok, TaskToken("key", "other", "task-1"))
+	require.NotEqual(t, tok, TaskToken("other", "space", "task-1"))
+}

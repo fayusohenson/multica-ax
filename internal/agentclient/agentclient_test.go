@@ -17,7 +17,7 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/testutil/pipenet"
 )
 
-const password = "pw"
+const token = "pw"
 
 // scripted is a harness whose turns run fn.
 type scripted struct {
@@ -44,10 +44,10 @@ func newClient(t *testing.T, h agentserver.Harness, root string) *Client {
 
 func newClientIn(t *testing.T, h agentserver.Harness, root, workdir string) *Client {
 	t.Helper()
-	srv, err := agentserver.New(h, agentserver.Config{Root: root, Workdir: workdir, Password: password}, slog.New(slog.DiscardHandler))
+	srv, err := agentserver.New(h, agentserver.Config{Root: root, Workdir: workdir, Token: token}, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
 	t.Cleanup(srv.Shutdown)
-	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("bridge", password) })
+	hc := pipenet.Serve(t.Cleanup, srv.Handler(), func(r *http.Request) { r.SetBasicAuth("bridge", token) })
 	return New(hc)
 }
 

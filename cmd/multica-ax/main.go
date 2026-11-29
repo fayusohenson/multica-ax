@@ -19,6 +19,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/fayusohenson/multica-ax/internal/agentapi"
 	"github.com/fayusohenson/multica-ax/internal/agentclient"
 	"github.com/fayusohenson/multica-ax/internal/ax"
 	"github.com/fayusohenson/multica-ax/internal/config"
@@ -171,7 +172,7 @@ func run(args []string) int {
 			ConnectEndpoint: cfg.Atenet.RouterConnect,
 			Atespace:        cfg.AX.Atespace,
 			Actor:           taskName,
-			Password:        cfg.AgentServerPassword,
+			Token:           agentapi.TaskToken(cfg.AgentServerKey, cfg.AX.Atespace, taskName),
 			CAFile:          cfg.Atenet.RouterCAFile,
 			ClientCertFile:  cfg.Atenet.RouterClientCertFile,
 			ClientKeyFile:   cfg.Atenet.RouterClientKeyFile,

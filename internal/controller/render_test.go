@@ -244,7 +244,7 @@ func TestTemplateHash(t *testing.T) {
 		"image": render(testClass(func(c *multicavaxv1alpha1.MulticaAXBridgeClass) { c.Spec.Bridge.Image = "bridge:2" }),
 			testBridge(), testAdoption(), "digest-1"),
 		"secret ref": render(testClass(), testBridge(func(br *multicavaxv1alpha1.MulticaAXBridge) {
-			br.Spec.AgentServerPasswordSecretRef.Key = "other"
+			br.Spec.AgentServerKeySecretRef.Key = "other"
 		}), testAdoption(), "digest-1"),
 		"secret value": render(testClass(), testBridge(), testAdoption(), "digest-2"),
 	}

@@ -24,7 +24,7 @@ Code or Codex. An optional operator manages runtimes declaratively.
 
 ## Quick start
 
-1. Create the namespace and env Secret (token, agent server password):
+1. Create the namespace and env Secret (token, agent server key):
 
    ```sh
    kubectl create namespace multica-system
@@ -80,7 +80,7 @@ spec:
   standalone:
     serverURL: https://multica.example.com
     tokenSecretRef: { name: workspace-token }
-  agentServerPasswordSecretRef: { name: workspace-server-password }
+  agentServerKeySecretRef: { name: workspace-server-key }
 ---
 apiVersion: multica-ax.dev/v1alpha1
 kind: MulticaAXModelEndpoint

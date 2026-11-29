@@ -15,7 +15,7 @@ spec:
   commands:
   - /usr/local/bin/opencode-thing
   env:
-  - name: MULTICA_AGENT_SERVER_PASSWORD
+  - name: MULTICA_AGENT_SERVER_TOKEN
     value: pw
 `
 

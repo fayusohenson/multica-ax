@@ -28,12 +28,12 @@ type MulticaAXBridgeSpec struct {
 	// +optional
 	Managed *ManagedConnection `json:"managed,omitempty"`
 
-	// AgentServerPasswordSecretRef selects the Secret holding the agent
-	// server Basic-auth password (MULTICA_AGENT_SERVER_PASSWORD); key
-	// defaults to "password". It is visible inside every task, so it must
-	// not equal the token; the same value is rejected.
+	// AgentServerKeySecretRef selects the Secret holding the key that
+	// derives each task's agent server token (MULTICA_AGENT_SERVER_KEY, at
+	// least 32 bytes; key defaults to "key"). It must not equal the Multica
+	// token.
 	// +kubebuilder:validation:Required
-	AgentServerPasswordSecretRef SecretKeySelector `json:"agentServerPasswordSecretRef"`
+	AgentServerKeySecretRef SecretKeySelector `json:"agentServerKeySecretRef"`
 
 	// Atespace is the AX atespace for tasks and gateways (AX_ATESPACE).
 	// Unset: derived from the workspace ID.

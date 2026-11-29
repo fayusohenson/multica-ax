@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/fayusohenson/multica-ax/internal/identity"
 	"github.com/fayusohenson/multica-ax/internal/journal"
 	"github.com/fayusohenson/multica-ax/internal/multicaclient"
+	"github.com/fayusohenson/multica-ax/internal/testutil/pipenet"
 )
 
 func updateRun(t *testing.T, h *harness, id string, fn func(*journal.Run) error) journal.Run {
@@ -1351,4 +1353,20 @@ func TestBeginReconcile_HoldsSlotsUntilRunsReconciled(t *testing.T) {
 	require.Equal(t, 1, orch.slots.inUse())
 	require.NoError(t, run())
 	require.Zero(t, orch.slots.inUse())
+}
+
+// A 401 means the task holds another key's token; retrying cannot fix it.
+func TestAttachWithRetry_UnauthorizedNotRetried(t *testing.T) {
+	h := newHarness(t, testConfig())
+	orch := h.orchestrator(newRecAX())
+	orch.attachBackoff = time.Millisecond
+	var requests atomic.Int32
+	hc := pipenet.Serve(t.Cleanup, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}), func(*http.Request) {})
+
+	_, err := orch.attachWithRetry(context.Background(), AgentClient(agentclient.New(hc)), "sess-1")
+	require.True(t, agentclient.IsUnauthorized(err))
+	require.Equal(t, int32(1), requests.Load())
 }

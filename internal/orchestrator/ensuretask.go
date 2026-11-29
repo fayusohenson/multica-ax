@@ -203,7 +203,7 @@ func (o *Orchestrator) ensureAXTask(ctx context.Context, r *journal.Run, task mu
 	case state == v1.TaskState_TASK_STATE_SUSPENDED || state == v1.TaskState_TASK_STATE_WORKING || isProvisioningFailure(t):
 		// A task bakes in its whole runtime shape (the fingerprint, including
 		// the gateway rules), so any drift means it must be replaced.
-		if r.Fingerprint == "" || r.Fingerprint != spec.fingerprint {
+		if r.Fingerprint == "" || r.Fingerprint != spec.fingerprint || !hasEnv(t, agentapi.TokenEnv, spec.env[agentapi.TokenEnv]) {
 			break
 		}
 		// A missing gateway is one cause AX reports as a provisioning failure,
@@ -228,6 +228,16 @@ func (o *Orchestrator) ensureAXTask(ctx context.Context, r *journal.Run, task mu
 		return false, false, err
 	}
 	return true, false, o.createAndResumeTask(ctx, taskName, task, spec)
+}
+
+// hasEnv reports whether the live task carries name=want.
+func hasEnv(t *v1.Task, name, want string) bool {
+	for _, e := range t.GetSpec().GetEnv() {
+		if e.GetName() == name {
+			return e.GetValue() == want
+		}
+	}
+	return false
 }
 
 func (o *Orchestrator) axAtespace() string { return o.cfg.AX.Atespace }
@@ -299,7 +309,7 @@ func (o *Orchestrator) taskSpecFor(ctx context.Context, live config.Config, task
 	if err != nil {
 		return taskSpec{}, err
 	}
-	env, err := actorTaskEnv(live, profileName, harness)
+	env, err := actorTaskEnv(live, taskName, profileName, harness)
 	if err != nil {
 		return taskSpec{}, fmt.Errorf("orchestrator: project task env: %w", err)
 	}
@@ -319,16 +329,16 @@ func (o *Orchestrator) taskSpecFor(ctx context.Context, live config.Config, task
 }
 
 // actorTaskEnv builds an AX Task's spec.env for one harness of a profile.
-// Model routing travels per run. No credential other than the agent server
-// password ever enters the env; the gateway replaces the placeholders.
-func actorTaskEnv(cfg config.Config, profile, harness string) (map[string]string, error) {
+// Model routing travels per run. No credential other than the task's own
+// agent server token ever enters the env; the gateway replaces the placeholders.
+func actorTaskEnv(cfg config.Config, taskName, profile, harness string) (map[string]string, error) {
 	if _, ok := cfg.Profiles[profile]; !ok {
 		return nil, fmt.Errorf("unknown profile %q", profile)
 	}
 	if !slices.Contains(cfg.ProfileHarnesses(profile), harness) {
 		return nil, fmt.Errorf("profile %q does not run harness %q", profile, harness)
 	}
-	env := map[string]string{agentapi.HarnessEnv: harness, agentapi.PasswordEnv: cfg.AgentServerPassword}
+	env := map[string]string{agentapi.HarnessEnv: harness, agentapi.TokenEnv: agentapi.TaskToken(cfg.AgentServerKey, cfg.AX.Atespace, taskName)}
 	if cfg.Multica.ServerURL != "" {
 		env[config.EnvServerURL] = cfg.Multica.ServerURL
 		env[config.EnvToken] = agentapi.CredentialPlaceholder
@@ -549,6 +559,11 @@ func runFingerprint(profileName, harness string, p config.Profile, spec taskSpec
 	writeField(h, []byte(spec.image))
 	writeField(h, fmt.Appendf(nil, "%d|%d", spec.memoryMB, spec.cpuMillis))
 	for _, k := range slices.Sorted(maps.Keys(spec.env)) {
+		if k == agentapi.TokenEnv {
+			// The fingerprint is journaled, so it must hold nothing derived
+			// from the key; ensureAXTask checks the token against the live task.
+			continue
+		}
 		writeField(h, []byte(k))
 		writeField(h, []byte(spec.env[k]))
 	}

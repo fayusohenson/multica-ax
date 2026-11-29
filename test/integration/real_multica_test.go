@@ -260,7 +260,7 @@ func TestRealMulticaIssueRun(t *testing.T) {
 	api := realMultica(t, c)
 	cfg, mc, registered := api.registerBridge(t, c, map[string]config.Profile{"fixture": fixtureProfile()})
 	cfg.AX.TaskImage, cfg.AX.TaskMemoryMB, cfg.AX.TaskCPUMillis = img.image, img.memoryMB, img.cpuMillis
-	cfg.AgentServerPassword = fixturePassword
+	cfg.AgentServerKey = fixtureKey
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
@@ -278,7 +278,7 @@ func TestRealMulticaIssueRun(t *testing.T) {
 		AX:          axClient,
 		Credentials: kube.NewK8sCredentials(c.client),
 		AgentFor: func(taskName string) (orchestrator.Agent, error) {
-			return orchestrator.AgentClient(agentclient.New(c.actorClient(t, taskName, fixturePassword))), nil
+			return orchestrator.AgentClient(agentclient.New(c.actorClient(t, taskName, c.taskToken(taskName)))), nil
 		},
 		Cfg: cfg,
 	})

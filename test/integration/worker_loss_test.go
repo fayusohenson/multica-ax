@@ -144,7 +144,7 @@ func TestRouterPartitionMidRunCompletes(t *testing.T) {
 	}
 	p := newPartition(t, endpoint)
 	agentFor := func(taskName string) (orchestrator.Agent, error) {
-		hc, err := ax.NewActorHTTPClient(rf.cluster.routerConfig(t, p.ln.Addr().String(), taskName, fixturePassword))
+		hc, err := ax.NewActorHTTPClient(rf.cluster.routerConfig(t, p.ln.Addr().String(), taskName, rf.cluster.taskToken(taskName)))
 		if err != nil {
 			return nil, err
 		}

@@ -71,12 +71,12 @@ spec:
               MulticaAXBridgeSpec is the desired state of one workspace's bridge. The
               install settings come from the MulticaAXBridgeClass it names.
             properties:
-              agentServerPasswordSecretRef:
+              agentServerKeySecretRef:
                 description: |-
-                  AgentServerPasswordSecretRef selects the Secret holding the agent
-                  server Basic-auth password (MULTICA_AGENT_SERVER_PASSWORD); key
-                  defaults to "password". It is visible inside every task, so it must
-                  not equal the token; the same value is rejected.
+                  AgentServerKeySecretRef selects the Secret holding the key that
+                  derives each task's agent server token (MULTICA_AGENT_SERVER_KEY, at
+                  least 32 bytes; key defaults to "key"). It must not equal the Multica
+                  token.
                 properties:
                   key:
                     description: Key of the Secret to read. The default depends on
@@ -242,7 +242,7 @@ spec:
                 - Private
                 type: string
             required:
-            - agentServerPasswordSecretRef
+            - agentServerKeySecretRef
             - bridgeClassName
             type: object
             x-kubernetes-validations:

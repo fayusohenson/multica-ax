@@ -7,7 +7,7 @@ credentials, and the rules config load enforces.
 
 The bridge reads env vars, then an optional JSON file (`--config`) that
 overrides them. Unknown keys are rejected. `MULTICA_TOKEN`,
-`MULTICA_AGENT_SERVER_PASSWORD` and `JOURNAL_POSTGRES_URL` are env-only. SIGHUP
+`MULTICA_AGENT_SERVER_KEY` and `JOURNAL_POSTGRES_URL` are env-only. SIGHUP
 reloads model endpoints, profiles and bindings; other changes need a restart. A
 reload that adds or removes a profile or changes its harnesses or
 `display_name` is refused as a whole. Reloaded changes apply from the next run;
@@ -20,7 +20,7 @@ endpoint list) recreates its tasks.
 | `MULTICA_TOKEN` | | Multica user token |
 | `MULTICA_WORKSPACE_ID` | | Workspace to register into |
 | `MULTICA_BRIDGE_NAME` | `Multica AX` | Part of every runtime's identity; a new name registers new runtimes |
-| `MULTICA_AGENT_SERVER_PASSWORD` | | Agent server Basic-auth password (visible inside tasks) |
+| `MULTICA_AGENT_SERVER_KEY` | | Key (at least 32 bytes; `openssl rand -hex 32`) deriving each task's agent server token |
 | `MAX_CONCURRENCY` | `3` | Concurrent runs; size the WorkerPool to match |
 | `AX_SERVER_ENDPOINT` / `AX_ATESPACE` | | ax-server gRPC `host:port` (plaintext; `https://` for TLS) / atespace for tasks |
 | `AX_TASK_IMAGE` | | Digest-pinned default task image |
@@ -34,9 +34,9 @@ endpoint list) recreates its tasks.
 | `CREDENTIAL_PROVIDER_DEPLOYMENT` | `k8s-credential-provider` | Credential provider Deployment that `setup` restarts after a namespace policy change |
 | `JOURNAL_BACKEND` / `JOURNAL_PATH` / `JOURNAL_POSTGRES_URL` | `sqlite` / `/var/lib/multica-ax/journal/journal.db` / | Journal |
 
-`MULTICA_AGENT_SERVER_PASSWORD` is in each task's `spec.env`, which `ax get
-task` shows in plain text: scope it to one deployment and rotate it
-deliberately.
+Each task's `spec.env` holds only its own token, an HMAC of the task name under
+the key. Rotating the key fails in-flight runs and replaces every task on its
+next run.
 
 Address the router by its short service name
 (`https://atenet-router.ate-system.svc:8444`); its certificate does not cover

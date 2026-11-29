@@ -83,7 +83,7 @@ func buildConfig(f flags) (runner.Config, error) {
 		cfg.Workspace = &ws
 	}
 	// The runner passes its environment to the agent server, and the Task
-	// YAML carries spec.env (the agent server password).
+	// YAML carries spec.env (the agent server token).
 	_ = os.Unsetenv("AX_TASK_YAML")
 	return cfg, nil
 }

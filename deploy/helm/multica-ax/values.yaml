@@ -68,7 +68,7 @@ journal:
     accessModes:
       - ReadWriteOnce
 
-# The env Secret holds MULTICA_TOKEN, MULTICA_AGENT_SERVER_PASSWORD and, for Postgres, JOURNAL_POSTGRES_URL.
+# The env Secret holds MULTICA_TOKEN, MULTICA_AGENT_SERVER_KEY and, for Postgres, JOURNAL_POSTGRES_URL.
 env:
   # Name of an existing Secret (default <fullname>-env).
   existingSecret: ""

@@ -17,6 +17,7 @@ import (
 )
 
 var goodImage = "ghcr.io/x/y@sha256:" + strings.Repeat("a", 64)
+var goodKey = strings.Repeat("k", 32)
 
 var requiredEnv = []string{
 	"MULTICA_SERVER_URL=https://m.example",
@@ -27,7 +28,7 @@ var requiredEnv = []string{
 	"AX_SERVER_ENDPOINT=ax:8080",
 	"AX_ATESPACE=multica-ax",
 	"AX_TASK_IMAGE=" + goodImage,
-	"MULTICA_AGENT_SERVER_PASSWORD=pw",
+	"MULTICA_AGENT_SERVER_KEY=" + goodKey,
 }
 
 // endpointsJSON's static lists give every harness a default model.
@@ -143,7 +144,9 @@ func TestLoadRejects(t *testing.T) {
 		{"missing credential namespace", withoutEnv("CREDENTIAL_NAMESPACE="), nil, "missing required field CREDENTIAL_NAMESPACE"},
 		{"missing ax endpoint", withoutEnv("AX_"), nil, "missing required field AX_SERVER_ENDPOINT"},
 		{"missing atespace", withoutEnv("AX_ATESPACE="), nil, "missing required field AX_ATESPACE"},
-		{"missing agent server password", withoutEnv("MULTICA_AGENT_SERVER_PASSWORD="), minimalDoc(""), "missing required field MULTICA_AGENT_SERVER_PASSWORD"},
+		{"missing agent server key", withoutEnv("MULTICA_AGENT_SERVER_KEY="), minimalDoc(""), "MULTICA_AGENT_SERVER_KEY is required"},
+		{"short agent server key", append(withoutEnv("MULTICA_AGENT_SERVER_KEY="), "MULTICA_AGENT_SERVER_KEY= "+strings.Repeat("k", 31)+"\n"), minimalDoc(""), "at least 32 bytes"},
+		{"agent server key equals the token", append(withoutEnv("MULTICA_TOKEN="), "MULTICA_TOKEN= "+goodKey), minimalDoc(""), "must differ from MULTICA_TOKEN"},
 		{"missing task image", withoutEnv("AX_TASK_IMAGE="), minimalDoc(""), "missing required field AX_TASK_IMAGE"},
 		{"missing profiles", requiredEnv, nil, "provider_profiles"},
 		{"tag-only image", withEnv("AX_TASK_IMAGE=ghcr.io/x/y:latest"), minimalDoc(""), "must be pinned by a sha256 digest"},
@@ -919,12 +922,12 @@ func TestRestartRequiredChanges(t *testing.T) {
 			c.Credentials.ProviderNamespace = "substrate"
 			c.Credentials.ProviderDeployment = "provider"
 		}, nil},
-		// Actors bake the password into their env at creation.
+		// Actors bake tokens derived from the key into their env at creation.
 		{"environment-only", func(c *Config) {
-			c.AgentServerPassword = "rotated"
+			c.AgentServerKey = strings.Repeat("r", 32)
 			c.BridgeNamespace = "team-a"
 			c.AX.APICAFile = "/ca.pem"
-		}, []string{"env:AX_API_CA_FILE", "env:BRIDGE_NAMESPACE", "env:MULTICA_AGENT_SERVER_PASSWORD"}},
+		}, []string{"env:AX_API_CA_FILE", "env:BRIDGE_NAMESPACE", "env:MULTICA_AGENT_SERVER_KEY"}},
 		{"non-reloadable", func(c *Config) {
 			c.Multica.ServerURL = "https://other.example"
 			c.Multica.MaxConcurrency = 9

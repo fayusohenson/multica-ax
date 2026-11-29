@@ -35,9 +35,9 @@ const (
 	workerAppName          = "multica-ax"
 	templateHashAnnotation = "multica-ax.dev/template-hash"
 
-	tokenEnvName          = config.EnvToken
-	serverPasswordEnvName = config.EnvAgentServerPassword
-	postgresURLEnvName    = config.EnvJournalPostgresURL
+	tokenEnvName       = config.EnvToken
+	serverKeyEnvName   = config.EnvAgentServerKey
+	postgresURLEnvName = config.EnvJournalPostgresURL
 )
 
 type secretRef struct {
@@ -101,7 +101,7 @@ func standaloneConnection(s *multicavaxv1alpha1.StandaloneConnection) *connectio
 func secretRefs(class *multicavaxv1alpha1.MulticaAXBridgeClass, br *multicavaxv1alpha1.MulticaAXBridge, conn *connection) []secretRef {
 	refs := []secretRef{
 		{field: conn.TokenField, env: tokenEnvName, ref: conn.TokenRef, defaultKey: "token", placeholder: "placeholder"},
-		{field: "spec.agentServerPasswordSecretRef", env: serverPasswordEnvName, ref: br.Spec.AgentServerPasswordSecretRef, defaultKey: "password", placeholder: "placeholder"},
+		{field: "spec.agentServerKeySecretRef", env: serverKeyEnvName, ref: br.Spec.AgentServerKeySecretRef, defaultKey: "key", placeholder: strings.Repeat("k", config.MinAgentServerKeyLen)},
 	}
 	if j := class.Spec.Journal; j != nil && j.Type == multicavaxv1alpha1.JournalPostgres && j.Postgres != nil {
 		refs = append(refs, secretRef{
@@ -597,7 +597,7 @@ func renderPlaceholder(class *multicavaxv1alpha1.MulticaAXBridgeClass, credNS st
 	br := &multicavaxv1alpha1.MulticaAXBridge{
 		ObjectMeta: metav1.ObjectMeta{Name: "validate", Namespace: "validate"},
 		Spec: multicavaxv1alpha1.MulticaAXBridgeSpec{
-			AgentServerPasswordSecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "validate"},
+			AgentServerKeySecretRef: multicavaxv1alpha1.SecretKeySelector{Name: "validate"},
 		},
 	}
 	conn := standaloneConnection(&multicavaxv1alpha1.StandaloneConnection{

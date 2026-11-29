@@ -10,7 +10,7 @@ Reference for the `multica-ax` chart
 
 The chart expects the env Secret `<fullname>-env` (`multica-ax-env` for this
 release name, as in `deploy/env-secret.example.yaml`) with `MULTICA_TOKEN`,
-`MULTICA_AGENT_SERVER_PASSWORD` and, for Postgres, `JOURNAL_POSTGRES_URL`. Use
+`MULTICA_AGENT_SERVER_KEY` and, for Postgres, `JOURNAL_POSTGRES_URL`. Use
 `env.existingSecret=<name>` for another name, or `env.create=true` with
 `env.values.*` to render it from values. Without a Secret the pod stays in
 `CreateContainerConfigError`.
